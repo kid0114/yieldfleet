@@ -1,0 +1,7207 @@
+#!/usr/bin/env python3
+"""Phase 2 cache-only routing. No dispatch, collectors, or roster writes.
+
+Pair IDs are '<registered agent_id>:<thinking>' (e.g. 'k3:xhigh', 'codex:').
+Policy patches contain only user policy, never agent profiles or adapter facts.
+Durations, quality and API-equivalent costs are estimates with explicit priors;
+missing observed telemetry stays null. Both scorers always run, independently
+of live_engine. Mode is advisory policy, not permission to launch a worker.
+"""
+
+import argparse
+import copy
+import fcntl
+import importlib.util
+import json
+import math
+import os
+import re
+import shlex
+import sys
+import tempfile
+import time
+from datetime import datetime
+from typing import Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+DEFAULTS_PATH = os.path.join(SCRIPT_DIR, '..', 'defaults', 'routing.json')
+K0 = 6
+ACTIVE_CLIPS = {'timeout_working', 'timeout_generating', 'timeout_in_tool'}
+TIER_PRIORS = {1: 0.72, 2: 0.82, 3: 0.90, 4: 0.95}
+THINK_RANK = {'none': 0, 'off': 0, 'minimal': 1, 'low': 2, 'medium': 3, 'high': 4, 'xhigh': 5, 'max': 6}
+# bad_outcome_usd prices the user-visible damage of a failed/reworked result on
+# top of the rescue worker's own cost (escalation base cost).
+ROLES = {
+    'scout': dict(label='Scout / Fast-Check', description='Read-only file search, code lookup, web check',
+                  min_tier=1, requires=['readonly_verified'], deadline_s=45, wait_usd_per_min=0.18,
+                  mode='read-only', bad_outcome_usd=0.35),
+    'fast-task': dict(label='Fast Task', description='Unit tests, utility scripts, boilerplate, small edits',
+                      min_tier=1, requires=['write'], deadline_s=90, wait_usd_per_min=0.10,
+                      mode='write', bad_outcome_usd=1.0),
+    'project-coding': dict(label='Project Coding', description='Multi-file features, state machines, UI, refactors',
+                           min_tier=2, requires=['write'], deadline_s=300, wait_usd_per_min=0.06,
+                           mode='write', bad_outcome_usd=3.0),
+    'review': dict(label='Review / Audit', description='Read-only code review, architecture critique, root-cause debug',
+                   min_tier=3, requires=['readonly_verified'], deadline_s=240, wait_usd_per_min=0.05,
+                   mode='read-only', bad_outcome_usd=2.5),
+    'advisor': dict(label='Advisor / Brainstorm', description='No-tools multi-perspective architecture debate and trade-offs',
+                    min_tier=3, requires=['no_tools_ok'], deadline_s=120, wait_usd_per_min=0.08,
+                    mode='no-tools', bad_outcome_usd=1.5),
+}
+POLICY_KEYS = {'version', 'mode', 'live_engine', 'blind_spot_review', 'deny_agents', 'auto_trial',
+               'role_overrides', 'burn_guard', 'usd_cny_rate', 'fx_fee_pct', 'pool_economics',
+               'prefer_agents', 'custom_roles', 'custom_specialties', 'time_windows', 'agent_profiles'}
+AGENT_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
+AGENT_PROFILE_FIELDS = {'baseline_mode', 'preset_tier', 'roles', 'specialty_authorities'}
+BASELINE_MODES = ('auto', 'preset', 'custom')
+AUTO_BASELINE_ROLES = {'scout': 2, 'fast-task': 2, 'project-coding': 2}
+BASELINE_PRESETS = {
+    'light': {'preset_tier': 1, 'roles': {'scout': 1, 'fast-task': 1}},
+    'worker': {'preset_tier': 2, 'roles': {'scout': 2, 'fast-task': 2, 'project-coding': 2}},
+    'senior': {'preset_tier': 3, 'roles': {'scout': 3, 'fast-task': 3, 'project-coding': 3, 'review': 3, 'advisor': 3}},
+    'reviewer': {'preset_tier': 4, 'roles': {'review': 4, 'advisor': 4}},
+}
+EARNED_AUTHORITY_MIN_N, EARNED_AUTHORITY_MIN_RATED_N, EARNED_AUTHORITY_MIN_P_CLEAN = 10, 5, 0.88
+DAY_NAMES = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
+TIME_WINDOW_FIELDS = {'id', 'target_type', 'target', 'mode', 'days', 'start', 'end', 'tz', 'enabled', 'note'}
+SLUG_RE = re.compile(r'[a-z0-9][a-z0-9-]{1,31}')
+ROLE_MODES = {'read-only': 'readonly_verified', 'write': 'write', 'no-tools': 'no_tools_ok'}
+CAPABILITIES = ('write', 'readonly_verified', 'no_tools_ok', 'long_ctx_1m', 'web_search')
+CUSTOM_ROLE_FIELDS = {'label', 'description', 'mode', 'min_tier', 'deadline_s', 'wait_usd_per_min',
+                      'bad_outcome_usd', 'requires', 'inherit_from'}
+CUSTOM_ROLE_REQUIRED = {'label', 'mode', 'min_tier', 'deadline_s', 'inherit_from'}
+CUSTOM_ROLE_DEFAULTS = dict(wait_usd_per_min=0.25, bad_outcome_usd=2.0)
+CUSTOM_SPECIALTY_FIELDS = {'label', 'requires', 'authority_agents'}
+OVERRIDE_FIELDS = ('pin', 'pin_set_at', 'escalate_to', 'cooldown_fallback', 'specialty', 'deadline_s', 'timeout_s')
+PREFER_BAND = 0.15
+HARD_TIMEOUT_TAIL = 0.015
+CHECKIN_BOUNDS = (30, 100)
+BASE_RESETS_PER_MONTH = 4.33
+DEFAULT_SUB_EFFICIENCY_X = 5.0
+SHARED_BILLING_PARENT = {'agy-3p': 'agy'}
+DEFAULT_USD_CNY_RATE = 6.72
+DEFAULT_FX_FEE_PCT = 1.5
+SUPPORTED_CURRENCIES = ('USD', 'CNY', 'HKD', 'EUR', 'GBP', 'JPY', 'SGD', 'TWD')
+DEFAULT_FX_RATES = {
+    'USD': 1.0, 'CNY': 6.72, 'HKD': 7.83, 'EUR': 0.925,
+    'GBP': 0.773, 'JPY': 161.3, 'SGD': 1.296, 'TWD': 33.07,
+}
+
+
+def _cli_name():
+    name = os.environ.get('AGY_FLEET_CLI_NAME') or 'aw'
+    return name if re.fullmatch(r'[A-Za-z0-9._-]+', name) else 'aw'
+
+
+def _sibling(filename):
+    spec = importlib.util.spec_from_file_location('routing_' + filename.replace('-', '_'),
+                                                os.path.join(SCRIPT_DIR, filename))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+fleet_metrics = _sibling('fleet_metrics.py')
+ROLE_ALIASES = fleet_metrics.ROLE_ALIASES
+HARD_FAILURES = fleet_metrics.HARD_FAILURES
+normalize_role = fleet_metrics.normalize_role
+classify_exit_kind = fleet_metrics.classify_exit_kind
+
+
+def _defaults():
+    with open(DEFAULTS_PATH, encoding='utf-8') as stream:
+        return json.load(stream)
+
+
+def _default_policy(defaults=None):
+    defaults = {'time_windows': [], **(_defaults() if defaults is None else defaults)}
+    policy = {key: copy.deepcopy(defaults[key]) for key in POLICY_KEYS}
+    # defaults['agent_profiles'] is the curated table, not a user override.
+    policy['agent_profiles'] = {}
+    return policy
+
+
+def _normalize_time_window(rule):
+    return dict(rule, days=[day for day in DAY_NAMES if day in (rule.get('days') or [])],
+                tz=rule.get('tz', 'local'), enabled=rule.get('enabled', True),
+                note=rule.get('note', '').strip())
+
+
+def _validate_time_windows(rules, registry=None):
+    if not isinstance(rules, list) or len(rules) > 64:
+        raise ValueError('time_windows must be a list of at most 64 rules')
+    seen = set()
+    agents = registry.get('agents', {}) if registry is not None else None
+    pools = {a.get('pool') for a in agents.values() if a.get('pool')} if agents is not None else None
+    for rule in rules:
+        if not isinstance(rule, dict) or set(rule) - TIME_WINDOW_FIELDS:
+            raise ValueError('time_windows rules must be objects with only: ' + ', '.join(sorted(TIME_WINDOW_FIELDS)))
+        rid = rule.get('id')
+        if not isinstance(rid, str) or not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,47}', rid) or rid in seen:
+            raise ValueError('time_windows.id must be unique and match ^[a-z0-9][a-z0-9_-]{0,47}$')
+        seen.add(rid)
+        target_type, target = rule.get('target_type'), rule.get('target')
+        if target_type not in ('agent', 'pool') or not isinstance(target, str) or not target.strip():
+            raise ValueError('time_windows requires target_type agent/pool and a non-empty target')
+        known = agents if target_type == 'agent' else pools
+        if known is not None and target not in known:
+            raise ValueError(f'time_windows target is not a registered {target_type}: {target!r}')
+        if rule.get('mode') not in ('block', 'allow'):
+            raise ValueError('time_windows.mode must be block or allow')
+        days = rule.get('days', [])
+        if (not isinstance(days, list) or not all(isinstance(day, str) and day in DAY_NAMES for day in days)
+                or len(days) != len(set(days))):
+            raise ValueError('time_windows.days must be a unique list of mon..sun')
+        for field in ('start', 'end'):
+            value = rule.get(field)
+            if not isinstance(value, str) or not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', value):
+                raise ValueError(f'time_windows.{field} must be strict 24h HH:MM')
+        if rule['start'] == rule['end']:
+            raise ValueError('time_windows.start and end must differ')
+        tz = rule.get('tz', 'local')
+        if not isinstance(tz, str):
+            raise ValueError('time_windows.tz must be local or an IANA timezone')
+        if tz != 'local':
+            try:
+                ZoneInfo(tz)
+            except (ZoneInfoNotFoundError, ValueError):
+                raise ValueError(f'time_windows.tz is not a valid IANA timezone: {tz!r}') from None
+        if type(rule.get('enabled', True)) is not bool:
+            raise ValueError('time_windows.enabled must be boolean')
+        if not _text(rule.get('note', ''), 80, allow_empty=True):
+            raise ValueError('time_windows.note must be a string of at most 80 characters without control characters')
+
+
+def is_time_window_active(rule, now=None) -> bool:
+    if not rule.get('enabled', True):
+        return False
+    cur = time.time() if now is None else now
+    tz = rule.get('tz', 'local')
+    dt = datetime.fromtimestamp(cur).astimezone() if tz == 'local' else datetime.fromtimestamp(cur, tz=ZoneInfo(tz))
+    day_set = set(rule.get('days') or DAY_NAMES)
+    now_m = dt.hour * 60 + dt.minute
+    start_h, start_m = map(int, rule['start'].split(':'))
+    end_h, end_m = map(int, rule['end'].split(':'))
+    start_m += start_h * 60
+    end_m += end_h * 60
+    if start_m < end_m:
+        return DAY_NAMES[dt.weekday()] in day_set and start_m <= now_m < end_m
+    return ((DAY_NAMES[dt.weekday()] in day_set and now_m >= start_m)
+            or (DAY_NAMES[(dt.weekday() - 1) % 7] in day_set and now_m < end_m))
+
+
+def format_time_window_summary(rule) -> str:
+    days = [day for day in DAY_NAMES if day in (rule.get('days') or DAY_NAMES)]
+    if len(days) == 7:
+        day_text = ''
+    elif days == list(DAY_NAMES[:5]):
+        day_text = ' mon-fri'
+    else:
+        day_text = ' ' + ','.join(days)
+    mode = 'Blocked' if rule['mode'] == 'block' else 'Allowed only'
+    note = rule.get('note', '').strip()
+    return (f"{mode} {rule['start']}-{rule['end']}{day_text} {rule.get('tz', 'local')}"
+            + (f' ({note})' if note else ''))
+
+
+def evaluate_time_windows(rules, agent_id='', pool='', *, now=None) -> dict:
+    cur = time.time() if now is None else now
+    matching = [rule for rule in rules if rule.get('enabled', True) and (
+        (rule['target_type'] == 'agent' and rule['target'] == agent_id)
+        or (rule['target_type'] == 'pool' and rule['target'] == pool))]
+
+    def blocked(rule):
+        return dict(blocked=True, rule_id=rule['id'], mode=rule['mode'],
+                    target_type=rule['target_type'], target=rule['target'],
+                    summary=format_time_window_summary(rule))
+
+    for rule in matching:
+        if rule['mode'] == 'block' and is_time_window_active(rule, now=cur):
+            return blocked(rule)
+    for target_type in ('agent', 'pool'):
+        allowed = [rule for rule in matching if rule['mode'] == 'allow' and rule['target_type'] == target_type]
+        if allowed and not any(is_time_window_active(rule, now=cur) for rule in allowed):
+            return blocked(allowed[0])
+    return dict(blocked=False, rule_id=None, mode=None, target_type=None, target=None, summary=None)
+
+
+def check_agent_time_window(agent_id='', pool='', *, now=None, policy=None, reg_mod=None) -> Optional[dict]:
+    if policy is None:
+        policy = load_policy(reg_mod)
+    rules = policy.get('time_windows') or []
+    if not rules:
+        return None
+    if not pool and agent_id:
+        reg_mod = reg_mod or _sibling('agent-registry.py')
+        pool = _registry(reg_mod).get('agents', {}).get(agent_id, {}).get('pool', '')
+    result = evaluate_time_windows(rules, agent_id, pool, now=now)
+    return result if result['blocked'] else None
+
+
+def _quarantine_routing(path):
+    try:
+        os.replace(path, f'{path}.corrupt-{time.time_ns()}')
+    except OSError:
+        pass
+
+
+def _read_json(path, default, *, quarantine=False):
+    try:
+        with open(path, encoding='utf-8') as stream:
+            return json.load(stream)
+    except FileNotFoundError:
+        return copy.deepcopy(default)
+    except (ValueError, UnicodeError):
+        if not quarantine:
+            raise
+        _quarantine_routing(path)
+        return copy.deepcopy(default)
+
+
+def _number(value, maximum=1e12):
+    try:
+        return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and math.isfinite(value) and 0 <= value <= maximum)
+    except OverflowError:
+        return False
+
+
+def _merge(base, patch, *, _depth=0):
+    # Recurse through pool_economics -> pool -> fields too; null resets a field,
+    # while omitted pools/fields retain their existing values.
+    result = copy.deepcopy(base)
+    for key, value in patch.items():
+        if _depth == 0 and key == 'time_windows':
+            result[key] = [_normalize_time_window(copy.deepcopy(rule)) for rule in value]
+        elif isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = _merge(result[key], value, _depth=_depth + 1)
+        else:
+            result[key] = copy.deepcopy(value)
+    return result
+
+
+def _registry(reg_mod):
+    return reg_mod.load_registry(reg_mod._config_path('agents.json', 'AGY_AGENTS_REGISTRY', fallback=True))
+
+
+class PolicyNotFound(LookupError):
+    """A custom role/specialty addressed for deletion does not exist (HTTP 404)."""
+
+
+def _text(value, maximum, *, allow_empty=False):
+    if (not isinstance(value, str) or len(value) > maximum or (not allow_empty and not value.strip())
+            or any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in value)):
+        return False
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _slug(value):
+    return isinstance(value, str) and SLUG_RE.fullmatch(value) is not None
+
+
+def _caps_list(value, name):
+    if (not isinstance(value, list) or not all(isinstance(cap, str) and cap in CAPABILITIES for cap in value)
+            or len(value) != len(set(value))):
+        raise ValueError(f'{name} must be a unique list drawn from: {", ".join(CAPABILITIES)}')
+
+
+def _agent_list(value, name, agents):
+    if (not isinstance(value, list)
+            or not all(isinstance(aid, str) and aid.strip() and (agents is None or aid in agents) for aid in value)
+            or len(value) != len(set(value))):
+        raise ValueError(f'{name} must be a unique list of non-empty registered agent IDs')
+
+
+def _validate_custom_role(rid, spec, *, partial=False):
+    if not _slug(rid) or rid in ROLES or rid in ROLE_ALIASES:
+        raise ValueError(f'custom role id {rid!r} must match ^[a-z0-9][a-z0-9-]{{1,31}}$ and must not '
+                         'collide with a built-in role or role alias')
+    if not isinstance(spec, dict) or set(spec) - CUSTOM_ROLE_FIELDS:
+        raise ValueError(f'custom_roles.{rid} must be an object with only: {", ".join(sorted(CUSTOM_ROLE_FIELDS))}')
+    missing = set() if partial else CUSTOM_ROLE_REQUIRED - set(spec)
+    if missing:
+        raise ValueError(f'custom_roles.{rid} is missing required fields: {", ".join(sorted(missing))}')
+    if 'label' in spec and not _text(spec['label'], 64):
+        raise ValueError(f'custom_roles.{rid}.label must be a non-empty string of at most 64 characters')
+    if spec.get('description') is not None and not _text(spec['description'], 240, allow_empty=True):
+        raise ValueError(f'custom_roles.{rid}.description must be null or a string of at most 240 characters')
+    if 'mode' in spec and (not isinstance(spec['mode'], str) or spec['mode'] not in ROLE_MODES):
+        raise ValueError(f'custom_roles.{rid}.mode must be read-only, write or no-tools')
+    if 'min_tier' in spec and (type(spec['min_tier']) is not int or not 1 <= spec['min_tier'] <= 4):
+        raise ValueError(f'custom_roles.{rid}.min_tier must be an integer in 1..4')
+    if 'deadline_s' in spec and (not _number(spec['deadline_s']) or not 10 <= spec['deadline_s'] <= 3600):
+        raise ValueError(f'custom_roles.{rid}.deadline_s must be finite in 10..3600')
+    for field, cap in (('wait_usd_per_min', 10), ('bad_outcome_usd', 100)):
+        if spec.get(field) is not None and (not _number(spec[field]) or spec[field] > cap):
+            raise ValueError(f'custom_roles.{rid}.{field} must be null or finite in 0..{cap}')
+    if spec.get('requires') is not None:
+        _caps_list(spec['requires'], f'custom_roles.{rid}.requires')
+    if 'inherit_from' in spec and (not isinstance(spec['inherit_from'], str) or spec['inherit_from'] not in ROLES):
+        raise ValueError(f'custom_roles.{rid}.inherit_from must be one of: {", ".join(ROLES)}')
+
+
+def _validate_custom_specialty(sid, spec, *, agents=None, partial=False):
+    if not _slug(sid) or sid in _defaults()['specialty_catalog']:
+        raise ValueError(f'custom specialty id {sid!r} must match ^[a-z0-9][a-z0-9-]{{1,31}}$ and must not '
+                         'collide with a built-in specialty')
+    if not isinstance(spec, dict) or set(spec) - CUSTOM_SPECIALTY_FIELDS:
+        raise ValueError(f'custom_specialties.{sid} must be an object with only: '
+                         f'{", ".join(sorted(CUSTOM_SPECIALTY_FIELDS))}')
+    if not partial and 'label' not in spec:
+        raise ValueError(f'custom_specialties.{sid} is missing required field: label')
+    if 'label' in spec and not _text(spec['label'], 64):
+        raise ValueError(f'custom_specialties.{sid}.label must be a non-empty string of at most 64 characters')
+    if spec.get('requires') is not None:
+        _caps_list(spec['requires'], f'custom_specialties.{sid}.requires')
+    if spec.get('authority_agents') is not None:
+        _agent_list(spec['authority_agents'], f'custom_specialties.{sid}.authority_agents', agents)
+
+
+def _validate_agent_profiles(value, known_roles, known_specialties, *, allow_empty_roles=False):
+    """Strict shape check; a None entry (patch only) deletes that agent's override."""
+    if not isinstance(value, dict):
+        raise ValueError('agent_profiles must be an object keyed by agent id')
+    for aid, spec in value.items():
+        if not isinstance(aid, str) or AGENT_ID_RE.fullmatch(aid) is None:
+            raise ValueError(f'agent_profiles key {aid!r} must be a 1..64 character agent id '
+                             '(letters, digits, dot, underscore, hyphen)')
+        if spec is None:
+            continue
+        name = f'agent_profiles.{aid}'
+        if not isinstance(spec, dict) or set(spec) - AGENT_PROFILE_FIELDS:
+            raise ValueError(f'{name} must be null or an object with only: {", ".join(sorted(AGENT_PROFILE_FIELDS))}')
+        mode = spec.get('baseline_mode', 'auto')
+        if not isinstance(mode, str) or mode not in BASELINE_MODES:
+            raise ValueError(f'{name}.baseline_mode must be one of: {", ".join(BASELINE_MODES)}')
+        tier = spec.get('preset_tier')
+        if tier is not None and (type(tier) is not int or not 1 <= tier <= 4):
+            raise ValueError(f'{name}.preset_tier must be null or an integer in 1..4')
+        if mode == 'preset' and tier is None:
+            raise ValueError(f'{name}.preset_tier is required when baseline_mode is preset')
+        roles = spec.get('roles')
+        if not allow_empty_roles:
+            if mode == 'custom' and not roles:
+                raise ValueError('custom baseline requires at least one role')
+            if 'roles' in spec and roles is not None and not roles:
+                raise ValueError(f'{name}.roles must not be empty')
+        if roles is not None:
+            if not isinstance(roles, dict):
+                raise ValueError(f'{name}.roles must be an object mapping role id to tier 1..4')
+            for rid, rtier in roles.items():
+                if not isinstance(rid, str) or rid not in known_roles:
+                    raise ValueError(f'{name}.roles key {rid!r} is not a known role')
+                if type(rtier) is not int or not 1 <= rtier <= 4:
+                    raise ValueError(f'{name}.roles.{rid} must be an integer in 1..4')
+        auth = spec.get('specialty_authorities')
+        if auth is not None and (not isinstance(auth, list)
+                                 or not all(isinstance(sid, str) and sid in known_specialties for sid in auth)):
+            raise ValueError(f'{name}.specialty_authorities must be a list of known specialty ids')
+
+
+def normalize_agent_profile(spec):
+    """Canonical persisted form of one validated override (roles sorted, authorities deduped)."""
+    out = dict(baseline_mode=spec.get('baseline_mode') or 'auto', preset_tier=spec.get('preset_tier'))
+    mode = out['baseline_mode']
+    roles = spec.get('roles')
+    if mode == 'custom' and not roles:
+        raise ValueError('custom baseline requires at least one role')
+    if 'roles' in spec and roles is not None and not roles:
+        raise ValueError('explicit roles must not be empty')
+    if roles is not None:
+        out['roles'] = {rid: spec['roles'][rid] for rid in sorted(spec['roles'])}
+    if spec.get('specialty_authorities') is not None:
+        out['specialty_authorities'] = list(dict.fromkeys(spec['specialty_authorities']))
+    return out
+
+
+def _merge_agent_profiles(old, patch):
+    """Per-agent replace (not deep merge); a None entry deletes that override."""
+    result = {aid: copy.deepcopy(spec) for aid, spec in (old or {}).items() if spec is not None}
+    for aid, spec in (patch or {}).items():
+        if spec is None:
+            result.pop(aid, None)
+        else:
+            result[aid] = normalize_agent_profile(spec)
+    return result
+
+
+def normalize_custom_role(spec):
+    """Canonical persisted form: every field present, defaults filled, requires deduplicated."""
+    return dict(label=spec['label'], description=spec.get('description') or '', mode=spec['mode'],
+                min_tier=spec['min_tier'], deadline_s=spec['deadline_s'],
+                wait_usd_per_min=(spec['wait_usd_per_min'] if spec.get('wait_usd_per_min') is not None
+                                  else CUSTOM_ROLE_DEFAULTS['wait_usd_per_min']),
+                bad_outcome_usd=(spec['bad_outcome_usd'] if spec.get('bad_outcome_usd') is not None
+                                 else CUSTOM_ROLE_DEFAULTS['bad_outcome_usd']),
+                requires=list(spec.get('requires') or []), inherit_from=spec['inherit_from'])
+
+
+def normalize_custom_specialty(spec):
+    return dict(label=spec['label'], requires=list(spec.get('requires') or []),
+                authority_agents=list(spec.get('authority_agents') or []))
+
+
+def role_table(policy):
+    """Effective role configs: five built-ins first, then custom roles sorted by id."""
+    table = {rid: dict(copy.deepcopy(cfg), is_custom=False, inherit_from=None) for rid, cfg in ROLES.items()}
+    customs = (policy or {}).get('custom_roles') or {}
+    for rid in sorted(customs):
+        spec = normalize_custom_role(customs[rid])
+        table[rid] = dict(label=spec['label'], description=spec['description'], min_tier=spec['min_tier'],
+                          requires=list(dict.fromkeys([ROLE_MODES[spec['mode']]] + spec['requires'])),
+                          deadline_s=spec['deadline_s'], wait_usd_per_min=spec['wait_usd_per_min'],
+                          mode=spec['mode'], bad_outcome_usd=spec['bad_outcome_usd'],
+                          is_custom=True, inherit_from=spec['inherit_from'])
+    return table
+
+
+def _normalize_overrides(policy):
+    policy['role_overrides'] = {role: dict(dict.fromkeys(OVERRIDE_FIELDS), **(override or {}))
+                                for role, override in policy['role_overrides'].items()}
+    return policy
+
+
+def _pairs(registry):
+    pairs = {}
+    for aid, agent in registry.get('agents', {}).items():
+        levels = agent.get('thinking_levels') or ['']
+        default = agent.get('default_thinking', '')
+        for thinking in dict.fromkeys(([default] if default in levels else []) + levels):
+            pairs[f'{aid}:{thinking}'] = (aid, thinking)
+    return pairs
+
+
+def _validate_patch(patch, registry=None, *, context=None, check_billing_graph=True,
+                    allow_empty_roles=None):
+    """Validate structure; check references only for new patches with a registry.
+
+    context is the already-saved policy a patch will merge into: its custom roles and
+    specialties are valid override targets, and partial updates to them are allowed.
+    """
+    def obj(value, keys, name):
+        if not isinstance(value, dict) or set(value) - keys:
+            raise ValueError(f'{name} must be an object with only: {", ".join(sorted(keys))}')
+
+    obj(patch, POLICY_KEYS, 'policy')
+    if 'version' in patch and (type(patch['version']) is not int or patch['version'] != 1):
+        raise ValueError('version must be 1')
+    if 'mode' in patch and patch['mode'] not in ('auto', 'guided', 'manual'):
+        raise ValueError('mode must be auto, guided or manual')
+    if 'live_engine' in patch and patch['live_engine'] not in ('expected_cost', 'expected_loss'):
+        raise ValueError('live_engine must be expected_cost or expected_loss')
+    if 'blind_spot_review' in patch and type(patch['blind_spot_review']) is not bool:
+        raise ValueError('blind_spot_review must be boolean')
+    if 'usd_cny_rate' in patch and patch['usd_cny_rate'] is not None and (
+            not _number(patch['usd_cny_rate'], maximum=50.0) or patch['usd_cny_rate'] < 1.0):
+        raise ValueError('usd_cny_rate must be null or finite in 1.0..50.0')
+    if 'fx_fee_pct' in patch and patch['fx_fee_pct'] is not None and (
+            not _number(patch['fx_fee_pct'], maximum=15.0) or patch['fx_fee_pct'] < 0.0):
+        raise ValueError('fx_fee_pct must be null or finite in 0.0..15.0')
+    if 'pool_economics' in patch:
+        economics = patch['pool_economics']
+        if (not isinstance(economics, dict)
+                or not all(isinstance(pool, str) and pool.strip() for pool in economics)):
+            raise ValueError('pool_economics must be an object keyed by non-empty pool names')
+        for pool, plan in economics.items():
+            try:
+                pool.encode('utf-8', errors='strict')
+            except UnicodeEncodeError as exc:
+                raise ValueError(f'pool_economics key must be valid UTF-8: {exc}') from None
+            obj(plan, {'billing_mode', 'billing_parent', 'monthly_usd', 'monthly_currency',
+                       'monthly_cap_api_usd', 'resets_per_month'}, f'pool_economics.{pool}')
+            parent = plan.get('billing_parent')
+            if parent is not None and (not _text(parent, 64, allow_empty=True)
+                                       or parent.strip() != parent or parent == pool):
+                raise ValueError(f'pool_economics.{pool}.billing_parent must be null, empty (standalone), '
+                                 'or a trimmed parent pool name of at most 64 characters, without controls or self-parenting')
+            if plan.get('billing_mode') not in (None, 'subscription', 'api_key'):
+                raise ValueError(f'pool_economics.{pool}.billing_mode must be null, subscription or api_key')
+            mcur = plan.get('monthly_currency')
+            if mcur is not None and (not isinstance(mcur, str) or mcur not in SUPPORTED_CURRENCIES):
+                raise ValueError(f'pool_economics.{pool}.monthly_currency must be null or one of {", ".join(SUPPORTED_CURRENCIES)}')
+            for field in ('monthly_usd', 'monthly_cap_api_usd', 'resets_per_month'):
+                value = plan.get(field)
+                if value is None:
+                    continue
+                if (not _number(value, maximum=math.inf)
+                        or (field == 'monthly_cap_api_usd' and value <= 0)
+                        or (field == 'resets_per_month' and not 0.5 <= value <= 60.0)):
+                    raise ValueError(f'pool_economics.{pool}.{field} must be finite and '
+                                     + ('in 0.5..60.0' if field == 'resets_per_month' else
+                                        '> 0' if field == 'monthly_cap_api_usd' else '>= 0'))
+            monthly, cap = plan.get('monthly_usd'), plan.get('monthly_cap_api_usd')
+            resets = float(plan['resets_per_month']) if plan.get('resets_per_month') is not None else BASE_RESETS_PER_MONTH
+            cur_code = plan.get('monthly_currency') or 'USD'
+            # Foreign-billed plans pay the card/FX fee on top of spot, exactly like evaluation.
+            fee = patch['fx_fee_pct'] if 'fx_fee_pct' in patch else (context or {}).get('fx_fee_pct')
+            fee = float(fee) if _number(fee, maximum=15.0) else DEFAULT_FX_FEE_PCT
+            manual_fx = patch['usd_cny_rate'] if 'usd_cny_rate' in patch else (context or {}).get('usd_cny_rate')
+            if monthly is None:
+                monthly_in_usd = None
+            elif cur_code == 'USD':
+                monthly_in_usd = round(float(monthly), 4)
+            elif cur_code == 'CNY' and manual_fx is not None:
+                monthly_in_usd = round(float(monthly) / round(float(manual_fx), 4), 4)
+            else:
+                monthly_in_usd = round((float(monthly) / DEFAULT_FX_RATES[cur_code]) * (1.0 + fee / 100.0), 4)
+            if monthly is not None and float(monthly) > 0 and (not math.isfinite(monthly_in_usd) or monthly_in_usd <= 0):
+                raise ValueError(f'pool_economics.{pool} monthly cost must be finite and round above zero')
+            if plan.get('billing_mode') != 'api_key' and monthly_in_usd is not None and monthly_in_usd > 0 and cap is not None and cap > 0:
+                eff_cap = round(float(cap) * (resets / BASE_RESETS_PER_MONTH), 2)
+                if not math.isfinite(eff_cap) or eff_cap <= 0:
+                    raise ValueError(f'pool_economics.{pool} effective capacity must be finite and round above zero')
+                eff_x = round(eff_cap / float(monthly_in_usd), 2)
+                rate = float(monthly_in_usd) / eff_cap
+                if not math.isfinite(eff_x) or not math.isfinite(rate):
+                    raise ValueError(f'pool_economics.{pool} pricing ratios must be finite')
+        merged_econ = _merge((context or {}).get('pool_economics') or {}, economics, _depth=1)
+        # Keep canonical price-catalog children active in both preview and save;
+        # activate legacy provider aliases only when registered or present in policy.
+        active_pools = {'agy-3p', 'pi-ultra'}
+        if registry is not None:
+            active_pools |= {agent.get('pool', '') for agent in (registry.get('agents') or {}).values()}
+        default_children = set(SHARED_BILLING_PARENT) & (set(merged_econ) | active_pools)
+        effective_parents = {}
+        for pool in sorted(set(merged_econ) | default_children):
+            plan = merged_econ.get(pool, {})
+            parent = plan.get('billing_parent')
+            standalone = (plan.get('billing_mode') == 'api_key'
+                          or (plan.get('monthly_usd') is not None and float(plan['monthly_usd']) > 0))
+            if parent and standalone:
+                raise ValueError(f'pool_economics.{pool}.billing_parent conflicts with standalone '
+                                 'billing_mode=api_key or monthly_usd > 0')
+            effective_parents[pool] = (None if parent == '' else parent if parent is not None else
+                                      None if standalone else SHARED_BILLING_PARENT.get(pool))
+        if check_billing_graph:
+            visited = set()
+            for pool in sorted(effective_parents):
+                path = []
+                path_set = set()
+                current = pool
+                while current and current not in visited:
+                    if current in path_set:
+                        cycle = path[path.index(current):] + [current]
+                        raise ValueError('pool_economics billing_parent cycle: ' + ' -> '.join(cycle))
+                    path.append(current)
+                    path_set.add(current)
+                    current = effective_parents.get(current)
+                visited.update(path)
+            for child, parent in sorted(effective_parents.items()):
+                if parent and effective_parents.get(parent):
+                    raise ValueError('pool_economics billing_parent cannot form a 2-hop chain: '
+                                     f'{child} -> {parent} -> {effective_parents[parent]}; '
+                                     'billing parents must be top-level pools')
+    agents = registry.get('agents', {}) if registry is not None else None
+    pairs = _pairs(registry) if registry is not None else None
+    if 'deny_agents' in patch:
+        denied = patch['deny_agents']
+        if (not isinstance(denied, list)
+                or not all(isinstance(aid, str) and aid.strip() and (agents is None or aid in agents)
+                           for aid in denied)
+                or len(denied) != len(set(denied))):
+            raise ValueError('deny_agents must be a unique list of non-empty registered agent IDs')
+    if 'prefer_agents' in patch:
+        _agent_list(patch['prefer_agents'], 'prefer_agents', agents)
+    if 'time_windows' in patch:
+        _validate_time_windows(patch['time_windows'], registry)
+    context_roles = (context or {}).get('custom_roles') or {}
+    context_specialties = (context or {}).get('custom_specialties') or {}
+    if 'custom_roles' in patch:
+        if not isinstance(patch['custom_roles'], dict):
+            raise ValueError('custom_roles must be an object keyed by custom role id')
+        for rid, spec in patch['custom_roles'].items():
+            _validate_custom_role(rid, spec, partial=rid in context_roles)
+    if 'custom_specialties' in patch:
+        if not isinstance(patch['custom_specialties'], dict):
+            raise ValueError('custom_specialties must be an object keyed by custom specialty id')
+        for sid, spec in patch['custom_specialties'].items():
+            _validate_custom_specialty(sid, spec, agents=agents, partial=sid in context_specialties)
+    known_roles = set(ROLES) | set(context_roles) | set(patch.get('custom_roles') or {})
+    if 'agent_profiles' in patch:
+        if allow_empty_roles is None:
+            allow_empty_roles = not check_billing_graph
+        _validate_agent_profiles(
+            patch['agent_profiles'], known_roles,
+            set(_defaults()['specialty_catalog']) | set(context_specialties)
+            | set(patch.get('custom_specialties') or {}),
+            allow_empty_roles=allow_empty_roles)
+    if 'burn_guard' in patch:
+        guard = patch['burn_guard']
+        obj(guard, {'mode', 'inspector_min_tier', 'min_trusted_rated_n', 'economic_action'}, 'burn_guard')
+        if 'mode' in guard and guard['mode'] not in ('shadow', 'off'):
+            raise ValueError('burn_guard.mode must be shadow or off')
+        if 'inspector_min_tier' in guard and (type(guard['inspector_min_tier']) is not int
+                                              or guard['inspector_min_tier'] not in (3, 4)):
+            raise ValueError('burn_guard.inspector_min_tier must be 3 or 4')
+        if 'min_trusted_rated_n' in guard and (type(guard['min_trusted_rated_n']) is not int
+                                              or not 0 <= guard['min_trusted_rated_n'] <= 200):
+            raise ValueError('burn_guard.min_trusted_rated_n must be an integer in 0..200')
+        if 'economic_action' in guard and guard['economic_action'] not in ('warn',):
+            raise ValueError('burn_guard.economic_action must be warn')
+    if 'auto_trial' in patch:
+        trial = patch['auto_trial']
+        obj(trial, {'enabled', 'roles', 'max_n', 'bonus_usd', 'bonus_loss', 'exclude_agents'}, 'auto_trial')
+        if 'enabled' in trial and type(trial['enabled']) is not bool:
+            raise ValueError('auto_trial.enabled must be boolean')
+        for field, known in (('roles', ROLES), ('exclude_agents', agents)):
+            if field in trial:
+                value = trial[field]
+                if (not isinstance(value, list)
+                        or not all(isinstance(x, str) and (known is None or x in known) for x in value)
+                        or len(value) != len(set(value))):
+                    raise ValueError(f'auto_trial.{field} must be a unique list of registered names')
+        if 'max_n' in trial and (type(trial['max_n']) is not int or not 0 <= trial['max_n'] <= 1000):
+            raise ValueError('auto_trial.max_n must be an integer in 0..1000')
+        for field, cap in (('bonus_usd', 100), ('bonus_loss', 100)):
+            if field in trial and (not _number(trial[field]) or trial[field] > cap):
+                raise ValueError(f'auto_trial.{field} must be finite in 0..{cap}')
+    if 'role_overrides' in patch:
+        obj(patch['role_overrides'], known_roles, 'role_overrides')
+        catalog = (set(_defaults()['specialty_catalog']) | set(context_specialties)
+                   | set(patch.get('custom_specialties') or {}))
+        for role, override in patch['role_overrides'].items():
+            obj(override, set(OVERRIDE_FIELDS), role)
+            specialty = override.get('specialty')
+            if specialty is not None and (not isinstance(specialty, str) or specialty not in catalog):
+                raise ValueError(f'{role}.specialty must be null or a catalog specialty')
+            for field in ('deadline_s', 'timeout_s'):
+                value = override.get(field)
+                if value is not None and (not _number(value) or not 10 <= value <= 3600):
+                    raise ValueError(f'{role}.{field} must be null or finite in 10..3600')
+            for field in ('pin', 'cooldown_fallback', 'escalate_to'):
+                value = override.get(field)
+                known = (set(agents) | set(pairs)) if field == 'escalate_to' and agents is not None else pairs
+                if value is not None and (not isinstance(value, str) or (known is not None and value not in known)):
+                    raise ValueError(f'{role}.{field} must be null or a registered ' +
+                                     ('agent_id or agent_id:thinking pair_id' if field == 'escalate_to' else 'agent_id:thinking pair_id'))
+            if override.get('pin_set_at') is not None and not _number(override['pin_set_at']):
+                raise ValueError(f'{role}.pin_set_at must be null or a finite timestamp')
+    # Also rejects non-finite numbers and lone UTF-16 surrogates hidden anywhere in input.
+    try:
+        json.dumps(patch, allow_nan=False, ensure_ascii=False).encode('utf-8', errors='strict')
+    except UnicodeEncodeError as exc:
+        raise ValueError(f'policy must contain valid UTF-8 strings: {exc}') from None
+
+
+def load_policy(reg_mod=None, *, registry=None):
+    reg_mod = reg_mod or _sibling('agent-registry.py')
+    defaults = _defaults()
+    base = _default_policy(defaults)
+    path = reg_mod._config_path('routing.json', 'AGY_ROUTING_CONFIG', fallback=False)
+    saved = _read_json(path, {}, quarantine=True)
+    # Only saved overrides use the retired built-in name; explicit custom
+    # ui-qa definitions and newly submitted patches retain their own validation.
+    if isinstance(saved, dict):
+        specialties = saved.get('custom_specialties', {})
+        overrides = saved.get('role_overrides')
+        if (isinstance(specialties, dict) and 'ui-qa' not in specialties
+                and isinstance(overrides, dict)):
+            for override in overrides.values():
+                if isinstance(override, dict) and override.get('specialty') == 'ui-qa':
+                    override['specialty'] = 'ui-design'
+    # An upgrade can promote a former custom specialty to a built-in. Prefer
+    # the built-in in memory; GET must not repair the saved file on disk.
+    if isinstance(saved, dict) and isinstance(saved.get('custom_specialties'), dict):
+        saved['custom_specialties'] = {
+            sid: spec for sid, spec in saved['custom_specialties'].items()
+            if sid not in defaults['specialty_catalog']}
+    # Taxonomy churn must not quarantine the whole policy: forget profile roles
+    # and specialties that no longer exist (the agent override itself survives).
+    if isinstance(saved, dict) and isinstance(saved.get('agent_profiles'), dict):
+        known_roles = set(ROLES) | set(saved.get('custom_roles') if isinstance(saved.get('custom_roles'), dict) else ())
+        known_sids = set(defaults['specialty_catalog']) | set(
+            saved.get('custom_specialties') if isinstance(saved.get('custom_specialties'), dict) else ())
+        for spec in saved['agent_profiles'].values():
+            if not isinstance(spec, dict):
+                continue
+            if isinstance(spec.get('roles'), dict):
+                spec['roles'] = {rid: t for rid, t in spec['roles'].items() if rid in known_roles}
+            if isinstance(spec.get('specialty_authorities'), list):
+                spec['specialty_authorities'] = [sid for sid in spec['specialty_authorities'] if sid in known_sids]
+    # Hand-edited billing graphs are guarded at evaluation; saves remain strict.
+    try:
+        _validate_patch(saved, check_billing_graph=False)
+        policy = _merge(base, saved)
+        policy['agent_profiles'] = {aid: spec for aid, spec in policy['agent_profiles'].items() if spec is not None}
+        _validate_patch(policy, check_billing_graph=False)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        _quarantine_routing(path)
+        policy = base
+    # Registry churn must not brick reads or unrelated repairs. Keep stale role
+    # references for gate diagnostics, but retired exclusions/denials do nothing.
+    agents = (registry if registry is not None else _registry(reg_mod)).get('agents', {})
+    policy['auto_trial']['exclude_agents'] = [aid for aid in policy['auto_trial']['exclude_agents'] if aid in agents]
+    policy['deny_agents'] = [aid for aid in policy['deny_agents'] if aid in agents]
+    policy['prefer_agents'] = [aid for aid in policy['prefer_agents'] if aid in agents]
+    for spec in policy['custom_specialties'].values():
+        if spec.get('authority_agents') is not None:
+            spec['authority_agents'] = [aid for aid in spec['authority_agents'] if aid in agents]
+    return _normalize_overrides(policy)
+
+
+def _locked_update(mutate, now=None, *, reg_mod=None):
+    """Lock the entire read/mutate/stamp/validate/atomic 0600 save.
+
+    mutate(old_policy, registry) returns the new full policy (or raises ValueError /
+    PolicyNotFound before anything is written).
+    """
+    reg_mod = reg_mod or _sibling('agent-registry.py')
+    cur = time.time() if now is None else now
+    if not _number(cur):
+        raise ValueError('now must be a finite timestamp')
+    registry = _registry(reg_mod)
+    # Validate once before touching the config directory so malformed requests
+    # never create lock files; the locked pass below is authoritative.
+    mutate(load_policy(reg_mod, registry=registry), registry)
+    path = reg_mod._config_path('routing.json', 'AGY_ROUTING_CONFIG', fallback=False)
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    os.chmod(parent, 0o700)
+    # Lock a stable sibling inode, not the policy inode replaced on each save.
+    with os.fdopen(os.open(path + '.lock', os.O_CREAT | os.O_RDWR, 0o600), 'r+') as lock:
+        os.fchmod(lock.fileno(), 0o600)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        old = load_policy(reg_mod, registry=registry)
+        policy = _normalize_overrides(mutate(old, registry))
+        empty = dict.fromkeys(OVERRIDE_FIELDS)
+        for role, override in policy['role_overrides'].items():
+            previous = old['role_overrides'].get(role, empty)
+            if override['pin'] != previous['pin']:
+                override['pin_set_at'] = cur if override['pin'] is not None else None
+            else:
+                # The timestamp is server-owned, including when a full policy is posted.
+                override['pin_set_at'] = previous['pin_set_at']
+        _validate_patch(policy, allow_empty_roles=True)
+        fd, tmp = tempfile.mkstemp(prefix='.routing.', suffix='.tmp', dir=parent)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                json.dump(policy, stream, indent=2, allow_nan=False)
+                stream.write('\n')
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    return policy
+
+
+def save_policy(patch, now=None, *, reg_mod=None):
+    """Validate new references against the saved policy, then deep-merge the patch."""
+    def mutate(old, registry):
+        _validate_patch(patch, registry, context=old)
+        merged = _merge(old, {key: value for key, value in patch.items() if key != 'agent_profiles'})
+        if 'agent_profiles' in patch:
+            merged['agent_profiles'] = _merge_agent_profiles(old.get('agent_profiles'), patch['agent_profiles'])
+        return merged
+    return _locked_update(mutate, now, reg_mod=reg_mod)
+
+
+def save_custom_role(role_id, spec, now=None, *, reg_mod=None, create_only=False, allow_identical=False):
+    """Create/replace a role, or atomically refuse an existing create-only ID."""
+    _validate_custom_role(role_id, spec)
+    normalized = normalize_custom_role(spec)
+
+    def mutate(old, _registry_data):
+        if create_only and role_id in old['custom_roles']:
+            if allow_identical and normalize_custom_role(old['custom_roles'][role_id]) == normalized:
+                return old
+            raise ValueError(f'custom role {role_id!r} already exists')
+        policy = copy.deepcopy(old)
+        policy['custom_roles'][role_id] = normalized
+        return policy
+    return _locked_update(mutate, now, reg_mod=reg_mod)
+
+
+def delete_custom_role(role_id, now=None, *, reg_mod=None):
+    """Delete a custom role and prune its role override; built-ins are refused."""
+    if role_id in ROLES:
+        raise ValueError(f'built-in role {role_id!r} cannot be deleted')
+
+    def mutate(old, _registry_data):
+        if role_id not in old['custom_roles']:
+            raise PolicyNotFound(f'custom role {role_id!r} not found')
+        policy = copy.deepcopy(old)
+        del policy['custom_roles'][role_id]
+        policy['role_overrides'].pop(role_id, None)
+        for spec in policy['agent_profiles'].values():
+            if isinstance(spec, dict) and isinstance(spec.get('roles'), dict):
+                spec['roles'].pop(role_id, None)
+        return policy
+    return _locked_update(mutate, now, reg_mod=reg_mod)
+
+
+def save_custom_specialty(specialty_id, spec, now=None, *, reg_mod=None, create_only=False, allow_identical=False):
+    """Create/replace a specialty, with collision checks inside the policy lock."""
+    def mutate(old, registry):
+        _validate_custom_specialty(specialty_id, spec, agents=registry.get('agents', {}))
+        normalized = normalize_custom_specialty(spec)
+        if create_only and specialty_id in old['custom_specialties']:
+            if allow_identical and normalize_custom_specialty(old['custom_specialties'][specialty_id]) == normalized:
+                return old
+            raise ValueError(f'custom specialty {specialty_id!r} already exists')
+        policy = copy.deepcopy(old)
+        policy['custom_specialties'][specialty_id] = normalized
+        return policy
+    return _locked_update(mutate, now, reg_mod=reg_mod)
+
+
+def delete_custom_specialty(specialty_id, now=None, *, reg_mod=None):
+    """Delete a custom specialty and clear every role override selecting it."""
+    if specialty_id in _defaults()['specialty_catalog']:
+        raise ValueError(f'built-in specialty {specialty_id!r} cannot be deleted')
+
+    def mutate(old, _registry_data):
+        if specialty_id not in old['custom_specialties']:
+            raise PolicyNotFound(f'custom specialty {specialty_id!r} not found')
+        policy = copy.deepcopy(old)
+        del policy['custom_specialties'][specialty_id]
+        for spec in policy['agent_profiles'].values():
+            if isinstance(spec.get('specialty_authorities'), list):
+                spec['specialty_authorities'] = [sid for sid in spec['specialty_authorities'] if sid != specialty_id]
+        for override in policy['role_overrides'].values():
+            if override.get('specialty') == specialty_id:
+                override['specialty'] = None
+        return policy
+    return _locked_update(mutate, now, reg_mod=reg_mod)
+
+
+def _proposals_path(budget_dir=None):
+    return (os.environ.get('AGY_TAXONOMY_PROPOSALS')
+            or os.path.join(budget_dir or os.environ.get('AGY_BUDGET_DIR')
+                            or os.path.expanduser('~/.cache/agent-budget'), 'taxonomy-proposals.json'))
+
+
+def _validate_proposal_key(kind, item_id):
+    if kind not in ('role', 'specialty'):
+        raise ValueError('proposal kind must be role or specialty')
+    if not _slug(item_id):
+        raise ValueError('proposal id must match ^[a-z0-9][a-z0-9-]{1,31}$')
+
+
+def _taxonomy_known(policy):
+    return ({('role', rid) for rid in ROLES}
+            | {('specialty', sid) for sid in _defaults()['specialty_catalog']}
+            | {('role', rid) for rid in policy.get('custom_roles', {})}
+            | {('specialty', sid) for sid in policy.get('custom_specialties', {})})
+
+
+def _validate_proposal_input(kind, item_id, spec, *, reason='', source='agent',
+                             sample_count=1, agents=None, policy=None):
+    _validate_proposal_key(kind, item_id)
+    if (kind, item_id) in _taxonomy_known(policy or {}):
+        raise ValueError(f'{kind} {item_id!r} is already solidified')
+    if not _text(reason, 200, allow_empty=True):
+        raise ValueError('proposal reason must be a string of at most 200 characters without control characters')
+    if source not in ('agent', 'cluster', 'dispatch'):
+        raise ValueError('proposal source must be agent, cluster or dispatch')
+    if type(sample_count) is not int or not 1 <= sample_count <= 100000:
+        raise ValueError('proposal sample_count must be an integer in 1..100000')
+    if kind == 'role':
+        _validate_custom_role(item_id, spec)
+        return normalize_custom_role(spec)
+    _validate_custom_specialty(item_id, spec, agents=agents)
+    return normalize_custom_specialty(spec)
+
+
+def load_taxonomy_proposals(*, budget_dir=None):
+    """Read cached proposals only; malformed stores never cause GET-side repairs."""
+    empty = dict(version=1, proposals=[], dismissed=[])
+    try:
+        state = _read_json(_proposals_path(budget_dir), empty)
+    except (OSError, ValueError, UnicodeError):
+        return empty
+    if (not isinstance(state, dict) or type(state.get('version')) is not int or state['version'] != 1
+            or not isinstance(state.get('proposals'), list) or not isinstance(state.get('dismissed'), list)):
+        return empty
+    # Check the whole cached record, including unknown metadata, so malformed
+    # escaped surrogates cannot leak through otherwise valid spec validation.
+    def valid_record(record):
+        if not isinstance(record, dict):
+            return False
+        try:
+            json.dumps(record, allow_nan=False, ensure_ascii=False).encode('utf-8')
+        except (ValueError, TypeError):
+            return False
+        return True
+
+    # Keep corrupt entries out of consumers, without rewriting the source file.
+    pending = []
+    for record in state['proposals']:
+        if not valid_record(record):
+            continue
+        try:
+            normalized = _validate_proposal_input(
+                record.get('kind'), record.get('id'), record.get('spec'),
+                reason=record.get('reason', ''), source=record.get('source', 'agent'),
+                sample_count=record.get('sample_count', 1))
+            if not _number(record.get('created_at')) or not _number(record.get('updated_at')):
+                continue
+        except (ValueError, TypeError):
+            continue
+        pending.append(dict(record, spec=normalized, label=normalized['label'],
+                            description=normalized.get('description') or '', reason=record.get('reason', ''),
+                            source=record.get('source', 'agent'), sample_count=record.get('sample_count', 1)))
+    dismissed = [record for record in state['dismissed'] if valid_record(record)
+                 and record.get('kind') in ('role', 'specialty') and _slug(record.get('id'))
+                 and _number(record.get('dismissed_at'))]
+    return dict(version=1, proposals=pending[-50:], dismissed=dismissed[-100:])
+
+
+def _locked_proposals_update(mutate, *, budget_dir=None):
+    path = _proposals_path(budget_dir)
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    # The budget directory may contain other caches; do not chmod its parent.
+    with os.fdopen(os.open(path + '.lock', os.O_CREAT | os.O_RDWR, 0o600), 'r+') as lock:
+        os.fchmod(lock.fileno(), 0o600)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        state = load_taxonomy_proposals(budget_dir=budget_dir)
+        result = mutate(state)
+        fd, tmp = tempfile.mkstemp(prefix='.taxonomy.', suffix='.tmp', dir=parent)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                json.dump(state, stream, indent=2, allow_nan=False)
+                stream.write('\n')
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        return result
+
+
+def _proposal_time(now):
+    cur = time.time() if now is None else now
+    if not _number(cur):
+        raise ValueError('now must be a finite timestamp')
+    return round(cur, 3)
+
+
+def propose_taxonomy_item(kind, item_id, spec, *, reason='', source='agent', sample_count=1,
+                          now=None, reg_mod=None, budget_dir=None):
+    reg_mod = reg_mod or _sibling('agent-registry.py')
+    registry = _registry(reg_mod)
+    cur = _proposal_time(now)
+
+    def validated():
+        return _validate_proposal_input(kind, item_id, spec, reason=reason, source=source,
+                                        sample_count=sample_count, agents=registry.get('agents', {}),
+                                        policy=load_policy(reg_mod, registry=registry))
+
+    validated()  # Invalid requests must not create directories or lock files.
+
+    def mutate(state):
+        normalized = validated()
+        previous = next((p for p in state['proposals'] if (p['kind'], p['id']) == (kind, item_id)), None)
+        record = dict(id=item_id, kind=kind, label=normalized['label'],
+                      description=normalized.get('description') or '', reason=reason, source=source,
+                      sample_count=sample_count, spec=normalized,
+                      created_at=previous['created_at'] if previous else cur, updated_at=cur)
+        state['proposals'] = [p for p in state['proposals'] if (p['kind'], p['id']) != (kind, item_id)]
+        state['proposals'] = (state['proposals'] + [record])[-50:]
+        if source in ('agent', 'dispatch'):
+            state['dismissed'] = [p for p in state['dismissed'] if (p['kind'], p['id']) != (kind, item_id)]
+        return record
+    return _locked_proposals_update(mutate, budget_dir=budget_dir)
+
+
+def approve_taxonomy_proposal(kind, item_id, *, spec_override=None, now=None, reg_mod=None,
+                              budget_dir=None, ledger_rows=None):
+    _validate_proposal_key(kind, item_id)
+    cur = _proposal_time(now)
+    reg_mod = reg_mod or _sibling('agent-registry.py')
+
+    def mutate(state):
+        record = next((p for p in state['proposals'] if (p['kind'], p['id']) == (kind, item_id)), None)
+        if record is None and spec_override is None:
+            raise PolicyNotFound(f'taxonomy proposal {kind}:{item_id} not found')
+        spec = spec_override if spec_override is not None else record['spec']
+        registry = _registry(reg_mod)
+        # Validate built-ins and structure here, but decide custom collisions
+        # only under routing.json.lock. Identical post-commit retries may clean
+        # up a proposal whose previous store replacement failed.
+        normalized = _validate_proposal_input(kind, item_id, spec, agents=registry.get('agents', {}))
+        saved = (save_custom_role if kind == 'role' else save_custom_specialty)(
+            item_id, normalized, now=cur, reg_mod=reg_mod, create_only=True, allow_identical=True)
+        approved = dict(record or dict(kind=kind, id=item_id, source='cluster', sample_count=1,
+                                        reason='', created_at=cur),
+                        spec=normalized, label=normalized['label'],
+                        description=normalized.get('description') or '', updated_at=cur)
+        state['proposals'] = [p for p in state['proposals'] if (p['kind'], p['id']) != (kind, item_id)]
+        state['dismissed'] = [p for p in state['dismissed'] if (p['kind'], p['id']) != (kind, item_id)]
+        return saved, approved
+    return _locked_proposals_update(mutate, budget_dir=budget_dir)
+
+
+def dismiss_taxonomy_proposal(kind, item_id, *, now=None, budget_dir=None):
+    _validate_proposal_key(kind, item_id)
+    cur = _proposal_time(now)
+
+    def mutate(state):
+        record = dict(kind=kind, id=item_id, dismissed_at=cur)
+        state['proposals'] = [p for p in state['proposals'] if (p['kind'], p['id']) != (kind, item_id)]
+        state['dismissed'] = ([p for p in state['dismissed'] if (p['kind'], p['id']) != (kind, item_id)]
+                              + [record])[-100:]
+        return record
+    return _locked_proposals_update(mutate, budget_dir=budget_dir)
+
+
+def discover_taxonomy_suggestions(rows, policy, registry, proposals_state, *, min_samples=5):
+    """Deterministic ledger signals, never persistence or dispatch."""
+    excluded = _taxonomy_known(policy)
+    excluded.update((p['kind'], p['id']) for key in ('proposals', 'dismissed')
+                    for p in proposals_state.get(key, []))
+    patterns = (
+        ('infra-ops', r'\b(vps|docker|deploy|openclash|nginx|ssh|systemd|tunnel|dns|firewall)\b',
+         'Infra / Deployment Ops', []),
+        ('security-audit', r'\b(security|csrf|xss|auth|token|secret|vuln|cve|sandbox)\b',
+         'Security / Auth Audit', ['readonly_verified']),
+        ('docs-authoring', r'\b(readme|changelog|docs?|guide|tutorial|markdown)\b',
+         'Documentation / Guides', []),
+        ('perf-profiling', r'\b(perf|benchmark|profil|latency|ttft|throughput|memory)\b',
+         'Performance / Profiling', []),
+        ('data-pipeline', r'\b(sql|sqlite|etl|csv|parquet|scrape|dataset|migration)\b',
+         'Data / SQL / Migrations', []),
+    )
+    explicit, clusters = {}, {}
+    compiled = [(sid, re.compile(pattern, re.I)) for sid, pattern, _, _ in patterns]
+    for row in rows:
+        if fleet_metrics.is_observation_only(row):
+            continue
+        specialty = row.get('specialty')
+        if specialty:
+            if _slug(specialty):
+                explicit[specialty] = explicit.get(specialty, 0) + 1
+            continue
+        text = ' '.join(value for value in (row.get('label'), row.get('task')) if isinstance(value, str))
+        for sid, pattern in compiled:
+            if pattern.search(text):
+                clusters[sid] = clusters.get(sid, 0) + 1
+    suggestions = {}
+
+    def add(sid, label, requires, count, reason):
+        if ('specialty', sid) not in excluded:
+            suggestions[sid] = dict(kind='specialty', id=sid, label=label, description='',
+                                    spec=dict(label=label, requires=requires, authority_agents=None),
+                                    source='cluster', sample_count=count, reason=reason)
+
+    for sid, count in sorted(explicit.items()):
+        if count >= 3:
+            add(sid, sid.replace('-', ' ').title(), [], count,
+                f'Observed {count} runs using unregistered specialty "{sid}"')
+    for sid, _, label, requires in patterns:
+        count = clusters.get(sid, 0)
+        if count >= min_samples and sid not in suggestions:
+            add(sid, label, requires, count, f'Observed {count} runs matching {label}')
+    return sorted(suggestions.values(), key=lambda p: (-p['sample_count'], p['id']))[:3]
+
+
+class _LegacyReadOnlyBudget:
+    """Compatibility for Phase 1: get_snapshot(False) refreshes; evaluate_budget
+    does not exist. Do not monkeypatch shared modules in a threaded HTTP server.
+    Read raw overrides/focus so their expiry cleanup cannot write during GET.
+    """
+    def __init__(self, budget, reg_mod, registry):
+        self.budget, self.reg_mod, self.registry = budget, reg_mod, registry
+
+    def get_snapshot(self, *, refresh=False, now=None):
+        assert not refresh
+        snap = _read_json(self.budget._snapshot_path(), {})
+        return snap if isinstance(snap, dict) else {}
+
+    def evaluate_budget(self, snap, *, now, conv_id=None):
+        overrides = _read_json(self.budget._overrides_path(), {})
+        overrides = {key: value for key, value in overrides.items() if isinstance(value, dict)} if isinstance(overrides, dict) else {}
+        path = self.reg_mod._config_path('english-gate.json', 'AGY_FLEET_CONFIG', fallback=False)
+        cfg = _read_json(path, {})
+        # active_focus_pool itself is read-only; load_config would expire and
+        # persist state. Sanitize expiry locally, retaining session precedence.
+        def active(entry):
+            if not isinstance(entry, dict) or not isinstance(entry.get('agents'), list):
+                return None
+            expiry = entry.get('expires_at')
+            return entry if expiry is None or (_number(expiry) and expiry > now) else None
+
+        cfg = cfg if isinstance(cfg, dict) else {}
+        sessions = cfg.get('session_only') or {}
+        readonly_cfg = dict(only_agents=active(cfg.get('only_agents')),
+                            session_only={key: active(value) for key, value in sessions.items()}
+                            if isinstance(sessions, dict) else {})
+        gate_mod = _sibling('fleet-gate.py')
+        active_rule = getattr(gate_mod, 'active_gate_rule', None)
+        if callable(active_rule):
+            gate_rule = active_rule(readonly_cfg, conv_id=conv_id)
+        else:
+            # Legacy gate module: read the mode straight from config before the
+            # allowlist-only 3-tuple so a deny list is never inverted.
+            gate_rule = _gate_rule_from_cfg(readonly_cfg, conv_id)
+            legacy = getattr(gate_mod, 'active_focus_pool', None)
+            if gate_rule is None and callable(legacy):
+                gate_rule = legacy(readonly_cfg, conv_id=conv_id)
+        # overrides.json is read raw (elapsed cooldowns unpruned): pass it as raw_overrides too so
+        # an elapsed-but-unconfirmed cooldown keeps the pool refresh_pending/COOLDOWN (T128 P1 #3).
+        return self.budget.evaluate_all(snap, overrides=overrides, reg_data=self.registry,
+                                        gate_pool=gate_rule, now=now, raw_overrides=overrides)
+
+
+def _median(values):
+    # Divide first to avoid overflowing the mean of two large finite values.
+    values = sorted(v for v in values if _number(v))
+    if not values:
+        return None
+    mid = len(values) // 2
+    return values[mid] if len(values) % 2 else values[mid - 1] / 2 + values[mid] / 2
+
+
+def _label(run, outcomes):
+    label, source, trusted = fleet_metrics.trusted_outcome(run, outcomes)
+    # Active clips and neutral exits need trusted quality ratings. Automatic
+    # failures on unknown exits likewise cannot assess an artifact.
+    kind = fleet_metrics.classify_exit_kind(run)
+    if not trusted and (kind in ('active_clip', 'neutral')
+                        or (kind == 'unknown' and label == 'fail' and source == 'auto-exit')):
+        return 'unrated'
+    return label
+
+
+def _exit_kind(run):
+    return classify_exit_kind(run)
+
+
+def _bad_exit(run):
+    return _exit_kind(run) == 'hard_failure'
+
+
+def _thinking_adjust(thinking, default_thinking, role_min_tier):
+    """Scale effort against a role-appropriate reference, keeping L1 penalties gentle."""
+    cur_r = THINK_RANK.get(thinking)
+    if cur_r is None:
+        return 0.0, 1.0, 1.0
+    def_r = THINK_RANK.get(default_thinking)
+    if role_min_tier <= 1:
+        ref_r = min(THINK_RANK['medium'], def_r) if def_r is not None else THINK_RANK['medium']
+    else:
+        ref_r = def_r if def_r is not None else THINK_RANK['high']
+    diff = cur_r - ref_r
+    if diff == 0:
+        return 0.0, 1.0, 1.0
+    if role_min_tier <= 1:
+        steps = abs(diff)
+        if diff < 0:
+            qual_pen = min(0.24, steps * 0.04) if cur_r <= 1 else min(0.18, steps * 0.015)
+            return (-round(qual_pen, 6), round(max(0.65, 1.0 - steps * 0.10), 6),
+                    round(max(0.70, 1.0 - steps * 0.08), 6))
+        return (round(min(0.015, steps * 0.006), 6),
+                round(min(1.45, 1.0 + steps * 0.12), 6),
+                round(min(1.35, 1.0 + steps * 0.10), 6))
+    if diff < 0:
+        steps = -diff
+        qual_pen = round(min(0.32 if role_min_tier >= 2 else 0.24,
+                             steps * (0.075 if role_min_tier >= 2 else 0.035)), 6)
+        dur_scale = round(max(0.65, 1.0 - steps * 0.06), 6)
+        qw_scale = round(max(0.70, 1.0 - steps * 0.05), 6)
+        return -qual_pen, dur_scale, qw_scale
+    # Slightly higher thinking than default: modest quality bump, slower & heavier quota.
+    steps = diff
+    qual_bump = round(min(0.02, steps * 0.01), 6)
+    dur_scale = round(min(1.35, 1.0 + steps * 0.15), 6)
+    qw_scale = round(min(1.30, 1.0 + steps * 0.12), 6)
+    return qual_bump, dur_scale, qw_scale
+
+
+def _runtime_evidence(rows, prior_dur, config):
+    completed, censored, missing_censor_n = [], [], 0
+    for row in rows:
+        exit_class = str(row.get('exit_class') or '')
+        if fleet_metrics.is_active_clip(exit_class):
+            timing = row.get('timing')
+            elapsed = timing.get('censor_elapsed_s') if isinstance(timing, dict) else None
+            if _number(elapsed, maximum=math.inf) and elapsed > 0:
+                censored.append(elapsed)
+            else:
+                missing_censor_n += 1
+        elif not exit_class.startswith('timeout') and _exit_kind(row) not in ('running', 'neutral'):
+            timing = row.get('timing')
+            elapsed = timing.get('execution_elapsed_s') if isinstance(timing, dict) else None
+            if not (_number(elapsed, maximum=math.inf) and elapsed > 0):
+                elapsed = row.get('duration_s')
+            if _number(elapsed, maximum=math.inf):
+                completed.append(elapsed)
+    # Gamma(shape=a, rate=b) on the exponential hazard. A completed run
+    # adds an event and exposure; an active clip adds only pre-teardown exposure.
+    k, alpha = config['prior_weight'], config['target_tail_probability']
+    exposure = sum(completed) + sum(censored)
+    a, b = k + 1 + len(completed), k * prior_dur + exposure
+    model = dict(kind='gamma_exponential', a=a, b=b, completed_n=len(completed),
+                 censored_n=len(censored), missing_censor_n=missing_censor_n,
+                 exposure_s=exposure, extrapolated=not completed)
+    recommended = min(3600, max(30, int(math.ceil(b * (alpha ** (-1.0 / a) - 1.0)))))
+    return dict(duration_model=model, est_dur_s=b / (a - 1),
+                recommended_timeout_s=recommended, dur_p50_s=_median(completed), duration_n=len(completed))
+
+
+def _survival(model, seconds):
+    return (model['b'] / (model['b'] + max(0.0, seconds))) ** model['a']
+
+
+def _runtime_budget(candidate, role, override, cfg=None):
+    model = candidate['duration_model']
+    deadline = override.get('deadline_s') or (cfg or ROLES[role])['deadline_s']
+    budget = override.get('timeout_s') or candidate['recommended_timeout_s']
+    a, b = model['a'], model['b']
+    occupied = (b / (a - 1)) * (1.0 - (b / (b + budget)) ** (a - 1))
+    candidate.update(effective_deadline_s=deadline, effective_timeout_s=budget,
+                     timeout_risk_at_deadline=_survival(model, deadline),
+                     timeout_risk_at_budget=_survival(model, budget), expected_occupied_s=occupied)
+
+
+def _evidence(rows, outcomes, tier, prior_dur, prior_api, prior_clean=None, timeout_model=None):
+    rows = [row for row in rows if not fleet_metrics.is_observation_only(row)]
+    total = len(rows)
+    rows = [row for row in rows if _exit_kind(row) != 'running']
+    rated = [row for row in rows if _label(row, outcomes) in ('clean', 'rework', 'takeover', 'fail')]
+    clean = sum(_label(row, outcomes) == 'clean' for row in rated)
+    unrated_rows = [row for row in rows if _label(row, outcomes) not in ('clean', 'rework', 'takeover', 'fail')]
+    unrated_bad = sum(_bad_exit(row) for row in unrated_rows)
+    # Unrated successes are runtime evidence, not quality evidence: they cannot
+    # displace rated bad outcomes or hard failures from the recent-five window.
+    recent = sorted((row for row in rows if _label(row, outcomes) in ('clean', 'rework', 'takeover', 'fail')
+                     or _bad_exit(row)), key=lambda row: row.get('ts', 0), reverse=True)[:5]
+    bad = [_label(row, outcomes) in ('fail', 'rework', 'takeover') or _bad_exit(row) for row in recent]
+    trusted_rated_n = sum(fleet_metrics.trusted_outcome(row, outcomes)[2] for row in rated)
+    costs = [row.get('cost_api_eq') for row in rows if _number(row.get('cost_api_eq'))]
+    api = _median(costs)
+    n, rn = len(rows), len(rated)
+    conv_ids = {str(r.get('parent_conv_id')).strip() for r in rows
+                if isinstance(r.get('parent_conv_id'), str) and str(r.get('parent_conv_id')).strip()}
+    clustered_n = sum(1 for r in rows if isinstance(r.get('parent_conv_id'), str)
+                      and str(r.get('parent_conv_id')).strip())
+    base_prior = max(0.35, min(0.98, prior_clean if _number(prior_clean) else TIER_PRIORS.get(tier, TIER_PRIORS[1])))
+    # Execution reliability and artifact quality have separate evidence. Hard
+    # failures count only as execution failures, even with an auto-exit label.
+    exec_ok = sum(fleet_metrics.execution_fact(row) in ('ok', 'ok_extended') for row in rows)
+    exec_fail = sum(_bad_exit(row) for row in rows)
+    rated_art = [row for row in rated if not _bad_exit(row)]
+    rated_ok_art = sum(fleet_metrics.execution_fact(row) in ('ok', 'ok_extended') for row in rated_art)
+    art_clean = sum(_label(row, outcomes) == 'clean' for row in rated_art)
+    p_exec_prior, p_art_prior = base_prior ** 0.35, base_prior ** 0.65
+    p_exec = (K0 * p_exec_prior + exec_ok) / (K0 + exec_ok + exec_fail)
+    p_art = (K0 * p_art_prior + art_clean) / (K0 + len(rated_art))
+    p_clean = base_prior if exec_ok == 0 and exec_fail == 0 and not rated_art else p_exec * p_art
+    runtime = _runtime_evidence(rows, prior_dur, timeout_model or
+                                dict(prior_weight=K0, target_tail_probability=0.10))
+    return dict(
+        n=n, in_flight_n=total - n, rated_n=rn, trusted_rated_n=trusted_rated_n, clean_count=clean,
+        conv_n=len(conv_ids), unclustered_n=n - clustered_n,
+        fail_or_rework_count=sum(_label(row, outcomes) in ('fail', 'rework') for row in rated),
+        bad_rated_count=sum(_label(row, outcomes) in ('fail', 'rework', 'takeover') for row in rated),
+        unrated_bad_count=unrated_bad, recent_n=len(recent), recent_bad=sum(bad),
+        degraded=len(recent) >= 2 and sum(bad) >= 2,
+        active_timeout_count=sum(_exit_kind(row) == 'active_clip' for row in rows),
+        hard_failure_count=exec_fail,
+        unknown_exit_count=sum(_exit_kind(row) == 'unknown' for row in rows),
+        evidence='prior' if n == 0 else ('low_n' if n < 20 else 'established'),
+        clean_rate=clean / rn if rn else None, api_eq_p50_usd=api, priced_n=len(costs),
+        p_clean=p_clean, p_exec=p_exec, p_artifact_clean=p_art, exec_ok_count=exec_ok,
+        quality_coverage=rated_ok_art / exec_ok if exec_ok else None, **runtime,
+        base_api_eq_usd=(K0 * prior_api + len(costs) * api) / (K0 + len(costs)) if api is not None else prior_api,
+    )
+
+
+def _prior_duration(profile, role, inherit_from=None):
+    prior = profile.get('prior_dur_s', 120.0)
+    if not isinstance(prior, dict):
+        return float(prior)
+    if role in prior:
+        return float(prior[role])
+    if inherit_from and inherit_from in prior:
+        return float(prior[inherit_from])
+    return float(prior.get('default', 120.0))
+
+
+def _tail_quantile(model, tail):
+    """Predictive Lomax quantile: seconds after which only `tail` of runs are still going."""
+    return model['b'] * (tail ** (-1.0 / model['a']) - 1.0)
+
+
+def _normalize_gate_rule(gate_pool_or_rule):
+    """Accept a legacy 3-tuple, a 4-tuple, or an only/exclude rule dictionary."""
+    if gate_pool_or_rule is None:
+        return None
+    scope, agents, expiry, mode = 'global', None, None, 'only'
+    if isinstance(gate_pool_or_rule, dict):
+        scope = gate_pool_or_rule.get('scope', 'global')
+        agents = gate_pool_or_rule.get('agents')
+        expiry = gate_pool_or_rule.get('expires_at')
+        mode = gate_pool_or_rule.get('mode', 'only')
+    elif isinstance(gate_pool_or_rule, (tuple, list)) and len(gate_pool_or_rule) in (3, 4):
+        scope, agents, expiry = gate_pool_or_rule[:3]
+        if len(gate_pool_or_rule) == 4:
+            mode = gate_pool_or_rule[3]
+    else:
+        return None
+    if not isinstance(agents, (tuple, list)):
+        return None
+    agents = list(dict.fromkeys(str(agent).strip().lower() for agent in agents if str(agent).strip()))
+    if not agents or (expiry is not None and not _number(expiry)):
+        return None
+    return dict(scope=str(scope or 'global'), mode='exclude' if mode == 'exclude' else 'only',
+                agents=agents, expires_at=float(expiry) if expiry is not None else None)
+
+
+def _pool_overlay(pool, pools, focus, simulate, reg_mod, now):
+    own = pools.get(pool) or {}
+    primary = pools.get(own.get('shared_account_with')) or own
+    related = [own, primary] + [pools.get(alias) or {} for alias in own.get('shared_aliases', [])]
+    cooldowns = [rec for rec in related if rec.get('state') == 'COOLDOWN']
+    state = 'COOLDOWN' if cooldowns else primary.get('state', 'NORMAL')
+    rule = _normalize_gate_rule(focus)
+    agents = rule['agents'] if rule else []
+    rule_mode = rule['mode'] if rule else 'only'
+    in_list = bool(rule and (pool in agents or reg_mod.pool_to_gate_backend(pool) in agents))
+    if rule_mode == 'exclude':
+        # Deny lists never turn the complement into a burn-first allowlist.
+        focused = False
+        focus_allowed = not in_list
+        # Deny lists stay hard gates even in --no-burn simulation.
+        focus_excluded = bool(in_list)
+    else:
+        focused = bool(rule and in_list)
+        focus_allowed = bool(rule is None or focused)
+        focus_excluded = bool(rule is not None and not focused and not simulate)
+    h5_rem = None
+    burst_guarded = False
+    for rec in related:
+        h5_resets = rec.get('window_5h_resets_at')
+        # Each shared record's headroom/guard expires with its own 5h window.
+        if _number(h5_resets) and h5_resets <= now:
+            continue
+        rem = rec.get('window_5h_rem_pct')
+        if _number(rem):
+            h5_rem = min(h5_rem, rem) if h5_rem is not None else rem
+        conserving = rec.get('state') == 'CONSERVE' or (rec is primary and state == 'CONSERVE')
+        if (rec.get('burst_guarded') or (_number(rem) and rem < 50.0)
+                or (conserving and rec.get('conserve_scope') in ('5h', 'both'))):
+            burst_guarded = True
+    credits_count = max((int(rec.get('reset_credits_count') or 0)
+                         for rec in related if not isinstance(rec.get('reset_credits_count'), bool)), default=0)
+    credit_ends = [rec.get('reset_credits_soonest') for rec in related
+                   if _number(rec.get('reset_credits_soonest')) and rec['reset_credits_soonest'] > now]
+    credit_hrs = (min(credit_ends) - now) / 3600 if credit_ends else None
+    has_expiring_credit = credits_count > 0 and _number(credit_hrs) and credit_hrs <= 72.0
+    extra_hrs = None
+    has_announced_reset = False
+    for rec in related:
+        reset_at = rec.get('extra_reset_at')
+        if reset_at is not None:
+            # Absolute timestamps supersede cached hours and expire all metadata.
+            if not _finite_number(reset_at) or reset_at <= now:
+                continue
+            hrs = (reset_at - now) / 3600
+        else:
+            hrs = rec.get('extra_reset_hours_left')
+        has_announced_reset = has_announced_reset or bool(rec.get('announced_reset'))
+        if _number(hrs, maximum=math.inf) and hrs > 0:
+            extra_hrs = min(extra_hrs, hrs) if extra_hrs is not None else hrs
+    has_announced_reset = bool(has_announced_reset or (_number(extra_hrs) and extra_hrs <= 72.0))
+    wk_resets = primary.get('weekly_resets_at')
+    wk_hrs = primary.get('weekly_hours_left')
+    if not _number(wk_hrs):
+        wk_hrs = (wk_resets - now) / 3600 if _number(wk_resets) and wk_resets > now else None
+    burn_candidate = (state == 'EXPIRING_SURPLUS' or has_expiring_credit
+                      or has_announced_reset or focused) and state != 'COOLDOWN'
+    # 5h burst guard pauses automatic burn (manual /fleet only focus still overrides).
+    burst_paused = burst_guarded and not focused
+    lambda_normal = 2.6 if state == 'CONSERVE' else (1.8 if burst_guarded else 1.0)
+    burn_requested = bool(burn_candidate and not burst_paused)
+    burn_reason = ('focus_pool' if focused else 'expiring_credit' if has_expiring_credit else
+                   'announced_reset' if has_announced_reset and _number(extra_hrs)
+                   and (not _number(wk_hrs) or extra_hrs <= wk_hrs) else 'expiring_surplus')
+    burn_horizons = [hrs for hrs in (wk_hrs, credit_hrs if has_expiring_credit else None,
+                                    extra_hrs if has_announced_reset else None)
+                     if _number(hrs) and hrs > 0]
+    burn_hrs = min(burn_horizons) if burn_horizons else None
+    time_discount = (round(0.02 + 0.23 * min(1.0, max(0.0, (burn_hrs - 12.0) / 60.0)), 4)
+                     if _number(burn_hrs) else 0.05)
+    net_surplus = primary.get('net_surplus_pct')
+    if not _finite_number(net_surplus):
+        net_surplus = own.get('net_surplus_pct')
+    surplus_urgency = None
+    discount = time_discount
+    if burn_reason == 'expiring_surplus' and _finite_number(net_surplus) and _number(burn_hrs):
+        usable_hrs = max(float(burn_hrs), 6.0)
+        surplus_urgency = round(min(1.0, max(0.0, (max(0.0, float(net_surplus)) / usable_hrs) / 2.5)), 4)
+        discount = round(0.25 - 0.23 * surplus_urgency, 4)
+    lambda_burn = discount if burn_requested else lambda_normal
+    burn = bool(not simulate and burn_requested)
+    lam = lambda_burn
+    if simulate:
+        # Legacy UI simulation deliberately removes focus/burn and burst pricing;
+        # the strict same-focus counterfactual below instead uses lambda_normal.
+        lam = 2.6 if state == 'CONSERVE' and not (focused or has_expiring_credit or has_announced_reset) else 1.0
+    if not burn:
+        burn_reason = None
+    remaining = []
+    for rec in cooldowns:
+        until = rec.get('cooldown_until')
+        ends = [until] if _number(until) and until > now else [rec.get('window_5h_resets_at'), rec.get('weekly_resets_at')]
+        remaining.extend((end - now) / 3600 for end in ends if _number(end) and end > now)
+    return dict(pool_state=state, pool_telemetry_known=bool(own), lambda_pool=lam, is_burn=burn,
+                lambda_normal=lambda_normal, lambda_burn=lambda_burn, burn_requested=burn_requested,
+                focus_allowed=focus_allowed, burn_reason=burn_reason,
+                burn_hours_left=round(burn_hrs, 2) if _number(burn_hrs) else None,
+                burst_guarded=burst_guarded,
+                window_5h_rem_pct=round(h5_rem, 1) if _number(h5_rem) else None,
+                reset_credits_count=credits_count,
+                credit_hours_left=round(credit_hrs, 2) if _number(credit_hrs) else None,
+                weekly_hours_left=round(wk_hrs, 2) if _number(wk_hrs) else None,
+                net_surplus_pct=round(float(net_surplus), 2) if _finite_number(net_surplus) else None,
+                extra_reset_hours_left=round(extra_hrs, 2) if _number(extra_hrs) else None,
+                surplus_urgency=surplus_urgency,
+                cooldown_hours_left=min(remaining) if remaining else None,
+                focus_excluded=focus_excluded)
+
+
+def _base_cost(candidate, role, base_quota, use_normal_lambda=False, cfg=None):
+    api_key = candidate['billing_mode'] == 'api_key'
+    cash = candidate['direct_api_usd'] if api_key else 0.0
+    lam = candidate['lambda_normal'] if use_normal_lambda else candidate['lambda_pool']
+    sub_unit = (candidate['sub_amortized_usd'] if candidate['pricing_source'] == 'subscription_plan'
+                else base_quota * candidate['qw'])
+    quota = 0.0 if api_key else sub_unit * lam
+    return cash + quota + candidate['expected_occupied_s'] / 60 * (cfg or ROLES[role])['wait_usd_per_min']
+
+
+def _score(candidate, role, trial, escalation_base_cost, base_quota, cfg=None):
+    p, occupied, lam = (candidate[key] for key in ('p_clean', 'expected_occupied_s', 'lambda_pool'))
+    api_key = candidate['billing_mode'] == 'api_key'
+    cash = candidate['direct_api_usd'] if api_key else 0.0
+    sub_unit = (candidate['sub_amortized_usd'] if candidate['pricing_source'] == 'subscription_plan'
+                else base_quota * candidate['qw'])
+    degraded = candidate['degraded']
+    is_trial = (role != 'review' and trial['enabled'] and role in trial['roles'] and candidate['n'] < trial['max_n']
+                and candidate['agent_id'] not in trial['exclude_agents'] and not degraded)
+    candidate['is_trial'] = is_trial
+    cfg = cfg or ROLES[role]
+    bad_outcome = cfg.get('bad_outcome_usd') or 0.0
+    risk_budget = candidate['timeout_risk_at_budget']
+    finished_budget = 1.0 - risk_budget
+    # A finished-but-bad result costs a rescue run plus the full damage of the bad
+    # outcome; a timeout costs a rescue run plus half the damage (nothing wrong shipped,
+    # but the deadline slipped). Both segments stay disjoint in finished/timeout mass.
+    ec = dict(quota=0.0 if api_key else sub_unit * lam, cash=cash,
+              wait=(occupied / 60) * cfg['wait_usd_per_min'],
+              rework=finished_budget * (1 - p) * (escalation_base_cost + bad_outcome) * (1.5 if degraded else 1.0),
+              timeout=risk_budget * (escalation_base_cost + bad_outcome * 0.5),
+              takeover=0.45 * (1 - p * finished_budget) ** 2,
+              trial_credit=trial['bonus_usd'] if is_trial else 0.0)
+    ec['unsubsidized_total'] = sum(v for k, v in ec.items() if k != 'trial_credit')
+    ec['rank_total'] = ec['unsubsidized_total'] - ec['trial_credit']
+    ec['total'] = max(0.01, ec['rank_total'])
+    ec['basis'] = {'effective': {key: ec[key] for key in ('quota', 'cash', 'total', 'rank_total')}}
+    for basis, unit in (('sub_cash', cash if api_key else sub_unit), ('api_list', candidate['direct_api_usd'])):
+        rt = unit + ec['wait'] + ec['rework'] + ec['timeout'] + ec['takeover'] - ec['trial_credit']
+        ec['basis'][basis] = dict(quota=0.0, cash=unit, total=max(0.01, rt), rank_total=rt)
+    deadline = candidate['effective_deadline_s']
+    horizon = min(deadline, candidate['effective_timeout_s'])
+    risk_horizon = _survival(candidate['duration_model'], horizon)
+    finished_horizon = 1.0 - risk_horizon
+    by_deadline = p * finished_horizon
+    weight = 45.0 if cfg['min_tier'] >= 3 else 28.0
+    loss = dict(quality=weight * finished_horizon * (1 - p) * (1.35 if degraded else 1.0),
+                timeout=weight * risk_horizon,
+                time=min(30.0, 14.0 * occupied / deadline), cash=min(20.0, cash * 25.0),
+                quota=0.0 if api_key else min(25.0, (sub_unit / max(0.01, base_quota)) * lam * 6.5),
+                trial_credit=trial['bonus_loss'] if is_trial else 0.0)
+    loss['unsubsidized_total'] = sum(v for k, v in loss.items() if k != 'trial_credit')
+    loss['rank_total'] = loss['unsubsidized_total'] - loss['trial_credit']
+    loss['total'] = max(0.5, loss['rank_total'])
+    candidate.update(ec=ec, loss=loss, p_clean_by_D=by_deadline, escalation_target_base_cost=escalation_base_cost)
+
+
+def _rank(candidates, engine, prefer_authority=False, *, unsubsidized=False):
+    return sorted(candidates, key=lambda c: (not c['authority_match'] if prefer_authority else False,
+                                            c[engine]['unsubsidized_total' if unsubsidized else 'rank_total'],
+                                            c['est_dur_s'], -c['p_clean'],
+                                            c['agent_id'], not c['default_thinking'], c['thinking']))
+
+
+def _diff(ranked, engine):
+    if len(ranked) < 2:
+        return 'Only one eligible candidate.' if ranked else 'No eligible candidates.'
+    first, second = ranked[:2]
+    fields = [key for key in first[engine] if key not in ('total', 'rank_total', 'unsubsidized_total', 'basis')]
+    key = max(fields, key=lambda field: abs(first[engine][field] - second[engine][field]))
+    delta = first[engine][key] - second[engine][key]
+    units = 'USD' if engine == 'ec' else 'loss points'
+    direction = 'more' if delta > 0 else 'less' if delta < 0 else 'equal'
+    if key == 'trial_credit':
+        direction = 'more credit' if delta > 0 else 'less credit' if delta < 0 else 'equal credit'
+    return (f"{first['pair_id']} ranks ahead of {second['pair_id']}; largest component delta is "
+            f"{key}: {abs(delta):.3f} {units} ({direction}).")
+
+
+def _bare_model_key(model):
+    raw = str(model or '').strip().lower()
+    bare = raw.split('/')[-1].strip() if raw else ''
+    for suffix in ('-low', '-medium', '-high', '-xhigh'):
+        if bare.endswith(suffix):
+            bare = bare[:-len(suffix)]
+            break
+    return bare
+
+
+_GRAY_SUFFIX_RE = re.compile(r'-(?:contributor|tiered|preview|experimental|exp|beta|alpha|canary|rc\d*|latest)$')
+_FULL_VARIANT_RE = re.compile(r'-full(?=-\d|$)')
+
+
+def _model_variant_stem(model):
+    stem = _bare_model_key(model)
+    while True:
+        stripped = _GRAY_SUFFIX_RE.sub('', stem)
+        if stripped == stem:
+            return stem
+        stem = stripped
+
+
+def _model_full_fallback_stem(stem):
+    return _FULL_VARIANT_RE.sub('', stem)
+
+
+_BUDGET_HELPER_CACHE = None
+
+
+def _budget_helper(budget_mod=None):
+    global _BUDGET_HELPER_CACHE
+    fn = getattr(budget_mod, 'all_focus_pools_cooled', None) if budget_mod is not None else None
+    if callable(fn):
+        return budget_mod
+    if _BUDGET_HELPER_CACHE is not None:
+        return _BUDGET_HELPER_CACHE
+    try:
+        mod = _sibling('agent-budget.py')
+        if callable(getattr(mod, 'all_focus_pools_cooled', None)):
+            _BUDGET_HELPER_CACHE = mod
+            return mod
+    except Exception:
+        pass
+    return None
+
+
+def _focus_all_cooled(allowed, budget_mod, cur, snap=None, overrides=None):
+    """Strict ALL-pools cooldown check via canonical budget helper.
+
+    Positive exhaustion is judged only against the RAW snapshot plus active raw
+    overrides, never against evaluate_all's classified pools, whose synthetic
+    recovery_unconfirmed COOLDOWN must not relax a focus/exclude restriction.
+    """
+    try:
+        lst = [str(a).strip() for a in (allowed or []) if str(a).strip()]
+    except Exception:
+        return False
+    if not lst:
+        return False
+    helper_snap = snap if isinstance(snap, dict) else None
+    if overrides is None:
+        path_fn = getattr(budget_mod, '_overrides_path', None)
+        if callable(path_fn):
+            try:
+                raw = _read_json(path_fn(), {})
+                overrides = {k: v for k, v in raw.items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
+            except Exception:
+                overrides = None
+    helper = _budget_helper(budget_mod)
+    if helper is None:
+        return False
+    try:
+        return bool(helper.all_focus_pools_cooled(lst, now=cur, snap=helper_snap, overrides=overrides))
+    except Exception:
+        return False
+
+
+# Mirrors fleet-gate.py VALID_BACKENDS: the exclude-fallback universe when no agent is registered.
+_BUILTIN_GATE_BACKENDS = ('claude', 'pi', 'omp', 'muse', 'codex', 'grok', 'kimi', 'agy', 'agy-3p')
+
+
+def _exclude_fallback_backends(agents, excluded, reg_mod):
+    """Non-excluded gate backends from the canonical registered agent pools (fleet-gate parity)."""
+    def gate_backend(pool_name):
+        try:
+            return reg_mod.pool_to_gate_backend(pool_name)
+        except Exception:
+            return {'gpt-pi': 'pi', 'gpt-omp': 'omp'}.get(pool_name, pool_name)
+    registered = list(dict.fromkeys(
+        gate_backend(a.get('pool') or '') for a in (agents or {}).values()
+        if isinstance(a, dict) and a.get('pool'))) or list(_BUILTIN_GATE_BACKENDS)
+    excluded = set(excluded or [])
+    return [backend for backend in registered if backend and backend not in excluded]
+
+
+def _gate_rule_from_cfg(cfg, conv_id=None):
+    """Mode-preserving rule from an already expiry-sanitized gate config (session wins)."""
+    if not isinstance(cfg, dict):
+        return None
+    def entry_rule(entry, scope):
+        if not isinstance(entry, dict) or not isinstance(entry.get('agents'), list) or not entry['agents']:
+            return None
+        return _normalize_gate_rule(dict(scope=scope, mode=entry.get('mode', 'only'),
+                                         agents=entry['agents'], expires_at=entry.get('expires_at')))
+    sessions = cfg.get('session_only')
+    if conv_id and isinstance(sessions, dict):
+        rule = entry_rule(sessions.get(str(conv_id)), 'session')
+        if rule is not None:
+            return rule
+    return entry_rule(cfg.get('only_agents'), 'global')
+
+
+def _find_profile_donor(aid, agent, agents, profiles):
+    """Best curated same-model donor id for an unprofiled agent, else None."""
+    agent = agent if isinstance(agent, dict) else {}
+    agents = agents if isinstance(agents, dict) else {}
+    target_bare = _bare_model_key(agent.get('model'))
+    if not target_bare:
+        return None
+    target_stem = _model_variant_stem(agent.get('model'))
+    target_no_full = _model_full_fallback_stem(target_stem)
+    donors = []
+    for other_id, other_agent in agents.items():
+        if other_id == aid or other_id not in profiles or not isinstance(other_agent, dict):
+            continue
+        donor_bare = _bare_model_key(other_agent.get('model'))
+        if not donor_bare:
+            continue
+        route_mismatch = 0 if agent.get('route') and other_agent.get('route') == agent.get('route') else 1
+        if donor_bare == target_bare:
+            donors.append((0, route_mismatch, -len(donor_bare), other_id))
+            continue
+        donor_stem = _model_variant_stem(other_agent.get('model'))
+        if len(target_stem) >= 5 and '-' in target_stem and donor_stem == target_stem:
+            donors.append((1, route_mismatch, -len(donor_bare), other_id))
+        elif (target_no_full != target_stem and len(target_no_full) >= 5 and '-' in target_no_full
+              and donor_stem == target_no_full):
+            donors.append((2, route_mismatch, -len(donor_bare), other_id))
+    donors.sort()
+    return donors[0][-1] if donors else None
+
+
+def _resolve_agent_profile(aid, agent, agents, profiles, adapter, adapter_caps):
+    profiles = profiles or {}
+    if aid in profiles:
+        return profiles[aid]
+    agent = agent if isinstance(agent, dict) else {}
+    agents = agents if isinstance(agents, dict) else {}
+    adapter_caps = adapter_caps if isinstance(adapter_caps, dict) else {}
+    acap = adapter_caps.get(adapter, {}) if isinstance(adapter_caps.get(adapter, {}), dict) else {}
+    donor_id = _find_profile_donor(aid, agent, agents, profiles)
+    if donor_id is not None:
+        inherited = copy.deepcopy(profiles[donor_id])
+        caps = dict(inherited.get('capabilities') or {})
+        caps['readonly_verified'] = acap.get('readonly_verified') is True
+        if acap.get('no_tools_ok') is False:
+            caps['no_tools_ok'] = False
+        inherited['capabilities'] = caps
+        if not _number(inherited.get('prior_api_eq_usd')):
+            inherited['prior_api_eq_usd'] = 0.25
+        if not _number(inherited.get('qw')):
+            inherited['qw'] = 1.0
+        if inherited.get('prior_dur_s') is None and inherited.get('prior_duration_s') is None:
+            inherited['prior_dur_s'] = 45.0
+        if inherited.get('prior_dur_s') is not None:
+            inherited.setdefault('prior_duration_s', inherited['prior_dur_s'])
+        # Never copy specialty authorities onto a different agent id,
+        # and never fill role tiers the donor intentionally omitted.
+        inherited['specialty_authorities'] = []
+        inherited['roles'] = dict(inherited.get('roles') or {})
+
+        def _remap_escalation_target(raw_target):
+            if not isinstance(raw_target, str) or not raw_target.strip():
+                return raw_target
+            my_route = agent.get('route')
+            if not my_route:
+                return raw_target
+            t_aid, sep, t_th = raw_target.strip().partition(':')
+            t_agent = agents.get(t_aid)
+            if not isinstance(t_agent, dict) or t_agent.get('route') == my_route:
+                return raw_target
+            t_bare = _bare_model_key(t_agent.get('model'))
+            if not t_bare:
+                return raw_target
+            peers = []
+            for other_id, other_agent in agents.items():
+                if other_id == aid or other_id == t_aid or not isinstance(other_agent, dict):
+                    continue
+                if other_agent.get('route') != my_route:
+                    continue
+                if _bare_model_key(other_agent.get('model')) == t_bare:
+                    peers.append((0 if other_agent.get('pool') == agent.get('pool') else 1, other_id))
+            if not peers:
+                return raw_target
+            peers.sort()
+            peer_id = peers[0][1]
+            return f'{peer_id}:{t_th}' if sep else peer_id
+
+        esc = inherited.get('escalate_to')
+        if isinstance(esc, str):
+            inherited['escalate_to'] = _remap_escalation_target(esc)
+        elif isinstance(esc, dict):
+            inherited['escalate_to'] = {k: _remap_escalation_target(v) for k, v in esc.items()}
+        return inherited
+    try:
+        burn_weight = float(agent.get('burn_weight') or 1.0)
+    except (TypeError, ValueError):
+        burn_weight = 1.0
+    if not math.isfinite(burn_weight):
+        burn_weight = 1.0
+    model_l = str(agent.get('model') or '').lower()
+    if 'gemini' in model_l or 'google' in model_l:
+        family = 'google'
+    elif 'claude' in model_l or 'opus' in model_l or 'sonnet' in model_l:
+        family = 'claude'
+    elif 'gpt' in model_l or 'codex' in model_l:
+        family = 'gpt'
+    elif 'kimi' in model_l or 'k3' in model_l:
+        family = 'kimi'
+    elif 'muse' in model_l:
+        family = 'muse'
+    else:
+        provider = model_l.split('/')[0].strip() if '/' in model_l else ''
+        bare = _bare_model_key(agent.get('model'))
+        family = provider if provider and provider != bare else (bare.split('-')[0] if bare else 'unknown')
+    caps = {'write': acap.get('write') is not False,
+            'no_tools_ok': bool(acap.get('no_tools_ok', False)),
+            'long_ctx_1m': False, 'web_search': False,
+            'readonly_verified': acap.get('readonly_verified') is True}
+    return dict(roles=dict(AUTO_BASELINE_ROLES),
+                family=family, prior_api_eq_usd=0.25, qw=1.0,
+                prior_dur_s=45.0, prior_duration_s=45.0,
+                capabilities=caps, specialty_authorities=[])
+
+
+def _clean_profile_base():
+    return dict(family='unknown', qw=1.0,
+                capabilities={'write': True, 'no_tools_ok': True, 'long_ctx_1m': False, 'web_search': False},
+                prior_dur_s={'default': 90}, prior_api_eq_usd=0.15, roles={}, specialty_authorities=[])
+
+
+def _preset_roles(tier):
+    roles = {'scout': tier, 'fast-task': tier, 'project-coding': tier}
+    if tier >= 3:
+        roles.update({'review': tier, 'advisor': tier})
+    return roles
+
+
+def _profile_base_source(aid, agent, agents, profiles):
+    profiles = profiles if isinstance(profiles, dict) else {}
+    if aid in profiles:
+        return 'curated'
+    agents = agents if isinstance(agents, dict) else {}
+    if isinstance(agent, dict) and agent and _find_profile_donor(aid, agent, agents, profiles) is not None:
+        return 'donor'
+    return 'fallback'
+
+
+def _apply_agent_profile_override(base, override, base_source=None):
+    """Layer one validated user override over a curated/donor/fallback base (never mutates base)."""
+    profile = copy.deepcopy(base) if base else _clean_profile_base()
+    mode = override.get('baseline_mode') or 'auto'
+    tier = override.get('preset_tier')
+    has_explicit_roles = 'roles' in override and override['roles'] is not None
+    if has_explicit_roles:
+        # Explicit '{}' (for example after deleting a role) grants ZERO roles;
+        # never fall back to preset or AUTO_BASELINE_ROLES authority.
+        roles = dict(override['roles'])
+    elif mode == 'preset' and type(tier) is int and 1 <= tier <= 4:
+        roles = _preset_roles(tier)
+    else:
+        base_roles = (base or {}).get('roles') or {}
+        if base_roles and base_source != 'fallback':
+            roles = dict(base_roles)
+        else:
+            roles = dict(AUTO_BASELINE_ROLES)
+    profile['roles'] = roles
+    if override.get('specialty_authorities') is not None:
+        profile['specialty_authorities'] = list(dict.fromkeys(override['specialty_authorities']))
+    # 'user_auto' marks a baseline_mode=auto choice without explicit roles; unknown
+    # models get neutral AUTO_BASELINE_ROLES and keep trial/explore eligibility.
+    profile['_profile_source'] = 'user_auto' if mode == 'auto' and not has_explicit_roles else 'user'
+    if profile['_profile_source'] == 'user_auto':
+        profile['_baseline_source'] = 'user_auto'
+    return profile
+
+
+def _resolve_effective_profile(aid, agent, agents, profiles, adapter, adapter_caps, user_profiles=None):
+    """Curated/donor/fallback profile with the policy's agent_profiles override applied."""
+    override = (user_profiles or {}).get(aid)
+    if not isinstance(override, dict):
+        return _resolve_agent_profile(aid, agent, agents, profiles, adapter, adapter_caps)
+    base_source = _profile_base_source(aid, agent, agents, profiles)
+    if isinstance(agent, dict) and agent:
+        base = _resolve_agent_profile(aid, agent, agents, profiles, adapter, adapter_caps)
+    else:
+        base = (profiles or {}).get(aid)
+    return _apply_agent_profile_override(base, override, base_source=base_source)
+
+
+def _baseline_row(aid, agent, agents, profiles, adapter, adapter_caps, override):
+    agent = agent if isinstance(agent, dict) else {}
+    base_source = _profile_base_source(aid, agent, agents, profiles)
+    if agent:
+        base_profile = _resolve_agent_profile(aid, agent, agents, profiles, adapter, adapter_caps)
+    else:
+        base_profile = (profiles or {}).get(aid)
+    base_roles = {rid: t for rid, t in ((base_profile or {}).get('roles') or {}).items()
+                  if type(t) is int and 1 <= t <= 4}
+    profile = _resolve_effective_profile(aid, agent, agents, profiles, adapter, adapter_caps,
+                                         {aid: override} if isinstance(override, dict) else None)
+    if isinstance(override, dict):
+        source = profile['_profile_source']
+        mode = override.get('baseline_mode') or 'auto'
+        tier = override.get('preset_tier')
+    else:
+        source = base_source
+        mode, tier = ('auto' if source == 'fallback' else 'curated'), None
+    roles = {rid: t for rid, t in (profile.get('roles') or {}).items()
+             if type(t) is int and 1 <= t <= 4}
+    return dict(agent_id=aid, source=source, baseline_mode=mode,
+                preset_tier=tier if type(tier) is int and 1 <= tier <= 4 else None,
+                roles=roles, base_source=base_source, base_roles=base_roles,
+                specialty_authorities=list(profile.get('specialty_authorities') or []),
+                prior_s0_by_role={rid: round(TIER_PRIORS[t] * 100.0, 1) for rid, t in roles.items()},
+                has_user_override=isinstance(override, dict))
+
+
+def _baseline_inputs(reg_mod, policy, registry):
+    reg_mod = reg_mod or _sibling('agent-registry.py')
+    if registry is None:
+        try:
+            registry = _registry(reg_mod)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            registry = {}
+    if policy is None:
+        try:
+            policy = load_policy(reg_mod, registry=registry)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            policy = {}
+    adapter_caps = getattr(reg_mod, 'ADAPTER_CAPS', getattr(reg_mod, 'ADAPTER_CAPABILITIES', {})) or {}
+    return registry or {}, (policy or {}).get('agent_profiles') or {}, adapter_caps
+
+
+def _baseline_for(aid, registry, user_profiles, adapter_caps, profiles):
+    agents = registry.get('agents') or {}
+    agent = agents.get(aid) or {}
+    adapter = (registry.get('routes') or {}).get(agent.get('route'), {}).get('adapter', '')
+    return _baseline_row(aid, agent, agents, profiles, adapter, adapter_caps, user_profiles.get(aid))
+
+
+def agent_baseline_preview(agent_id, *, reg_mod=None, policy=None, registry=None):
+    """JSON-safe effective baseline (roles, authorities, Prior S0 %) for a registered or proposed agent."""
+    registry, user_profiles, adapter_caps = _baseline_inputs(reg_mod, policy, registry)
+    return _baseline_for(agent_id, registry, user_profiles, adapter_caps, _defaults()['agent_profiles'])
+
+
+def all_agent_baselines(reg_mod=None, *, policy=None, registry=None):
+    """agent_baseline_preview for every registered agent and every proposed override, one read each."""
+    registry, user_profiles, adapter_caps = _baseline_inputs(reg_mod, policy, registry)
+    profiles = _defaults()['agent_profiles']
+    ids = list(dict.fromkeys(list((registry.get('agents') or {})) + [a for a in user_profiles if user_profiles[a]]))
+    return {aid: _baseline_for(aid, registry, user_profiles, adapter_caps, profiles) for aid in ids}
+
+
+def effective_agent_profiles(reg_mod=None, *, policy=None, registry=None):
+    """Resolved profile (user overrides applied) for every registered agent; for scoring-context wiring."""
+    registry, user_profiles, adapter_caps = _baseline_inputs(reg_mod, policy, registry)
+    profiles, agents = _defaults()['agent_profiles'], registry.get('agents') or {}
+    return {aid: _resolve_effective_profile(
+        aid, agent, agents, profiles,
+        (registry.get('routes') or {}).get(agent.get('route'), {}).get('adapter', ''), adapter_caps, user_profiles)
+        for aid, agent in agents.items()}
+
+
+def _score_candidates(candidates, role, trial, profiles, override, base_quota, cfg=None):
+    cfg = cfg or ROLES[role]
+    # Rescue/rework is future work, never subsidized by today's expiring quota.
+    base_costs = {c['pair_id']: _base_cost(c, role, base_quota, use_normal_lambda=True, cfg=cfg) for c in candidates}
+    for candidate in candidates:
+        _score(candidate, role, trial, base_costs[candidate['pair_id']] * 1.35, base_quota, cfg)
+    fallback_rank = _rank(candidates, 'ec')
+    for candidate in candidates:
+        aid = candidate['agent_id']
+        configured = (profiles.get(aid) or {}).get('escalate_to')
+        if isinstance(configured, dict):
+            configured = configured.get(role) or (configured.get(cfg['inherit_from']) if cfg.get('inherit_from') else None) or configured.get('default')
+        configured = override.get('escalate_to') or configured
+        # ONLY this already-gated list may supply a rescue target. Exact pairs
+        # take precedence; an unavailable exact effort must not become an agent match.
+        target = next((c for c in fallback_rank if c['pair_id'] == configured), None)
+        exact = target is not None and ':' in configured
+        if target is None:
+            target = next((c for c in fallback_rank if c['agent_id'] == configured), None)
+        candidate['escalate_to_blocked'] = configured if configured and target is None else None
+        blocked_aid = configured.partition(':')[0] if isinstance(configured, str) and configured and target is None else ''
+        if target is None:
+            others = [c for c in fallback_rank if c['agent_id'] not in (aid, blocked_aid)]
+            target = next((c for c in others if c['tier'] > candidate['tier']), None)
+            if target is None and others:
+                target = others[0]
+        escalation_base = (base_costs[target['pair_id']] if target is not None
+                           else base_costs[candidate['pair_id']] * 1.35)
+        candidate['escalate_to'] = (target['pair_id'] if exact else target['agent_id']) if target else None
+        candidate['escalate_to_available'] = target is not None
+        _score(candidate, role, trial, escalation_base, base_quota, cfg)
+
+
+def _normal_candidates(candidates):
+    normal = copy.deepcopy(candidates)
+    for candidate in normal:
+        candidate.update(lambda_pool=candidate['lambda_normal'], is_burn=False,
+                         burn_requested=False, burn_reason=None, is_trial=False)
+    return normal
+
+
+def _burn_inspector(executor, candidates, reviewers, role, override, review_override,
+                    policy, defaults, agents, focus_active, *, simulate_no_burn=False, cfg=None, focus_mode=None):
+    """Shadow-only plan: one independent normal-priced inspection, no dispatch.
+
+    Neutral references retain focus and hard gates, remove pins and subsidies,
+    and use the live engine. A second unfocused reference is diagnostic only.
+    """
+    guard = policy['burn_guard']
+    if guard['mode'] == 'off':
+        return dict(mode='off', required=False, reasons=[], status='disabled', reason=None, pair_id=None)
+    base_quota, _raw_profiles = defaults['base_quota_usd'], defaults['agent_profiles']
+    _adapter_by_aid, _adapter_caps_local = {}, {}
+    for _c in list(candidates or []) + list(reviewers or []):
+        if _c.get('agent_id'):
+            _adapter_by_aid[_c['agent_id']] = _c.get('adapter', '')
+        if _c.get('adapter'):
+            _adapter_caps_local[_c['adapter']] = {
+                'readonly_verified': (_c.get('capabilities') or {}).get('readonly_verified') is True,
+                'no_tools_ok': (_c.get('capabilities') or {}).get('no_tools_ok'),
+                'write': (_c.get('capabilities') or {}).get('write')}
+    profiles = {aid: _resolve_agent_profile(aid, (agents or {}).get(aid, {}), agents or {},
+                                             _raw_profiles, _adapter_by_aid.get(aid, ''), _adapter_caps_local)
+                for aid in (agents or {})} if agents else _raw_profiles
+    no_trial = dict(policy['auto_trial'], enabled=False)
+    engine = 'ec' if policy['live_engine'] == 'expected_cost' else 'loss'
+    specialty = override.get('specialty')
+
+    def neutral_winner(unfocused=False):
+        neutral = _normal_candidates([c for c in candidates if unfocused or not c['focus_excluded']])
+        if unfocused:
+            for c in neutral:
+                c['focus_excluded'] = False
+        _score_candidates(neutral, role, no_trial, profiles, override, base_quota, cfg)
+        ranked = _rank(neutral, engine, bool(specialty and any(c['authority_match'] for c in neutral)),
+                       unsubsidized=True)
+        return ranked[0] if ranked else None
+
+    def resolve(e):
+        family = e.get('family')
+        if not isinstance(family, str) or not family:
+            return None
+        eligible = _normal_candidates([
+            c for c in reviewers
+            if c['capabilities'].get('readonly_verified') is True
+            and c['tier'] >= guard['inspector_min_tier']
+            and THINK_RANK.get(c['thinking'], -1) >= THINK_RANK.get(agents[c['agent_id']].get('default_thinking', ''), 0)
+            and isinstance(c.get('family'), str) and c['family'] and c['family'] != family
+            and not c['degraded'] and c['pool_state'] != 'COOLDOWN'
+            and all(c['capabilities'].get(cap) is True for cap in
+                    defaults['specialty_catalog'].get(specialty, {}).get('requires', []))])
+        in_focus = [c for c in eligible if c['focus_allowed']]
+        # Cross-focus exemption exists only for allowlists; a deny list never
+        # resurrects an excluded reviewer, even when no other reviewer remains.
+        pool_eligible = in_focus if (in_focus or focus_mode != 'only') else eligible
+        _score_candidates(pool_eligible, 'review', no_trial, profiles, review_override, base_quota)
+        ranked = _rank(pool_eligible, 'ec', bool(specialty and any(c['authority_match'] for c in pool_eligible)),
+                       unsubsidized=True)
+        return ranked[0] if ranked else None
+
+    def incremental(i):
+        return round(_base_cost(i, 'review', base_quota, use_normal_lambda=True), 4)
+
+    def reference(e, needs_inspection):
+        if e is None:
+            return dict(pair_id=None, required=needs_inspection, status='unavailable',
+                        executor_unsubsidized_ec=None, inspector_pair_id=None,
+                        incremental_ec=None, paired_total_ec=None)
+        i = resolve(e) if needs_inspection else None
+        ready = not needs_inspection or i is not None
+        extra = incremental(i) if i else 0.0
+        cost = round(e['ec']['unsubsidized_total'], 4)
+        return dict(pair_id=e['pair_id'], required=needs_inspection, status='ready' if ready else 'blocked',
+                    executor_unsubsidized_ec=cost, inspector_pair_id=i['pair_id'] if i else None,
+                    incremental_ec=extra if ready else None,
+                    paired_total_ec=round(cost + extra, 4) if ready else None)
+
+    neutral = neutral_winner()
+    result = dict(mode='shadow', required=False, reasons=[], weak_reasons=[], status='unavailable',
+                  reason='no_executor', pair_id=None, focus_exemption_needed=False,
+                  incremental_ec=None, executor_unsubsidized_ec=None, paired_total_ec=None,
+                  delta_ec=None, economic_warning=False, estimate_kind='conservative_one_inspection',
+                  neutral_eligible_winner=neutral['pair_id'] if neutral else None,
+                  reference=reference(neutral, focus_active))
+    if focus_active:
+        result['unfocused_reference'] = dict(reference(neutral_winner(True), False), requires_focus_change=True)
+    if executor is None:
+        return result
+    e = executor
+    def_rank = THINK_RANK.get(agents[e['agent_id']].get('default_thinking', ''), 0)
+    cur_rank = THINK_RANK.get(e['thinking'], def_rank)
+    weak = []
+    if e['tier'] < 4:
+        weak.append('weak_tier')
+    if cur_rank < def_rank:
+        weak.append('weak_thinking')
+    if e['trusted_rated_n'] < guard['min_trusted_rated_n']:
+        weak.append('low_rated_n')
+    if specialty and not e['authority_match']:
+        weak.append('non_authority')
+    burn_requested = bool(e['burn_requested'] and not simulate_no_burn)
+    shifted = bool(burn_requested and (neutral is None or e['pair_id'] != neutral['pair_id']))
+    reasons = (['focus'] if focus_active else []) + (['burn_shifted'] if shifted else []) + (weak if burn_requested else [])
+    required = bool(focus_active or (burn_requested and (shifted or weak)))
+    cost = round(e['ec']['unsubsidized_total'], 4)
+    i = resolve(e)
+    result.update(required=required, reasons=reasons, weak_reasons=weak, burn_shifted=shifted,
+                  executor_pair_id=e['pair_id'], executor_unsubsidized_ec=cost, reason=None)
+    if i is None:
+        result.update(status='blocked' if required else 'optional',
+                      reason='no_independent_inspector', paired_total_ec=None if required else cost)
+        return result
+    extra = incremental(i)
+    paired = round(cost + extra, 4) if required else cost
+    ref_total = result['reference']['paired_total_ec']
+    delta = round(paired - ref_total, 4) if required and ref_total is not None and math.isfinite(ref_total) else None
+    result.update(status='ready' if required else 'optional', pair_id=i['pair_id'],
+                  agent_id=i['agent_id'], thinking=i['thinking'], family=i['family'],
+                  cross_family=True, pool=i['pool'], tier=i['tier'],
+                  focus_exemption_needed=not i['focus_allowed'], lambda_pool=i['lambda_normal'],
+                  lambda_normal=i['lambda_normal'], is_burn=False, burn_reason=None, trial_credit=0,
+                  incremental_ec=extra, paired_total_ec=paired, delta_ec=delta,
+                  economic_warning=bool(required and delta is not None and delta > 0.01))
+    return result
+
+
+def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None, now=None, role_overrides=None,
+                     conv_id=None, live_fx=None, only_roles=None, observed_30d_api_usd=None, complexity_tier='',
+                     observed_30d_main_api_usd=None):
+    if complexity_tier not in ('', 'all', *fleet_metrics.COMPLEXITY_TIERS):
+        raise ValueError('Invalid complexity_tier')
+    tier_filter = complexity_tier if complexity_tier in fleet_metrics.COMPLEXITY_TIERS else ''
+    cur = time.time() if now is None else now
+    if not _number(cur) or type(simulate_no_burn) is not bool:
+        raise ValueError('Invalid now or simulate_no_burn')
+    defaults, registry = _defaults(), _registry(reg_mod)
+    if policy is None:
+        policy = load_policy(reg_mod, registry=registry)
+    else:
+        _validate_patch(policy, check_billing_graph=False)
+        policy = _normalize_overrides(_merge(_default_policy(defaults), policy))
+    if role_overrides is not None:
+        request_patch = {'role_overrides': role_overrides}
+        _validate_patch(request_patch, context=policy)
+        policy = _normalize_overrides(_merge(policy, request_patch))
+    roles_cfg = role_table(policy)
+    if only_roles is not None:
+        only_roles = set(only_roles)
+        unknown = only_roles - set(roles_cfg)
+        if unknown:
+            raise ValueError(f'unknown role(s): {", ".join(sorted(unknown))}')
+        # Review's blind-spot gate depends on the planned project-coding writer.
+        if 'review' in only_roles and policy['blind_spot_review']:
+            only_roles.add('project-coding')
+    view = budget_mod if callable(getattr(budget_mod, 'evaluate_budget', None)) else _LegacyReadOnlyBudget(budget_mod, reg_mod, registry)
+    snap = view.get_snapshot(refresh=False, now=cur)
+    ev = view.evaluate_budget(snap, now=cur, **({'conv_id': conv_id} if conv_id is not None else {}))
+    runs = budget_mod.load_runs(limit=None, days=None, now=cur)
+    outcomes = budget_mod.load_outcomes()
+    prices = budget_mod.load_prices()
+    # A rolling 30-day window; role aliases map only to their own action role.
+    # Unknown/empty roles remain separate, as does unknown thinking effort.
+    runs = [row for row in runs if _number(row.get('ts')) and cur - 30 * 86400 <= row['ts'] <= cur]
+    runs = [row for row in runs if not fleet_metrics.is_observation_only(row)]
+    if tier_filter:
+        def effective_complexity(row):
+            explicit = row.get('complexity_tier')
+            if explicit in fleet_metrics.COMPLEXITY_TIERS:
+                return explicit
+            norm_role = normalize_role(row.get('role'))[0]
+            owns_count = row.get('owns_count')
+            if owns_count is None and isinstance(row.get('owns'), (list, tuple)):
+                owns_count = len(row['owns'])
+            return fleet_metrics.derive_complexity_tier(
+                roles_cfg.get(norm_role), role=norm_role, specialty=row.get('specialty', ''),
+                owns_count=owns_count)
+        runs = [row for row in runs if effective_complexity(row) == tier_filter]
+    grouped = {}
+    for row in runs:
+        if any(key in row and not isinstance(row[key], str)
+               for key in ('agent_id', 'thinking', 'role', 'specialty')):
+            continue
+        run_role = normalize_role(row.get('role'))[0]
+        model_identity = reg_mod.normalize_model_identity(row.get('model') or '', row.get('adapter') or '')
+        grouped.setdefault((row.get('agent_id'), row.get('thinking') or '', run_role, model_identity), []).append(row)
+    focus_rule = _normalize_gate_rule(ev.get('gate_rule') or ev.get('gate_pool'))
+    if focus_rule and focus_rule['expires_at'] is not None and focus_rule['expires_at'] <= cur:
+        focus_rule = None
+    rule_mode = focus_rule['mode'] if focus_rule else 'only'
+    # Legacy consumers receive a 3-tuple only for allowlists. A deny list is
+    # exposed exclusively through focus_rule so it cannot be inverted by accident.
+    focus = ((focus_rule['scope'], list(focus_rule['agents']), focus_rule['expires_at'])
+             if focus_rule and rule_mode == 'only' else None)
+    pools = ev.get('pools') or {}
+    profiles, agents, pairs = defaults['agent_profiles'], registry.get('agents', {}), _pairs(registry)
+    adapter_caps = getattr(reg_mod, 'ADAPTER_CAPS', getattr(reg_mod, 'ADAPTER_CAPABILITIES', {})) or {}
+    resolved_profiles = {}
+    for _aid, _agent in agents.items():
+        _adapter = registry.get('routes', {}).get(_agent.get('route'), {}).get('adapter', '')
+        resolved_profiles[_aid] = _resolve_effective_profile(_aid, _agent, agents, profiles, _adapter, adapter_caps,
+                                                             policy.get('agent_profiles'))
+    # Effective specialty catalog: built-ins (authority from curated profiles) plus
+    # host-defined custom specialties (authority from their explicit agent list).
+    custom_specialties = policy.get('custom_specialties') or {}
+    catalog = {}
+    for sid, spec in defaults['specialty_catalog'].items():
+        catalog[sid] = dict(label=spec.get('label', sid), requires=list(spec.get('requires', [])),
+                            authority_agents=[aid for aid in agents
+                                              if sid in resolved_profiles.get(aid, {}).get('specialty_authorities', [])],
+                            is_custom=False)
+    for sid in sorted(custom_specialties):
+        spec = normalize_custom_specialty(custom_specialties[sid])
+        catalog[sid] = dict(label=spec['label'], requires=spec['requires'],
+                            authority_agents=[aid for aid in spec['authority_agents'] if aid in agents], is_custom=True)
+    defaults = dict(defaults, specialty_catalog=catalog)
+
+    def authorities(aid):
+        own = list(resolved_profiles.get(aid, {}).get('specialty_authorities', []))
+        return own + [sid for sid in sorted(custom_specialties)
+                      if aid in catalog[sid]['authority_agents'] and sid not in own]
+    # Resolve multi-currency live spot rates + FX fee markup upfront so foreign-billed plans convert cleanly.
+    manual_fx = policy.get('usd_cny_rate')
+    fee_pct = float(policy['fx_fee_pct']) if policy.get('fx_fee_pct') is not None else DEFAULT_FX_FEE_PCT
+    fx_fetched_at = None
+    spot_rates = dict(DEFAULT_FX_RATES)
+    live_rates_raw = live_fx.get('rates') if isinstance(live_fx, dict) and isinstance(live_fx.get('rates'), dict) else {}
+    has_live = False
+    for code in SUPPORTED_CURRENCIES:
+        if code == 'USD':
+            spot_rates['USD'] = 1.0
+            continue
+        rv = live_rates_raw.get(code)
+        if _number(rv, maximum=10000.0) and rv > 0:
+            spot_rates[code] = round(float(rv), 4)
+            has_live = True
+    if (isinstance(live_fx, dict) and _number(live_fx.get('rate'), maximum=50.0)
+            and live_fx['rate'] >= 1.0 and 'CNY' not in live_rates_raw):
+        spot_rates['CNY'] = round(float(live_fx['rate']), 4)
+        has_live = True
+    if has_live:
+        fx_source = str(live_fx.get('source') or 'live')
+        fx_fetched_at = float(live_fx['fetched_at']) if _number(live_fx.get('fetched_at')) else None
+    else:
+        fx_source = 'fallback'
+    eff_rates = {'USD': 1.0}
+    for code in SUPPORTED_CURRENCIES:
+        if code == 'USD':
+            continue
+        eff_rates[code] = round(spot_rates[code] * (1.0 + fee_pct / 100.0), 4)
+    if manual_fx is not None:
+        spot_cny = round(float(manual_fx), 4)
+        eff_fx = spot_cny
+        eff_rates['CNY'] = eff_fx
+        spot_rates['CNY'] = spot_cny
+        fx_source = 'manual'
+        fx_fetched_at = None
+    else:
+        spot_cny = spot_rates['CNY']
+        eff_fx = eff_rates['CNY']
+
+    pool_billing = prices.get('pool_billing') or {}
+    plan_overrides = policy['pool_economics']
+    known_pools = ({agent.get('pool', '') for agent in agents.values()}
+                   | set(pools) | set(pool_billing) | set(plan_overrides))
+    known_pools.discard('')
+    denied_set = set(policy['deny_agents'])
+    excluded_trial = set((policy.get('auto_trial') or {}).get('exclude_agents') or [])
+
+    # Explicit empty parents unbundle; null restores automatic shared-account billing.
+    candidate_parents, parent_sources, default_parents = {}, {}, {}
+    for pool in sorted(known_pools):
+        plan = plan_overrides.get(pool, {})
+        has_standalone = (plan.get('billing_mode') == 'api_key'
+                          or (plan.get('monthly_usd') is not None and float(plan['monthly_usd']) > 0))
+        own_rec = pools.get(pool) or {}
+        default_parent = own_rec.get('shared_account_with') or SHARED_BILLING_PARENT.get(pool)
+        default_parent = (default_parent if isinstance(default_parent, str) and default_parent != pool
+                          and default_parent in known_pools else None)
+        default_parents[pool] = default_parent
+        raw_parent = plan.get('billing_parent')
+        candidate_parent = source = None
+        if raw_parent == '':
+            pass
+        elif isinstance(raw_parent, str) and raw_parent.strip():
+            if not has_standalone and raw_parent != pool and raw_parent in known_pools:
+                candidate_parent, source = raw_parent, 'explicit'
+        elif not has_standalone and default_parent:
+            candidate_parent, source = default_parent, 'auto'
+        if candidate_parent:
+            candidate_parents[pool] = candidate_parent
+            parent_sources[pool] = source
+    # Ignore nested/cyclic edges from hand-edited policy or shared_account_with.
+    # Never silently redirect a child's explicit bill to a different ancestor.
+    billing_parent_map = {child: parent for child, parent in candidate_parents.items()
+                          if parent not in candidate_parents}
+    billing_members_map = {pool: [pool] for pool in known_pools}
+    for child, parent in sorted(billing_parent_map.items()):
+        billing_members_map.setdefault(parent, [parent]).append(child)
+
+    obs_raw = observed_30d_api_usd if isinstance(observed_30d_api_usd, dict) else {}
+    main_obs_raw = observed_30d_main_api_usd if isinstance(observed_30d_main_api_usd, dict) else {}
+    def _pool_provider_keys(pool_name):
+        # Attribute shared provider keys once, even when billing groups split.
+        if pool_name == 'gpt-pi' or (pool_name == 'gpt-omp' and 'gpt-pi' not in known_pools):
+            return ('gpt', pool_name)
+        if pool_name == 'pi-ultra' and 'google-ai-ultra' not in known_pools:
+            return ('pi-ultra', 'google-ai-ultra')
+        return (pool_name,)
+
+    pool_econ_map = {}
+    # First pass: evaluate primary billing groups (no billing_parent).
+    for pool in sorted(known_pools):
+        plan = plan_overrides.get(pool, {})
+        billing = plan.get('billing_mode') or pool_billing.get(pool) or 'unknown'
+        if isinstance(billing, dict):  # Legacy prices may wrap the billing mode.
+            billing = billing.get('billing_mode') or 'unknown'
+        monthly = float(plan['monthly_usd']) if plan.get('monthly_usd') is not None else None
+        monthly_currency = plan.get('monthly_currency') or 'USD'
+        # Convert foreign bills at spot, then add the fee to the USD charge.
+        # A manual CNY rate remains an all-in override, as for local display.
+        if monthly is None:
+            monthly_in_usd = None
+        elif monthly_currency == 'USD':
+            monthly_in_usd = round(monthly, 4)
+        elif monthly_currency == 'CNY' and manual_fx is not None:
+            monthly_in_usd = round(monthly / spot_cny, 4)
+        else:
+            monthly_in_usd = round((monthly / spot_rates.get(monthly_currency, 1.0))
+                                   * (1.0 + fee_pct / 100.0), 4)
+        cap = float(plan['monthly_cap_api_usd']) if plan.get('monthly_cap_api_usd') is not None else None
+        resets = float(plan['resets_per_month']) if plan.get('resets_per_month') is not None else BASE_RESETS_PER_MONTH
+        own_rec = pools.get(pool) or {}
+        prim_rec = pools.get(own_rec.get('shared_account_with')) or own_rec
+        rel_recs = [own_rec, prim_rec] + [pools.get(al) or {} for al in own_rec.get('shared_aliases', [])]
+        credits = 0
+        for rec in rel_recs:
+            cnt = rec.get('reset_credits_count')
+            if isinstance(cnt, bool) or not isinstance(cnt, (int, float)) or cnt <= 0:
+                continue
+            soonest = rec.get('reset_credits_soonest')
+            if _number(soonest) and soonest <= cur:
+                continue  # Exclude expired reset credits from capacity amortization.
+            credits = max(credits, int(cnt))
+
+        members = billing_members_map.get(pool, [pool]) if pool not in billing_parent_map else [pool]
+        seen_obs_keys = set()
+        group_observed = 0.0
+        group_main = 0.0
+        for member in members:
+            for key in _pool_provider_keys(member):
+                if key in seen_obs_keys:
+                    continue
+                seen_obs_keys.add(key)
+                val = obs_raw.get(key)
+                if _number(val) and val > 0:
+                    group_observed += float(val)
+                main_val = main_obs_raw.get(key)
+                if _number(main_val) and main_val > 0:
+                    group_main += float(main_val)
+        group_observed = round(group_observed, 2) if group_observed > 0 else 0.0
+        # Main sessions are display-only; routing capacity continues to use delegated spend.
+        group_main = round(group_main, 2) if group_main > 0 else 0.0
+        group_total = round(group_observed + group_main, 2)
+
+        active_agents = sum(
+            1 for aid, a in agents.items()
+            if a.get('pool') in members and aid not in denied_set and aid not in excluded_trial
+        )
+
+        effective_cap = efficiency = rate = cap_source = None
+        priced = False
+        if billing == 'subscription' and monthly_in_usd is not None and monthly_in_usd > 0:
+            if cap is not None and cap > 0:
+                base_cap = cap
+                cap_source = 'manual'
+            else:
+                baseline_cap = round(monthly_in_usd * DEFAULT_SUB_EFFICIENCY_X, 2)
+                if group_observed > baseline_cap:
+                    base_cap = group_observed
+                    cap_source = 'observed_30d'
+                else:
+                    base_cap = baseline_cap
+                    cap_source = 'estimated_default'
+            priced = True
+            # Configured resets already describe the plan's monthly capacity. One-shot
+            # live reset credits are reported (and drive burn urgency) but are not
+            # amortized again here, which would double-subsidize the same quota.
+            effective_cap = round(base_cap * (resets / BASE_RESETS_PER_MONTH), 2)
+            # Finite inputs can still overflow or round capacity down to zero.
+            # Refuse unrepresentable plans with ValueError (HTTP 400), not NaN/Inf
+            # or a division-by-zero 500.
+            if not math.isfinite(effective_cap) or effective_cap <= 0:
+                raise ValueError(f'pool_economics.{pool} effective capacity must be finite and round above zero')
+            efficiency = round(effective_cap / monthly_in_usd, 2)
+            rate = monthly_in_usd / effective_cap
+            if not math.isfinite(efficiency) or not math.isfinite(rate):
+                raise ValueError(f'pool_economics.{pool} pricing ratios must be finite')
+        pool_econ_map[pool] = dict(billing_mode=billing, monthly_usd=monthly,
+                                   monthly_currency=monthly_currency, effective_monthly_usd=monthly_in_usd,
+                                   monthly_cap_api_usd=cap, resets_per_month=resets, live_reset_credits=credits,
+                                   effective_monthly_cap_usd=effective_cap, sub_efficiency_x=efficiency,
+                                   sub_rate=rate, priced=priced, cap_source=cap_source,
+                                   observed_30d_api_usd=group_observed if group_observed > 0 else None,
+                                   observed_30d_main_api_usd=group_main if group_main > 0 else None,
+                                   observed_30d_total_api_usd=group_total if group_total > 0 else None,
+                                   billing_parent=billing_parent_map.get(pool),
+                                   billing_parent_source=parent_sources.get(pool) if pool in billing_parent_map else None,
+                                   default_billing_parent=default_parents[pool],
+                                   billing_members=members if pool not in billing_parent_map else [],
+                                   active_agents_count=active_agents)
+
+    # Second pass: child pools inherit shared subscription economics from their billing parent
+    # while preserving their own independent quota state and live_reset_credits.
+    for child, parent in sorted(billing_parent_map.items()):
+        pe = pool_econ_map.get(parent)
+        ce = pool_econ_map.get(child)
+        if not pe or not ce:
+            continue
+        if pe['priced'] or pe['billing_mode'] == 'api_key':
+            for field in ('billing_mode', 'monthly_usd', 'monthly_currency', 'effective_monthly_usd',
+                          'monthly_cap_api_usd', 'resets_per_month', 'effective_monthly_cap_usd',
+                          'sub_efficiency_x', 'sub_rate', 'priced', 'cap_source', 'observed_30d_api_usd',
+                          'observed_30d_main_api_usd', 'observed_30d_total_api_usd'):
+                ce[field] = pe[field]
+    # Current registry spells this ADAPTER_CAPABILITIES; support the short contract
+    # name as well. No JSON field may contribute readonly_verified.
+    adapter_caps = getattr(reg_mod, 'ADAPTER_CAPS', getattr(reg_mod, 'ADAPTER_CAPABILITIES', {}))
+    latest_write = max((row for row in runs if row.get('role') in ('project-coding', 'write') or row.get('mode') == 'write'),
+                       key=lambda row: row['ts'], default=None)
+    historical_write_family = (resolved_profiles.get(latest_write.get('agent_id'), {}).get('family')
+                               if latest_write else None)
+    if latest_write and not historical_write_family and (
+            latest_write.get('agent_id') in profiles or latest_write.get('agent_id') in agents):
+        _lw_agent = agents.get(latest_write.get('agent_id'), {})
+        _lw_adapter = registry.get('routes', {}).get(_lw_agent.get('route'), {}).get('adapter', '')
+        historical_write_family = _resolve_agent_profile(
+            latest_write.get('agent_id'), _lw_agent, agents, profiles, _lw_adapter, adapter_caps).get('family')
+
+    def build_candidates(role, override):
+        # Build from this evaluation's immutable registry/budget/ledger snapshot.
+        # Focus stays a separate gate, so inspector resolution can exempt it.
+        cfg = roles_cfg[role]
+        inherit = cfg.get('inherit_from')
+        selected_specialty = override.get('specialty')
+        specialty_requires = catalog.get(selected_specialty, {}).get('requires', [])
+        candidates, gated = [], []
+        for pair_id, (aid, thinking) in pairs.items():
+            agent = agents[aid]
+            adapter0 = registry.get('routes', {}).get(agent.get('route'), {}).get('adapter', '')
+            profile = resolved_profiles.get(aid) or _resolve_agent_profile(
+                aid, agent, agents, profiles, adapter0, adapter_caps)
+            pool = agent.get('pool', '')
+            tw = evaluate_time_windows(policy.get('time_windows', []), aid, pool, now=cur)
+            adapter = registry.get('routes', {}).get(agent.get('route'), {}).get('adapter', '')
+            caps = dict(profile.get('capabilities', {}))
+            caps['readonly_verified'] = adapter_caps.get(adapter, {}).get('readonly_verified') is True
+            if adapter_caps.get(adapter, {}).get('no_tools_ok') is False:
+                caps['no_tools_ok'] = False
+            role_tiers = profile.get('roles', {})
+            tier = role_tiers.get(role, role_tiers.get(inherit, 0) if inherit else 0)
+            overlay = _pool_overlay(pool, pools, focus_rule, simulate_no_burn, reg_mod, cur)
+            if role == 'review':
+                overlay.update(lambda_pool=overlay['lambda_normal'], is_burn=False,
+                               burn_requested=False, burn_reason=None)
+            model_identity = reg_mod.normalize_model_identity(agent.get('model') or '', adapter)
+            agent_authorities = authorities(aid)
+            candidate = dict(pair_id=pair_id, agent_id=aid, thinking=thinking, family=profile.get('family'),
+                             model_identity=model_identity, adapter=adapter, pool=pool, tier=tier, capabilities=caps,
+                             default_thinking=thinking == agent.get('default_thinking', ''),
+                             time_window_blocked=tw['blocked'], time_window_summary=tw['summary'],
+                             time_window_rule_id=tw['rule_id'], specialty_authorities=agent_authorities,
+                             authority_match=bool(selected_specialty and selected_specialty in agent_authorities),
+                             authority_source='static' if selected_specialty and selected_specialty in agent_authorities else None,
+                             baseline_source=profile.get('_profile_source'),
+                             **overlay)
+            structural_reasons = ['denied'] if aid in denied_set else []
+            if tier < cfg['min_tier']:
+                structural_reasons.append('tier')
+            structural_reasons.extend('cap:' + cap for cap in dict.fromkeys(cfg['requires'] + specialty_requires)
+                           if caps.get(cap) is not True)
+            if structural_reasons:
+                reasons = structural_reasons[:]
+                if tw['blocked']:
+                    reasons.append('time_window')
+                if overlay['pool_state'] == 'COOLDOWN':
+                    reasons.append('cooldown')
+                gated.append(dict(candidate, reason=reasons[0], reasons=reasons))
+                continue
+            if model_identity:
+                rows = (grouped.get((aid, thinking, role, model_identity), [])
+                        + grouped.get((aid, thinking, role, ''), []))
+            else:
+                # No registered model means no upgrade boundary to enforce. Empty
+                # ledger models likewise remain compatible with legacy evidence.
+                rows = [row for (row_aid, effort, action, _), bucket in grouped.items()
+                        if (row_aid, effort, action) == (aid, thinking, role) for row in bucket]
+            q_delta, dur_scale, qw_scale = _thinking_adjust(thinking, agent.get('default_thinking', ''), cfg['min_tier'])
+            prior_p = max(0.35, min(0.98, TIER_PRIORS.get(tier, TIER_PRIORS[1]) + q_delta))
+            evidence = _evidence(rows, outcomes, tier, _prior_duration(profile, role, inherit) * dur_scale,
+                                 profile['prior_api_eq_usd'] * qw_scale, prior_clean=prior_p,
+                                 timeout_model=defaults['timeout_model'])
+            pool_econ = pool_econ_map[pool]
+            billing = agent.get('billing_mode') or pool_econ['billing_mode']
+            if isinstance(billing, dict):
+                billing = billing.get('billing_mode') or 'unknown'
+            direct_api = round(evidence['base_api_eq_usd'], 4)
+            if billing == 'api_key':
+                sub_amortized, pricing_source = direct_api, 'api_key'
+                # Clear subscription-only burn overlay flags on pay-as-you-go API pools
+                # while keeping independent focus_allowed / focus_excluded gates intact.
+                candidate.update(is_burn=False, burn_requested=False, burn_reason=None,
+                                 lambda_pool=1.0, lambda_burn=1.0, lambda_normal=1.0,
+                                 expiring_credit=False)
+            elif pool_econ['priced']:
+                sub_amortized = round(direct_api * pool_econ['sub_rate'], 4)
+                pricing_source = 'subscription_plan'
+            else:
+                sub_amortized, pricing_source = None, 'quota_fallback'
+            candidate.update(evidence, qw=round(profile['qw'] * qw_scale, 4), billing_mode=billing,
+                             direct_api_usd=direct_api, sub_amortized_usd=sub_amortized,
+                             sub_efficiency_x=pool_econ['sub_efficiency_x'], pricing_source=pricing_source)
+            # Earned specialty authority: a model with no static authority but a strong,
+            # healthy track record on this role must not be frozen out of --specialty routing.
+            if (selected_specialty and not candidate['authority_match']
+                    and evidence['n'] >= EARNED_AUTHORITY_MIN_N and evidence['rated_n'] >= EARNED_AUTHORITY_MIN_RATED_N
+                    and evidence['p_clean'] >= EARNED_AUTHORITY_MIN_P_CLEAN and not evidence['degraded']):
+                candidate.update(authority_match=True, authority_source='earned')
+            _runtime_budget(candidate, role, override, cfg)
+            if overlay['pool_state'] == 'COOLDOWN' or tw['blocked']:
+                reasons = []
+                if tw['blocked']:
+                    reasons.append('time_window')
+                if overlay['pool_state'] == 'COOLDOWN':
+                    reasons.append('cooldown')
+                gated.append(dict(candidate, reason=reasons[0], reasons=reasons))
+                continue
+            candidates.append(candidate)
+        return candidates, gated
+
+    roles = {}
+    empty_override = dict.fromkeys(OVERRIDE_FIELDS)
+    prefer_agents = list(policy.get('prefer_agents') or [])
+    for role, cfg in roles_cfg.items():
+        if only_roles is not None and role not in only_roles:
+            continue
+        override = dict(empty_override, **(policy['role_overrides'].get(role) or {}))
+        selected_specialty = override.get('specialty')
+        all_candidates, gated = build_candidates(role, override)
+        candidates = [c for c in all_candidates if not c['focus_excluded']]
+        exclusion_reason = 'excluded_pool' if rule_mode == 'exclude' else 'focus_pool'
+        gated.extend(dict(c, reason=exclusion_reason, reasons=[exclusion_reason])
+                     for c in all_candidates if c['focus_excluded'])
+        # Focus/exclude exhaustion fallback: recover a hard pool restriction only
+        # when no eligible candidate remains and every permitted backend is cooled.
+        focus_pool_exhausted = False
+        _recovered_ids = set()
+        if focus_rule is not None and not candidates:
+            _all_cooled = False
+            if rule_mode == 'only':
+                _focus_allowed = list(focus_rule['agents'])
+                _all_cooled = _focus_all_cooled(_focus_allowed, budget_mod, cur, snap=snap)
+            elif any(g.get('reason') == 'excluded_pool' for g in gated):
+                # Same backend universe as fleet-gate.py: all registered pools, not this role's slice.
+                _non_excluded = _exclude_fallback_backends(agents, focus_rule['agents'], reg_mod)
+                _all_cooled = bool(_non_excluded) and _focus_all_cooled(_non_excluded, budget_mod, cur, snap=snap)
+            if _all_cooled:
+                _recovered = []
+                _remaining = []
+                for _g in gated:
+                    if _g.get('reason') == exclusion_reason:
+                        _c = dict(_g)
+                        _c.pop('reason', None)
+                        _c.pop('reasons', None)
+                        _recovered.append(_c)
+                    else:
+                        _remaining.append(_g)
+                if _recovered:
+                    candidates = _recovered
+                    gated = _remaining
+                    _recovered_ids = {c['pair_id'] for c in _recovered}
+                    focus_pool_exhausted = True
+        planned_family = roles.get('project-coding', {}).get('winner', {}).get('family')
+        planned_family = planned_family if isinstance(planned_family, str) and planned_family else None
+        write_family = planned_family or historical_write_family
+        write_family_source = ('planned_project_coding' if planned_family else
+                               'historical_ledger' if historical_write_family else None)
+        blind_spot_applied = False
+        if (role == 'review' and policy['blind_spot_review'] and write_family
+                and any(c['family'] != write_family for c in candidates)):
+            same = [c for c in candidates if c['family'] == write_family]
+            if same:
+                blind_spot_applied = True
+                candidates = [c for c in candidates if c['family'] != write_family]
+                gated.extend(dict(c, reason='same_family_review', reasons=['same_family_review']) for c in same)
+        # Manual mode disables exploration; pins never enter a neutral plan.
+        effective_trial = dict(policy['auto_trial'], enabled=False) if policy['mode'] == 'manual' else policy['auto_trial']
+        _score_candidates(candidates, role, effective_trial, resolved_profiles, override, defaults['base_quota_usd'], cfg)
+        for candidate in candidates:
+            candidate['is_pareto'] = not any(
+                other['est_dur_s'] <= candidate['est_dur_s'] and other['p_clean'] >= candidate['p_clean']
+                and (other['est_dur_s'] < candidate['est_dur_s'] or other['p_clean'] > candidate['p_clean'])
+                for other in candidates)
+        unconstrained_ec, unconstrained_loss = _rank(candidates, 'ec'), _rank(candidates, 'loss')
+        for engine, ranked in (('ec', unconstrained_ec), ('loss', unconstrained_loss)):
+            for rank, candidate in enumerate(ranked, 1):
+                candidate['unconstrained_' + engine + '_rank'] = rank
+        unconstrained_live = unconstrained_ec if policy['live_engine'] == 'expected_cost' else unconstrained_loss
+        unconstrained_winner = unconstrained_live[0] if unconstrained_live else None
+        authority_available = any(c['authority_match'] for c in candidates)
+        prefer_authority = bool(selected_specialty and authority_available)
+        ec_rank = _rank(candidates, 'ec', prefer_authority)
+        loss_rank = _rank(candidates, 'loss', prefer_authority)
+        live = ec_rank if policy['live_engine'] == 'expected_cost' else loss_rank
+        auto = live[0] if live else None
+        # Soft preference: within +15% of the best EC among the eligible (and, when a
+        # specialty authority is available, authority-only) set, take the earliest
+        # listed preferred agent. Hard gates already removed ineligible pairs, and a
+        # pin below still overrides this automatic choice.
+        preferred_agent, prefer_applied = None, False
+        if prefer_agents and auto is not None:
+            band_pool = [c for c in live if not prefer_authority or c['authority_match']]
+            best_ec = min(c['ec']['rank_total'] for c in band_pool)
+            limit = best_ec + PREFER_BAND * abs(best_ec)
+            in_band = [c for c in band_pool if c['ec']['rank_total'] <= limit + 1e-12]
+            for aid in prefer_agents:
+                match = next((c for c in in_band if c['agent_id'] == aid), None)
+                if match is not None:
+                    preferred_agent, prefer_applied = aid, match['pair_id'] != auto['pair_id']
+                    auto = match
+                    break
+        winner, source, unavailable = auto, 'auto', None
+        raw_pin = override['pin']
+        pin_ignored_by_auto = bool(policy['mode'] == 'auto' and raw_pin)
+        pin = None if policy['mode'] == 'auto' else raw_pin
+        indexed = {c['pair_id']: c for c in candidates}
+        pinned = indexed.get(pin)
+        stale = bool(pin and override['pin_set_at'] is not None and cur - override['pin_set_at'] > 7 * 86400)
+        regret = None
+        if pin:
+            if pinned:
+                winner, source = pinned, 'pin'
+                regret = round(pinned['ec']['total'] - auto['ec']['total'], 3)
+            else:
+                blocked = next((c for c in gated if c['pair_id'] == pin), None)
+                reasons = blocked['reasons'] if blocked else ['unregistered_pair']
+                # Denial and capability/tier refusal precede cooldown fallback.
+                if 'denied' in reasons:
+                    source, unavailable = 'pin_blocked_gate', 'denied'
+                elif any(reason == 'tier' or reason.startswith('cap:') for reason in reasons):
+                    source, unavailable = 'pin_blocked_gate', reasons[0]
+                elif 'time_window' in reasons:
+                    winner = indexed.get(override['cooldown_fallback']) or auto
+                    source, unavailable = 'pin_fallback_time_window', 'time_window'
+                elif 'cooldown' in reasons:
+                    winner = indexed.get(override['cooldown_fallback']) or auto
+                    source, unavailable = 'pin_fallback_cooldown', 'cooldown'
+                else:
+                    source, unavailable = 'pin_blocked_gate', reasons[0]
+        if focus_pool_exhausted and winner is not None:
+            source = 'focus_fallback_cooldown'
+        resolution = dict(winner or {}, pair_id=winner['pair_id'] if winner else None, source=source,
+                          focus_pool_exhausted=bool(focus_pool_exhausted and winner is not None),
+                          regret_usd=regret, stale_pin=stale, pinned_pair_id=pin,
+                          pin_ignored_by_auto=pin_ignored_by_auto, pinned_unavailable_reason=unavailable,
+                          prefer_applied=bool(prefer_applied and source == 'auto'))
+        authority_delta = (round(winner['ec']['total'] - unconstrained_winner['ec']['total'], 3)
+                           if prefer_authority and winner and unconstrained_winner else None)
+        roles[role] = dict(id=role, **copy.deepcopy(cfg), candidates=candidates, gated_out=gated,
+                           selected_specialty=selected_specialty, authority_available=authority_available,
+                           specialty_fallback=bool(selected_specialty and not authority_available),
+                           unconstrained_winner=unconstrained_winner['pair_id'] if unconstrained_winner else None,
+                           authority_cost_delta_usd=authority_delta,
+                           ec=dict(winner=ec_rank[0]['pair_id'] if ec_rank else None,
+                                   ranked=[c['pair_id'] for c in ec_rank], diff_sentence=_diff(ec_rank, 'ec')),
+                           loss=dict(winner=loss_rank[0]['pair_id'] if loss_rank else None,
+                                     ranked=[c['pair_id'] for c in loss_rank], diff_sentence=_diff(loss_rank, 'loss')),
+                           auto_winner=auto['pair_id'] if auto else None, winner=resolution,
+                           focus_pool_exhausted=bool(focus_pool_exhausted and winner is not None),
+                           preferred_agent=preferred_agent, prefer_applied=prefer_applied)
+        if role == 'review':
+            roles[role].update(write_family=write_family,
+                               write_family_source=write_family_source,
+                               excluded_write_family=write_family if blind_spot_applied else None,
+                               burn_exempt=True)
+        if cfg['mode'] == 'write':
+            inspector_override = dict(empty_override, **policy['role_overrides']['review'])
+            inspector_override['specialty'] = selected_specialty
+            reviewers, _ = build_candidates('review', inspector_override)
+            roles[role]['inspector'] = _burn_inspector(
+                winner, all_candidates, reviewers, role, override, inspector_override,
+                policy, dict(defaults, agent_profiles=resolved_profiles), agents,
+                bool(focus_rule is not None and rule_mode == 'only' and not simulate_no_burn),
+                simulate_no_burn=simulate_no_burn, cfg=cfg,
+                focus_mode=rule_mode if focus_rule is not None else None)
+    collected = snap.get('collected_at')
+    rules = policy.get('time_windows', [])
+    local_dt = datetime.fromtimestamp(cur).astimezone()
+    off = local_dt.strftime('%z')
+    off_fmt = f'{off[:3]}:{off[3:]}' if len(off) == 5 else off
+    tz_abbr = local_dt.tzname() or 'local'
+    time_window_status = dict(evaluated_at=round(cur, 3),
+                              server_tz=f'{tz_abbr} ({off_fmt})' if off_fmt else tz_abbr,
+                              server_local_time=local_dt.strftime('%H:%M'),
+                              active_rule_ids=[r['id'] for r in rules if is_time_window_active(r, now=cur)],
+                              blocked_agents={}, blocked_pools={})
+    for key, targets in (
+            ('blocked_agents', ((aid, aid, agent.get('pool', '')) for aid, agent in agents.items())),
+            ('blocked_pools', ((pool, '', pool) for pool in sorted({a.get('pool') for a in agents.values() if a.get('pool')})))):
+        for target, aid, pool in targets:
+            info = evaluate_time_windows(rules, aid, pool, now=cur)
+            if info['blocked']:
+                time_window_status[key][target] = {k: v for k, v in info.items() if k != 'blocked'}
+    proposals_state = load_taxonomy_proposals()
+    known_taxonomy = _taxonomy_known(policy)
+    taxonomy_proposals = dict(
+        pending=[p for p in proposals_state['proposals']
+                 if (p['kind'], p['id']) not in known_taxonomy],
+        suggested=discover_taxonomy_suggestions(runs, policy, registry, proposals_state))
+    result = dict(ok=True, version=1, now=cur, mode=policy['mode'], live_engine=policy['live_engine'],
+                  time_window_status=time_window_status, taxonomy_proposals=taxonomy_proposals,
+                  policy=policy, simulate_no_burn=simulate_no_burn, role_order=list(roles_cfg), roles=roles,
+                  builtin_roles=list(ROLES), builtin_specialties=list(_defaults()['specialty_catalog']),
+                  window_days=30, prior_weight=K0, tier_priors=TIER_PRIORS,
+                  latest_write_family=historical_write_family, specialty_catalog=copy.deepcopy(catalog),
+                  timeout_model=copy.deepcopy(defaults['timeout_model']),
+                  economics=dict(usd_cny_rate=eff_fx, fx_spot_rate=spot_cny, fx_fee_pct=round(fee_pct, 2),
+                                 fx_source=fx_source, fx_fetched_at=fx_fetched_at,
+                                 fx_manual=manual_fx is not None,
+                                 fx_spot_rates=spot_rates, fx_effective_rates=eff_rates,
+                                 currencies=list(SUPPORTED_CURRENCIES), pools=pool_econ_map),
+                  budget=dict(collected_at=collected if _number(collected) else None,
+                              stale=bool(ev.get('stale', True)), focus_pool=focus, focus_rule=focus_rule))
+    if tier_filter:
+        result['complexity_tier'] = tier_filter
+    json.dumps(result, allow_nan=False)
+    return result
+
+
+def pick_quota_fallback(budget_mod, reg_mod, *, failed_agent="", failed_pool="", mode="read-only", role="", specialty=None, conv_id=None, allow_unverified_readonly=False, now=None, stateful=False, exclude_pools=None, failed_pools=None, exclude_pool=None):
+    """Pick a healthy fallback agent after a quota/5h hit on any pool.
+
+    Excludes the failed pool/agent and cooled pools, enforces verified
+    read-only adapters, respects focus_pool unless every focused pool is
+    in cooldown (then focus_relaxed=True), and prefers an explicit role
+    cooldown_fallback when healthy.
+    """
+    cur = time.time() if now is None else now
+    mode_n = str(mode or "read-only").strip().lower()
+    if mode_n not in ("read-only", "write"):
+        mode_n = "write" if mode_n == "write" else "read-only"
+    # Resolve effective role
+    try:
+        policy = load_policy(reg_mod)
+        table = role_table(policy)
+    except Exception:
+        table = dict(ROLES)
+        policy = {}
+    raw_role = str(role or "").strip()
+    canon = normalize_role(raw_role)[0]
+    if canon and canon in table:
+        effective_role = canon
+    elif raw_role and raw_role in table:
+        effective_role = raw_role
+    else:
+        effective_role = "project-coding" if mode_n == "write" else "review"
+    try:
+        catalog = dict(_defaults()['specialty_catalog'], **(policy.get('custom_specialties') or {}))
+        if specialty is not None and specialty not in catalog:
+            raise ValueError(f'unknown specialty: {specialty}')
+        result = evaluate_routing(
+            budget_mod, reg_mod, conv_id=conv_id, now=cur, only_roles=[effective_role],
+            role_overrides={effective_role: {'specialty': specialty}} if specialty else None)
+    except Exception as exc:
+        return {"ok": False, "reason": f"routing evaluation failed: {exc}", "focus_relaxed": False}
+    role_result = (result.get("roles") or {}).get(effective_role) or {}
+    candidates = list(role_result.get("candidates") or [])
+    # Excluded pools: failed_pool may be comma-separated; also exclude_pools/failed_pools
+    _excluded = set()
+    for _src in (failed_pool, failed_pools, exclude_pools, exclude_pool):
+        if _src is None:
+            continue
+        if isinstance(_src, (list, tuple, set)):
+            for _item in _src:
+                for _part in str(_item or "").split(","):
+                    if _part.strip():
+                        _excluded.add(_part.strip())
+        else:
+            for _part in str(_src or "").split(","):
+                if _part.strip():
+                    _excluded.add(_part.strip())
+    failed_pool_n = ",".join(sorted(_excluded))
+    failed_agent_n = str(failed_agent or "").strip()
+    # Exclude failed pool/agent and any cooled pool
+    filtered = []
+    for c in candidates:
+        if c.get("pool") in _excluded:
+            continue
+        if failed_agent_n and c.get("agent_id") == failed_agent_n:
+            continue
+        if c.get("pool_state") == "COOLDOWN":
+            continue
+        filtered.append(c)
+    if mode_n == "read-only":
+        # Automatic read-only fallback is unconditional: never inherit opt-in.
+        filtered = [c for c in filtered if (c.get("capabilities") or {}).get("readonly_verified") is True]
+    if stateful:
+        _acaps = getattr(reg_mod, 'ADAPTER_CAPABILITIES', getattr(reg_mod, 'ADAPTER_CAPS', {})) or {}
+        def _stateful_ok(c):
+            caps = _acaps.get(c.get("adapter"), {}) if isinstance(_acaps, dict) else {}
+            if not isinstance(caps, dict):
+                return False
+            v = caps.get('stateful_ok', caps.get('stateful_resume'))
+            return v is True
+        filtered = [c for c in filtered if _stateful_ok(c)]
+    if not filtered:
+        return {"ok": False, "reason": f"no healthy fallback available for role '{effective_role}' (failed pool '{failed_pool_n}' excluded)", "focus_relaxed": bool(role_result.get("focus_pool_exhausted"))}
+    # Rank by live engine
+    engine_key = "ec" if result.get("live_engine") == "expected_cost" else "loss"
+    ranked_ids = ((role_result.get(engine_key) or {}).get("ranked") or [])
+    order = {pid: i for i, pid in enumerate(ranked_ids)}
+    filtered_sorted = sorted(filtered, key=lambda c: order.get(c.get("pair_id"), 9999))
+    chosen = filtered_sorted[0]
+    reason = f"top ranked eligible candidate for role '{effective_role}' by live engine"
+    # Prefer explicit cooldown_fallback if configured and healthy on a different pool
+    try:
+        cf = ((policy.get("role_overrides") or {}).get(effective_role) or {}).get("cooldown_fallback")
+    except Exception:
+        cf = None
+    if cf:
+        cf_match = next((c for c in filtered if c.get("pair_id") == cf or c.get("agent_id") == cf), None)
+        if cf_match is not None:
+            chosen = cf_match
+            reason = f"explicit cooldown_fallback '{cf}' for role '{effective_role}'"
+    # focus_relaxed means the hard only/exclude restriction was actually lifted.
+    focus_relaxed = bool(role_result.get("focus_pool_exhausted"))
+    budget_gate = result.get("budget") or {}
+    focus_rule = _normalize_gate_rule(budget_gate.get("focus_rule") or budget_gate.get("focus_pool"))
+    if focus_rule:
+        chosen_pool = chosen.get("pool") or ""
+        try:
+            gate_tok = reg_mod.pool_to_gate_backend(chosen_pool)
+        except Exception:
+            gate_tok = {"gpt-pi": "pi", "gpt-omp": "omp"}.get(chosen_pool, chosen_pool)
+        chosen_in_list = chosen_pool in focus_rule['agents'] or gate_tok in focus_rule['agents']
+        if focus_rule['mode'] == 'exclude':
+            focus_relaxed = bool(chosen_in_list and role_result.get("focus_pool_exhausted"))
+        else:
+            allowed = focus_rule['agents']
+            if not chosen_in_list:
+                # Outside focus: relaxed only if all focused pools cooled.
+                if role_result.get("focus_pool_exhausted"):
+                    focus_relaxed = True
+                else:
+                    _all_c = list(role_result.get("candidates") or []) + list(role_result.get("gated_out") or [])
+                    _pool_states = {}
+                    for _cc in _all_c:
+                        if _cc.get("pool"):
+                            _pool_states.setdefault(_cc.get("pool"), _cc.get("pool_state"))
+                    _gate2pool = {"pi": "gpt-pi", "omp": "gpt-omp"}
+                    _local_all = bool(allowed) and all(
+                        _pool_states.get(_gate2pool.get(str(_a).strip().lower(), str(_a).strip().lower())) == "COOLDOWN"
+                        or _pool_states.get(str(_a).strip().lower()) == "COOLDOWN"
+                        for _a in allowed)
+                    focus_relaxed = bool(_local_all)
+            elif not role_result.get("focus_pool_exhausted"):
+                focus_relaxed = False
+    # Registry lookup for route/model
+    route = ""
+    model = chosen.get("model_identity") or ""
+    try:
+        registry = _registry(reg_mod)
+        agent_entry = (registry.get("agents") or {}).get(chosen.get("agent_id") or "", {})
+        route = agent_entry.get("route") or chosen.get("adapter") or ""
+        model = agent_entry.get("model") or model
+    except Exception:
+        route = chosen.get("adapter") or ""
+    return {
+        "ok": True,
+        "agent_id": chosen.get("agent_id"),
+        "pool": chosen.get("pool"),
+        "route": route,
+        "model": model,
+        "thinking": chosen.get("thinking") or "",
+        "reason": reason,
+        "focus_relaxed": bool(focus_relaxed),
+    }
+
+
+EXPLORE_MAX_EC_DELTA = 0.15
+EXPLORE_MAX_N = 3
+# Under a specialty-authority preference, an auto-trial-eligible (or user_auto) low-sample
+# candidate may be hinted across the wider band so unknown models never starve at n = 0.
+EXPLORE_TRIAL_MAX_N = 5
+EXPLORE_TRIAL_MAX_EC_DELTA = 0.60
+
+
+def _finite_number(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def _pick_explore_candidate(selected, winner, *, role, hard_timeout, mode):
+    """Advisory rotation hint: the healthiest low-sample cross-pool candidate
+    whose EC is close to the winner's. Purely informational; routing unchanged."""
+    if not winner or not isinstance(selected.get('candidates'), list):
+        return None
+    winner_ec = (winner.get('ec') or {}).get('rank_total')
+    if not _finite_number(winner_ec):
+        winner_ec = (winner.get('ec') or {}).get('total')
+    if not _finite_number(winner_ec):
+        return None
+    winner_ec = float(winner_ec)
+    prefer_authority = bool(selected.get('selected_specialty') and selected.get('authority_available'))
+    best = None
+    for cand in selected['candidates']:
+        if not isinstance(cand, dict):
+            continue
+        if cand.get('pair_id') == winner.get('pair_id') or cand.get('agent_id') == winner.get('agent_id'):
+            continue
+        pool = cand.get('pool')
+        trial_ok = bool(prefer_authority and not cand.get('authority_match')
+                        and (cand.get('is_trial') is True or cand.get('baseline_source') == 'user_auto')
+                        and not cand.get('degraded'))
+        if not pool or (pool == winner.get('pool') and not trial_ok):
+            continue
+        if (cand.get('focus_allowed') is False or cand.get('time_window_blocked')
+                or cand.get('cooldown_hours_left') or cand.get('burst_guarded')
+                or cand.get('pool_state') == 'COOLDOWN'):
+            continue
+        if mode == 'read-only' and (cand.get('capabilities') or {}).get('readonly_verified') is not True:
+            continue
+        n = cand.get('n')
+        if not _finite_number(n) or n >= (EXPLORE_TRIAL_MAX_N if trial_ok else EXPLORE_MAX_N):
+            continue
+        cand_ec = (cand.get('ec') or {}).get('rank_total')
+        if not _finite_number(cand_ec):
+            cand_ec = (cand.get('ec') or {}).get('total')
+        if not _finite_number(cand_ec) or cand_ec > winner_ec + (
+                EXPLORE_TRIAL_MAX_EC_DELTA if trial_ok else EXPLORE_MAX_EC_DELTA) + 1e-12:
+            continue
+        key = (float(cand_ec), float(n), str(cand.get('pair_id') or ''))
+        if best is None or key < best[0]:
+            best = (key, cand, float(cand_ec))
+    if best is None:
+        return None
+    _, cand, cand_ec = best
+    argv = [_cli_name(), cand['agent_id'], '<label>',
+            '--write' if mode == 'write' else '--read-only', '--role', role]
+    if cand.get('thinking'):
+        argv += ['--thinking', cand['thinking']]
+    argv += ['-t', str(hard_timeout), '--dynamic-timeout']
+    if mode == 'write':
+        argv += ['-s', '/tmp/agy-del-<topic>']
+    argv += ['--', '<prompt>']
+    command = ' '.join(shlex.quote(arg) for arg in argv)
+    return {'pair_id': cand.get('pair_id'), 'agent_id': cand.get('agent_id'),
+            'thinking': cand.get('thinking'), 'pool': cand.get('pool'),
+            'family': cand.get('family'), 'n': int(cand['n']),
+            'ec': round(cand_ec, 4), 'ec_delta': round(cand_ec - winner_ec, 4),
+            'suggested_cmd': command}
+
+
+def plan_for_role(budget_mod, reg_mod, role, *, specialty=None, simulate_no_burn=False,
+                  conv_id=None, now=None, live_fx=None):
+    """Project one cache-only routing decision; never dispatch or persist state.
+
+    executor is an agent_id:thinking pair; inspector retains its full routing
+    contract, including mandatory inspection and cross-focus requirements.
+    suggested_cmd is a shell-safe template: replace its label/prompt placeholders.
+    """
+    role = normalize_role(role)[0]
+    policy = load_policy(reg_mod)
+    if role not in role_table(policy):
+        raise ValueError(f'unknown role: {role}')
+    catalog = set(_defaults()['specialty_catalog']) | set(policy['custom_specialties'])
+    if specialty is not None and (not isinstance(specialty, str) or specialty not in catalog):
+        raise ValueError(f'unknown specialty: {specialty}')
+    routing = evaluate_routing(
+        budget_mod, reg_mod, policy=policy, simulate_no_burn=simulate_no_burn,
+        role_overrides={role: {'specialty': specialty}} if specialty else None,
+        conv_id=conv_id, now=now, live_fx=live_fx, only_roles=[role])
+    selected = routing['roles'][role]
+    complexity_tier = fleet_metrics.derive_complexity_tier(
+        selected, role=role, specialty=selected['selected_specialty'])
+    winner = selected['winner']
+    executor = winner.get('pair_id')
+    inspector = copy.deepcopy(selected.get('inspector'))
+    required = bool(inspector and inspector.get('required'))
+    ready = bool(executor and (not required or inspector.get('status') == 'ready'))
+    reasons = list(inspector.get('reasons', [])) if inspector else []
+    if not executor:
+        reasons.append('no_eligible_executor')
+    if required and inspector.get('status') != 'ready':
+        reasons.append(inspector.get('reason') or 'no_independent_inspector')
+    if winner.get('pinned_unavailable_reason'):
+        reasons.append('pin_unavailable:' + winner['pinned_unavailable_reason'])
+    if selected['specialty_fallback']:
+        reasons.append('specialty_authority_unavailable')
+    recommended = winner.get('recommended_timeout_s')
+    checkin = min(300, max(60, int(math.ceil(recommended)))) if _number(recommended) and recommended > 0 else 90
+    hard_timeout = max(checkin * 2, 180)
+    model = winner.get('duration_model') or {}
+    if (_number(model.get('a')) and model['a'] > 0
+            and _number(model.get('b')) and model['b'] > 0):
+        hard_timeout = max(hard_timeout, int(math.ceil(_tail_quantile(model, HARD_TIMEOUT_TAIL))))
+    hard_timeout = min(1800, max(600, hard_timeout)) if complexity_tier == 'L4' else min(1200, hard_timeout)
+    command = None
+    if ready:
+        argv = [_cli_name(), winner['agent_id'], '<label>',
+                '--write' if selected['mode'] == 'write' else '--read-only', '--role', role]
+        if winner.get('thinking'):
+            argv += ['--thinking', winner['thinking']]
+        argv += ['-t', str(hard_timeout), '--dynamic-timeout']
+        if selected['mode'] == 'write':
+            argv += ['-s', '/tmp/agy-del-<topic>']
+        argv += ['--', '<prompt>']
+        command = ' '.join(shlex.quote(arg) for arg in argv)
+    explore = _pick_explore_candidate(selected, winner, role=role,
+                                      hard_timeout=hard_timeout, mode=selected['mode'])
+    result = dict(ok=True, role=role, specialty=selected['selected_specialty'], mode=selected['mode'],
+                  complexity_tier=complexity_tier, status='ready' if ready else 'blocked', executor=executor,
+                  agent_id=winner.get('agent_id'), thinking=winner.get('thinking'), pool=winner.get('pool'),
+                  inspector=inspector, inspection_required=required,
+                  focus_exemption_needed=bool(inspector and inspector.get('focus_exemption_needed')),
+                  recommended_checkin_s=checkin, hard_timeout_s=hard_timeout,
+                  suggested_cmd=command, reasons=list(dict.fromkeys(reasons)),
+                  explore_candidate=explore)
+    json.dumps(result, allow_nan=False)
+    return result
+
+
+def run_self_tests():
+    # All state is in temp dirs. Tests below also prohibit collectors/network I/O.
+    from contextlib import ExitStack
+    from unittest.mock import patch
+    from types import SimpleNamespace
+
+    tests = []
+
+    def check(name, condition):
+        tests.append((name, bool(condition)))
+
+    with tempfile.TemporaryDirectory(dir=os.environ.get('AGY_SCRATCH') or '/tmp') as td, ExitStack() as stack:
+        stack.enter_context(patch.dict(os.environ, {
+            'AGY_FLEET_CLI_NAME': '',
+            'AGY_AGENTS_REGISTRY': os.path.join(td, 'agents.json'),
+            'AGY_ROUTING_CONFIG': os.path.join(td, 'config', 'routing.json'),
+            'AGY_BUDGET_DIR': os.path.join(td, 'budget'),
+            'AGY_TAXONOMY_PROPOSALS': os.path.join(td, 'taxonomy', 'proposals.json'),
+            'AGY_FLEET_CONFIG': os.path.join(td, 'gate.json'),
+            'AGY_PRICES_FILE': os.path.join(SCRIPT_DIR, '..', 'defaults', 'prices.json'),
+        }))
+        guards = [stack.enter_context(patch(target, side_effect=AssertionError('external I/O forbidden')))
+                  for target in ('subprocess.run', 'subprocess.Popen', 'socket.socket.connect',
+                                 'urllib.request.OpenerDirector.open')]
+        now = 1800000000.0
+        stack.enter_context(patch('time.time', return_value=now))
+        reg, real_budget = _sibling('agent-registry.py'), _sibling('agent-budget.py')
+        agy_ids = {'carbon', 'neon', 'hydrogen', 'agy-opus', 'agy-sonnet'}
+        # Keep the legacy regression fixture stable; exercise all five new
+        # profiles together in a dedicated dual-pool integration fixture below.
+        explicit_new_ids = {'pi-gemini-3-5-flash-lite', 'agy-gemini-helium', 'pi-k3-2-flash'}
+        profiles = {aid: profile for aid, profile in _defaults()['agent_profiles'].items()
+                    if aid not in agy_ids and aid not in explicit_new_ids}
+        registry = dict(version=1, routes={key: {'adapter': key} for key in reg.ADAPTER_CAPABILITIES},
+                        agents={}, roster_order=[])
+        families = {'gpt': ('pi', 'gpt-pi'), 'claude': ('claude', 'claude'),
+                    'kimi': ('pi', 'kimi'), 'muse': ('muse', 'muse'), 'grok': ('grok', 'grok')}
+        for aid, profile in profiles.items():
+            route, pool = families[profile['family']]
+            if aid == 'omp-sol':
+                route, pool = 'omp', 'gpt-omp'
+            if aid == 'codex':
+                route, pool = 'codex', 'codex'
+            levels = [] if aid in ('grok', 'codex') else ['low', 'high']
+            registry['agents'][aid] = dict(route=route, pool=pool, thinking_levels=levels,
+                                           default_thinking='high' if levels else '', model=aid)
+        with open(os.environ['AGY_AGENTS_REGISTRY'], 'w') as stream:
+            json.dump(registry, stream)
+        snap = dict(collected_at=now, pools={pool: dict(pool=pool, state='NORMAL')
+                                          for _, pool in families.values()})
+        snap['pools']['gpt-omp'] = dict(pool='gpt-omp', state='NORMAL')
+        rows, outcomes = [], {}
+        focus = None
+        prices = {'pool_billing': {pool: 'subscription' for pool in snap['pools']}}
+        calls = []
+
+        def get_snapshot(**kw):
+            calls.append(('snapshot', kw))
+            return copy.deepcopy(snap)
+
+        def evaluate_budget(snapshot, **kw):
+            calls.append(('budget', kw))
+            return dict(pools=snapshot['pools'], gate_pool=focus, stale=False)
+
+        def load_runs(**kw):
+            calls.append(('runs', kw))
+            return copy.deepcopy(rows)
+
+        budget = SimpleNamespace(get_snapshot=get_snapshot, evaluate_budget=evaluate_budget,
+                                 load_runs=load_runs, load_outcomes=lambda: outcomes, load_prices=lambda: prices)
+        base = load_policy(reg)
+
+        def evaluate(policy=None, **kw):
+            return evaluate_routing(budget, reg, now=now, policy=policy or base, **kw)
+
+        def candidate(result, role, pair):
+            return next(c for c in result['roles'][role]['candidates'] if c['pair_id'] == pair)
+
+        def blocked(result, role, pair):
+            return next(c for c in result['roles'][role]['gated_out'] if c['pair_id'] == pair)
+
+        run_seq = 0
+
+        def run(aid='haiku', thinking='high', **kw):
+            nonlocal run_seq
+            run_seq += 1
+            kw.setdefault('role', 'scout')
+            return dict(agent_id=aid, thinking=thinking, ts=now - run_seq,
+                        run_id='run' + str(run_seq), **kw)
+
+        # A2: execution success is evidence without pretending to rate artifacts.
+        def quality(ok_count, fail_count=0, label=None, *, auto_fail=False):
+            observations = [run(exit_class='ok', **({'outcome': label} if label else {}))
+                            for _ in range(ok_count)]
+            observations.extend(run(exit_class='error', exit_code=1,
+                                    **({'outcome': 'fail', 'outcome_source': 'auto-exit'} if auto_fail else {}))
+                                for _ in range(fail_count))
+            return _evidence(observations, {}, 2, 120, 0.08)
+
+        q_unrated = quality(98, 2)
+        q_more = quality(196, 4)
+        q_clean = quality(98, 2, 'clean')
+        q_failed = quality(0, 2)
+        q_rework = quality(10, label='rework')
+        check('A2: 98 unrated OK + 2 failures improve execution without inventing artifact ratings',
+              math.isclose(q_unrated['p_exec'], (6 * 0.82 ** 0.35 + 98) / 106)
+              and math.isclose(q_unrated['p_artifact_clean'], 0.82 ** 0.65)
+              and math.isclose(q_unrated['p_clean'], 0.859, abs_tol=0.001)
+              and q_unrated['exec_ok_count'] == 98 and q_unrated['quality_coverage'] == 0
+              and q_unrated['rated_n'] == 0 and q_unrated['clean_rate'] is None
+              and q_unrated['unrated_bad_count'] == q_unrated['hard_failure_count'] == 2)
+        check('A2: doubling unrated OK/failure evidence never drifts quality downward',
+              q_more['p_exec'] > q_unrated['p_exec']
+              and q_more['p_clean'] > q_unrated['p_clean'] > 0.82
+              and q_more['p_artifact_clean'] == q_unrated['p_artifact_clean']
+              and q_more['exec_ok_count'] == 196 and q_more['hard_failure_count'] == 4)
+        check('A2: rated clean artifacts improve quality beyond unrated successful executions',
+              math.isclose(q_clean['p_clean'], 0.971, abs_tol=0.001)
+              and q_clean['p_clean'] > q_unrated['p_clean']
+              and q_clean['p_exec'] == q_unrated['p_exec']
+              and q_clean['quality_coverage'] == 1 and q_clean['rated_n'] == 98
+              and q_clean['clean_count'] == 98 and q_clean['clean_rate'] == 1)
+        check('A2: two hard failures preserve the failure penalty',
+              math.isclose(q_failed['p_clean'], 0.615)
+              and q_failed['exec_ok_count'] == 0 and q_failed['quality_coverage'] is None)
+        for label in ('rework', 'fail'):
+            q_bad = quality(10, label=label)
+            check('A2: successful executions with ten ' + label + ' artifacts penalize artifact quality',
+                  math.isclose(q_bad['p_artifact_clean'], 6 * 0.82 ** 0.65 / 16)
+                  and 0.320 < q_bad['p_clean'] < 0.323
+                  and q_bad['p_clean'] == q_rework['p_clean']
+                  and q_bad['exec_ok_count'] == 10 and q_bad['quality_coverage'] == 1
+                  and q_bad['bad_rated_count'] == 10 and q_bad['hard_failure_count'] == 0)
+        for ok_count, label in ((0, None), (98, None), (98, 'clean')):
+            auto = quality(ok_count, 2, label, auto_fail=True)
+            plain = quality(ok_count, 2, label)
+            check('A2: auto-exit failures count once with ' + str(ok_count) + ' OK / ' + str(label),
+                  auto['p_clean'] == plain['p_clean'] and auto['p_exec'] == plain['p_exec']
+                  and auto['p_artifact_clean'] == plain['p_artifact_clean']
+                  and auto['quality_coverage'] == plain['quality_coverage']
+                  and auto['rated_n'] == plain['rated_n'] + 2
+                  and auto['unrated_bad_count'] == 0 and auto['hard_failure_count'] == 2)
+        for label in (None, 'clean'):
+            extended_rows = [run(exit_class='ok_extended', **({'outcome': label} if label else {}))
+                             for _ in range(98)]
+            extended_rows.extend(run(exit_class='error', exit_code=1) for _ in range(2))
+            extended = _evidence(extended_rows, {}, 2, 120, 0.08)
+            timed_rows = [dict(row, exit_class='ok', timing={'timeout_extensions': 1})
+                          for row in extended_rows[:98]] + extended_rows[98:]
+            timed = _evidence(timed_rows, {}, 2, 120, 0.08)
+            ordinary = quality(98, 2, label)
+            check('audit #1: literal and timed ok_extended successes match ordinary OK / ' + str(label),
+                  extended['exec_ok_count'] == timed['exec_ok_count'] == 98
+                  and extended['p_exec'] == timed['p_exec'] == ordinary['p_exec']
+                  and extended['p_clean'] == timed['p_clean'] == ordinary['p_clean']
+                  and extended['quality_coverage'] == timed['quality_coverage'] == ordinary['quality_coverage'])
+        compatible_ratings = [run(exit_class='timeout_working', outcome='clean', outcome_source='user'),
+                              run(exit_class='cancelled', outcome='rework', outcome_source='inspector')]
+        successful_ratings = [run(exit_class='ok', outcome='clean', outcome_source='user'),
+                              run(exit_class='ok_extended')]
+        partial_coverage = _evidence(successful_ratings + compatible_ratings, {}, 2, 120, 0.08)
+        successful_ratings[1].update(outcome='clean', outcome_source='inspector')
+        full_coverage = _evidence(successful_ratings + compatible_ratings, {}, 2, 120, 0.08)
+        no_coverage = _evidence(compatible_ratings, {}, 2, 120, 0.08)
+        check('audit #3: trusted clipped/neutral ratings retain artifact evidence without inflating OK coverage',
+              partial_coverage['quality_coverage'] == 0.5 and full_coverage['quality_coverage'] == 1.0
+              and no_coverage['quality_coverage'] is None
+              and partial_coverage['exec_ok_count'] == full_coverage['exec_ok_count'] == 2
+              and partial_coverage['rated_n'] == 3 and full_coverage['rated_n'] == 4
+              and no_coverage['rated_n'] == 2
+              and math.isclose(partial_coverage['p_artifact_clean'], (6 * 0.82 ** 0.65 + 2) / 9)
+              and math.isclose(no_coverage['p_artifact_clean'], (6 * 0.82 ** 0.65 + 1) / 8))
+        ignored_exits = [run(exit_class=diagnosis, exit_code=142, outcome='fail', outcome_source='auto-exit')
+                         for diagnosis in ('timeout_working', 'timeout_generating', 'timeout_in_tool',
+                                           'cancelled', 'canceled', 'killed', 'quota', 'unknown')]
+        for prior in (0.1, 0.35, 0.82, 0.98, 1.0):
+            expected_prior = max(0.35, min(0.98, prior))
+            empty = _evidence([], {}, 2, 120, 0.08, prior_clean=prior)
+            ignored = _evidence(ignored_exits, {}, 2, 120, 0.08, prior_clean=prior)
+            unknown = _evidence([run(exit_class='unknown')], {}, 2, 120, 0.08, prior_clean=prior)
+            check('A2: zero/active/neutral/unknown evidence preserves exact clamped prior ' + str(prior),
+                  empty['p_clean'] == ignored['p_clean'] == unknown['p_clean'] == expected_prior
+                  and ignored['exec_ok_count'] == ignored['hard_failure_count'] == ignored['rated_n'] == 0
+                  and ignored['quality_coverage'] is None and ignored['unknown_exit_count'] == 1)
+        unknown_auto = ignored_exits[-1]
+        unknown_override = {unknown_auto['run_id']: {'label': 'fail', 'source': 'auto-exit'}}
+        trusted_unknown = _evidence([unknown_auto],
+                                    {unknown_auto['run_id']: {'label': 'fail', 'source': 'inspector'}},
+                                    2, 120, 0.08)
+        check('audit #4: automatic unknown-exit failures are unrated in ledger and overrides, unlike trusted ratings',
+              _label(unknown_auto, {}) == _label(dict(unknown_auto, outcome=None), unknown_override) == 'unrated'
+              and _evidence([unknown_auto], unknown_override, 2, 120, 0.08)['p_clean'] == 0.82
+              and trusted_unknown['rated_n'] == trusted_unknown['trusted_rated_n'] == 1
+              and trusted_unknown['p_clean'] < 0.82 and trusted_unknown['hard_failure_count'] == 0)
+
+        # A4: isolated overlays exercise shared-account safety and burn calibration.
+        def overlay(primary, alias=None, *, focused=False, simulate=False):
+            records = {'kimi': dict(primary, shared_aliases=['alias']), 'alias': alias or {}}
+            return _pool_overlay('kimi', records, ('global', ['kimi'], None) if focused else None,
+                                 simulate, reg, now)
+
+        surplus = dict(state='EXPIRING_SURPLUS', weekly_hours_left=10.0)
+        large = overlay(dict(surplus, net_surplus_pct=70.0))
+        small = overlay(dict(surplus, net_surplus_pct=2.0))
+        legacy = overlay(surplus)
+        check('A4: 70% versus 2% surplus in 10h calibrates lambda to magnitude',
+              large['lambda_pool'] == 0.02 < small['lambda_pool'] == 0.2316
+              and large['surplus_urgency'] == 1.0 and small['surplus_urgency'] == 0.08
+              and large['net_surplus_pct'] == 70.0 and small['net_surplus_pct'] == 2.0
+              and large['burn_reason'] == small['burn_reason'] == 'expiring_surplus')
+        check('A4: missing surplus preserves time discount; zero surplus and short horizons are bounded',
+              legacy['lambda_pool'] == 0.02 and legacy['surplus_urgency'] is None
+              and legacy['net_surplus_pct'] is None
+              and overlay(dict(surplus, net_surplus_pct=0))['lambda_pool'] == 0.25
+              and overlay(dict(surplus, weekly_hours_left=1, net_surplus_pct=2))['surplus_urgency'] == 0.1333
+              and overlay(dict(state='EXPIRING_SURPLUS', net_surplus_pct=70))['lambda_pool'] == 0.05)
+        negative = overlay(dict(surplus, net_surplus_pct=-5.126))
+        check('audit #2: signed negative surplus clamps urgency to zero instead of taking the short-horizon discount',
+              negative['net_surplus_pct'] == -5.13 and negative['surplus_urgency'] == 0.0
+              and negative['lambda_pool'] == 0.25 > legacy['lambda_pool']
+              and negative['burn_reason'] == 'expiring_surplus')
+        announced = overlay(dict(state='NORMAL', weekly_hours_left=100, extra_reset_hours_left=3))
+        check('A4: announced reset in 3h supersedes a 100h weekly horizon',
+              announced['is_burn'] and announced['lambda_pool'] == 0.02
+              and announced['burn_reason'] == 'announced_reset'
+              and announced['burn_hours_left'] == announced['extra_reset_hours_left'] == 3)
+        for invalid in (None, 0, -1, True, float('inf'), float('nan')):
+            announced_at = overlay(dict(state='NORMAL', weekly_hours_left=100, extra_reset_hours_left=5),
+                                   dict(extra_reset_hours_left=invalid, extra_reset_at=now + 3 * 3600))
+            check('A4: shared announced timestamp falls back from invalid hours ' + str(invalid),
+                  announced_at['extra_reset_hours_left'] == 3
+                  and announced_at['burn_reason'] == 'announced_reset'
+                  and announced_at['lambda_pool'] == 0.02)
+        for reset_at in (now - 1, now):
+            expired = overlay(dict(state='NORMAL', weekly_hours_left=100, extra_reset_at=reset_at))
+            check('A4: elapsed announced reset does not trigger burn ' + str(reset_at),
+                  not expired['is_burn'] and expired['extra_reset_hours_left'] is None)
+        for reset_at in (-1, now - 1, now):
+            stale_reset = dict(extra_reset_at=reset_at, extra_reset_hours_left=3, announced_reset=True)
+            stale_primary = overlay(dict(stale_reset, state='NORMAL', weekly_hours_left=100))
+            stale_alias = overlay(dict(state='NORMAL', weekly_hours_left=100), stale_reset)
+            check('audit #6: expired timestamp discards positive cached hours and flag on primary/alias ' + str(reset_at),
+                  not stale_primary['is_burn'] and not stale_alias['is_burn']
+                  and stale_primary['extra_reset_hours_left'] is stale_alias['extra_reset_hours_left'] is None
+                  and stale_primary['lambda_pool'] == stale_alias['lambda_pool'] == 1.0)
+        future_reset = overlay(dict(state='NORMAL', weekly_hours_left=100,
+                                    extra_reset_at=now + 3 * 3600, extra_reset_hours_left=1))
+        distant_reset = overlay(dict(state='NORMAL', weekly_hours_left=100,
+                                     extra_reset_at=now + 80 * 3600, extra_reset_hours_left=3))
+        stale_flag = overlay(dict(state='NORMAL', extra_reset_hours_left=90),
+                             dict(extra_reset_at=now - 1, announced_reset=True))
+        check('audit #6: future timestamp overrides valid cached hours; stale alias flag cannot activate distant reset',
+              future_reset['extra_reset_hours_left'] == future_reset['burn_hours_left'] == 3
+              and future_reset['burn_reason'] == 'announced_reset'
+              and distant_reset['extra_reset_hours_left'] == 80 and not distant_reset['is_burn']
+              and not stale_flag['is_burn'])
+        for invalid_at in (True, float('nan'), float('inf'), 'invalid'):
+            invalid_reset = overlay(dict(state='NORMAL', extra_reset_at=invalid_at,
+                                         extra_reset_hours_left=3, announced_reset=True))
+            check('audit #6: invalid timestamp cannot authorize cached announced reset ' + str(invalid_at),
+                  not invalid_reset['is_burn'] and invalid_reset['extra_reset_hours_left'] is None)
+        null_reset = overlay(dict(state='NORMAL', extra_reset_at=None,
+                                  extra_reset_hours_left=90, announced_reset=True))
+        check('audit #6: absent timestamp still permits explicit announced-reset metadata',
+              null_reset['is_burn'] and null_reset['extra_reset_hours_left'] == 90
+              and null_reset['burn_reason'] == 'announced_reset')
+        check('A4: announced reset automatic horizon is inclusive at 72h; explicit flags work beyond it',
+              overlay(dict(state='NORMAL', extra_reset_hours_left=72))['is_burn']
+              and not overlay(dict(state='NORMAL', extra_reset_hours_left=73))['is_burn']
+              and overlay(dict(state='NORMAL', extra_reset_hours_left=90),
+                          dict(announced_reset=True))['burn_reason'] == 'announced_reset')
+        credited = dict(state='NORMAL', weekly_hours_left=100, window_5h_rem_pct=80,
+                        reset_credits_count=1, reset_credits_soonest=now + 30 * 3600)
+        for guard in (dict(window_5h_rem_pct=49), dict(burst_guarded=True, window_5h_rem_pct=75)):
+            guarded = overlay(credited, dict(guard, window_5h_resets_at=now + 3600))
+            focus_guarded = overlay(credited, guard, focused=True)
+            elapsed = overlay(credited, dict(guard, window_5h_resets_at=now))
+            check('A4: shared guard pauses expiring credits until focus or its own window expires ' + str(guard),
+                  guarded['burst_guarded'] and not guarded['is_burn'] and not guarded['burn_requested']
+                  and guarded['lambda_pool'] == 1.8
+                  and guarded['window_5h_rem_pct'] == guard['window_5h_rem_pct']
+                  and focus_guarded['burst_guarded'] and focus_guarded['is_burn']
+                  and focus_guarded['burn_reason'] == 'focus_pool'
+                  and elapsed['is_burn'] and not elapsed['burst_guarded']
+                  and elapsed['window_5h_rem_pct'] == 80)
+        stale_primary = overlay(dict(credited, window_5h_rem_pct=10, burst_guarded=True,
+                                     window_5h_resets_at=now - 1),
+                                dict(window_5h_rem_pct=40, window_5h_resets_at=now + 3600))
+        check('A4: elapsed primary 5h window cannot clear an active shared guard',
+              stale_primary['burst_guarded'] and not stale_primary['is_burn']
+              and stale_primary['window_5h_rem_pct'] == 40)
+        for scope in ('5h', 'both', 'weekly'):
+            conserving = dict(credited, state='CONSERVE', conserve_scope=scope)
+            conserved = overlay(conserving)
+            check('A4: conserve scope ' + scope + ' respects 5h safety and manual focus',
+                  conserved['burst_guarded'] == (scope != 'weekly')
+                  and conserved['is_burn'] == (scope == 'weekly')
+                  and (conserved['lambda_pool'] == 2.6 if scope != 'weekly' else conserved['lambda_pool'] < 0.25)
+                  and overlay(conserving, focused=True)['is_burn'])
+        for scope in ('5h', 'both'):
+            for reset_at in (None, now - 1, now, now + 3600):
+                scoped_guard = dict(state='CONSERVE', conserve_scope=scope, window_5h_resets_at=reset_at)
+                primary_scope = overlay(dict(credited, **scoped_guard))
+                alias_scope = overlay(credited, scoped_guard)
+                should_guard = reset_at is None or reset_at > now
+                check('audit #7: primary/alias conserve scope expires per record ' + scope + ' / ' + str(reset_at),
+                      primary_scope['burst_guarded'] == alias_scope['burst_guarded'] == should_guard
+                      and primary_scope['is_burn'] == alias_scope['is_burn'] == (not should_guard)
+                      and overlay(credited, scoped_guard, focused=True)['is_burn'])
+        priority = overlay(dict(credited, extra_reset_hours_left=3, net_surplus_pct=2))
+        weekly_first = overlay(dict(surplus, extra_reset_hours_left=20, net_surplus_pct=2))
+        check('A4: credit/focus reason priority keeps time discount; earlier weekly reset retains surplus pricing',
+              priority['burn_reason'] == 'expiring_credit' and priority['lambda_pool'] == 0.02
+              and priority['burn_hours_left'] == 3 and priority['surplus_urgency'] is None
+              and overlay(dict(surplus, net_surplus_pct=2), focused=True)['lambda_pool'] == 0.02
+              and weekly_first['burn_reason'] == 'expiring_surplus' and weekly_first['lambda_pool'] == 0.2316)
+        shared_records = {'kimi': dict(state='EXPIRING_SURPLUS', weekly_hours_left=10),
+                          'alias': dict(shared_account_with='kimi', net_surplus_pct=2)}
+        shared_surplus = _pool_overlay('alias', shared_records, None, False, reg, now)
+        check('A4: child surplus falls back when primary lacks the field',
+              shared_surplus['net_surplus_pct'] == 2 and shared_surplus['lambda_pool'] == 0.2316)
+        for invalid_surplus in (None, True, float('nan'), float('inf'), 'invalid'):
+            shared_records['kimi']['net_surplus_pct'] = invalid_surplus
+            fallback_surplus = _pool_overlay('alias', shared_records, None, False, reg, now)
+            check('audit #5: invalid primary surplus falls back to child, including explicit None / ' + str(invalid_surplus),
+                  fallback_surplus['net_surplus_pct'] == 2
+                  and fallback_surplus['surplus_urgency'] == 0.08 and fallback_surplus['lambda_pool'] == 0.2316)
+        for signed_surplus in (0.0, -5.126):
+            shared_records['kimi']['net_surplus_pct'] = signed_surplus
+            valid_surplus = _pool_overlay('alias', shared_records, None, False, reg, now)
+            check('audit #5: valid zero/negative primary surplus takes precedence over child / ' + str(signed_surplus),
+                  valid_surplus['net_surplus_pct'] == round(signed_surplus, 2)
+                  and valid_surplus['surplus_urgency'] == 0.0 and valid_surplus['lambda_pool'] == 0.25)
+        shared_records['kimi']['net_surplus_pct'] = 70
+        check('A4: primary surplus takes precedence over child telemetry',
+              _pool_overlay('alias', shared_records, None, False, reg, now)['lambda_pool'] == 0.02)
+        check('A4: cooldown and simulation never activate announced-reset burn',
+              not overlay(dict(state='COOLDOWN', extra_reset_hours_left=3))['is_burn']
+              and not overlay(dict(state='CONSERVE', extra_reset_hours_left=3), simulate=True)['is_burn']
+              and overlay(dict(state='CONSERVE', extra_reset_hours_left=3), simulate=True)['lambda_pool'] == 1)
+
+        # Recurring schedules use fixed UTC instants, never the workstation clock.
+        def at(iso):
+            return datetime.fromisoformat(iso + '+00:00').timestamp()
+
+        tw_rule = dict(id='peak', target_type='agent', target='opus', mode='block',
+                       start='09:00', end='18:00', days=list(DAY_NAMES[:5]), tz='UTC', note=' Peak ')
+        for clock, active in (('2026-12-11T08:59:59', False), ('2026-12-11T09:00:00', True),
+                              ('2026-12-11T17:59:59', True), ('2026-12-11T18:00:00', False),
+                              ('2026-12-12T12:00:00', False)):
+            check('same-day schedule boundary ' + clock, is_time_window_active(tw_rule, at(clock)) == active)
+        overnight = dict(tw_rule, start='22:00', end='08:00')
+        for clock, active in (('2026-12-11T21:59:00', False), ('2026-12-11T22:00:00', True),
+                              ('2026-12-12T02:00:00', True), ('2026-12-12T08:00:00', False),
+                              ('2026-12-13T02:00:00', False), ('2026-12-14T02:00:00', False)):
+            check('overnight start-day boundary ' + clock, is_time_window_active(overnight, at(clock)) == active)
+        midday = at('2026-12-11T12:00:00')
+        check('timezone conversion uses IANA UTC and Asia/Shanghai',
+              is_time_window_active(tw_rule, midday)
+              and not is_time_window_active(dict(tw_rule, tz='Asia/Shanghai'), midday))
+        with patch.dict(os.environ, {'TZ': 'UTC'}):
+            time.tzset()
+            check('local timezone and empty/omitted days mean daily',
+                  is_time_window_active(dict(tw_rule, tz='local', days=[]), midday)
+                  and is_time_window_active({k: v for k, v in dict(tw_rule, tz='local').items() if k != 'days'},
+                                            at('2026-12-13T12:00:00')))
+        time.tzset()
+        allow_am = dict(tw_rule, id='am', mode='allow', start='09:00', end='10:00')
+        allow_pm = dict(tw_rule, id='pm', mode='allow', start='12:00', end='13:00')
+        pool_allow = dict(tw_rule, id='pool-hours', target_type='pool', target='claude', mode='allow',
+                          start='11:00', end='15:00')
+        check('agent allow rules form a union, pool allow remains an independent requirement',
+              not evaluate_time_windows([allow_am, allow_pm, pool_allow], 'opus', 'claude', now=midday)['blocked']
+              and evaluate_time_windows([allow_am, allow_pm], 'opus', 'claude',
+                                        now=at('2026-12-11T11:00:00'))['rule_id'] == 'am'
+              and evaluate_time_windows([allow_am, allow_pm, pool_allow], 'opus', 'claude',
+                                        now=at('2026-12-11T09:30:00'))['rule_id'] == 'pool-hours')
+        check('active block takes precedence over agent/pool allows and preserves first rule order',
+              evaluate_time_windows([allow_pm, tw_rule, dict(tw_rule, id='second')], 'opus', 'claude',
+                                    now=midday)['rule_id'] == 'peak')
+        check('disabled block/allow rules and unrelated targets are ignored',
+              evaluate_time_windows([dict(tw_rule, enabled=False), dict(allow_am, enabled=False)],
+                                    'opus', 'claude', now=midday)
+              == dict(blocked=False, rule_id=None, mode=None, target_type=None, target=None, summary=None)
+              and not evaluate_time_windows([tw_rule], 'sonnet', 'claude', now=midday)['blocked'])
+        check('summaries are concise, normalized English',
+              format_time_window_summary(tw_rule) == 'Blocked 09:00-18:00 mon-fri UTC (Peak)'
+              and format_time_window_summary(dict(overnight, mode='allow', days=[], note='', tz='local'))
+              == 'Allowed only 22:00-08:00 local')
+        invalid_tw = [
+            ('equal times', dict(tw_rule, end='09:00')), ('bad hour', dict(tw_rule, start='24:00')),
+            ('short hour', dict(tw_rule, start='9:00')), ('bad minutes', dict(tw_rule, end='18:60')),
+            ('bad day', dict(tw_rule, days=['Mon'])), ('duplicate day', dict(tw_rule, days=['mon', 'mon'])),
+            ('unknown timezone', dict(tw_rule, tz='Unknown/Nowhere')),
+            ('unknown agent', dict(tw_rule, target='retired-agent')),
+            ('unknown pool', dict(tw_rule, target_type='pool', target='retired-pool')),
+            ('integer enabled', dict(tw_rule, enabled=1)), ('null enabled', dict(tw_rule, enabled=None)),
+            ('invalid id', dict(tw_rule, id='Upper')), ('long id', dict(tw_rule, id='a' * 49)),
+            ('empty target', dict(tw_rule, target=' ')), ('unknown type', dict(tw_rule, target_type='route')),
+            ('unknown mode', dict(tw_rule, mode='deny')), ('unknown key', dict(tw_rule, extra=True)),
+            ('long note', dict(tw_rule, note='n' * 81)), ('wrong note', dict(tw_rule, note=1)),
+            ('wrong days', dict(tw_rule, days='mon')), ('wrong tz', dict(tw_rule, tz=1)),
+        ]
+        invalid_tw.extend((f'note control U+{code:04X}', dict(tw_rule, note='Peak' + chr(code) + 'forged'))
+                          for code in (*range(32), 127))
+        invalid_tw.extend((name, dict(tw_rule, note=note)) for name, note in (
+            ('note ANSI escape', '\x1b[2J'), ('note leading newline', '\nPeak'),
+            ('note trailing newline', 'Peak\n'), ('note carriage return', 'Peak\rFORGED')))
+        for name, rule in invalid_tw:
+            try:
+                _validate_patch({'time_windows': [rule]}, registry)
+                rejected = False
+            except ValueError:
+                rejected = True
+            check('schedule validation rejects ' + name, rejected)
+        for name, rules in (('duplicate id', [tw_rule, tw_rule]),
+                            ('over 64 entries', [dict(tw_rule, id=f'r{i}') for i in range(65)]),
+                            ('non-list', {}), ('non-object rule', ['rule']), ('missing fields', [{'id': 'empty'}])):
+            try:
+                _validate_patch({'time_windows': rules}, registry)
+                rejected = False
+            except ValueError:
+                rejected = True
+            check('schedule validation rejects ' + name, rejected)
+        _validate_patch({'time_windows': [dict(tw_rule, target_type='pool', target='claude')]}, registry)
+        _validate_patch({'time_windows': [dict(tw_rule, id=f'r{i}') for i in range(64)]}, registry)
+        normalized = _merge(base, {'time_windows': [dict(tw_rule, days=['fri', 'mon'])]})
+        check('schedule merge replaces and deep-copies rules in canonical weekday order',
+              normalized['time_windows'][0]['days'] == ['mon', 'fri']
+              and normalized['time_windows'][0]['note'] == 'Peak'
+              and normalized['time_windows'][0]['enabled'] is True
+              and _merge(normalized, {'time_windows': []})['time_windows'] == []
+              and tw_rule['note'] == ' Peak ')
+        nested_base = _merge(base, {'pool_economics': {'time_windows': {
+            'monthly_usd': 20, 'monthly_cap_api_usd': 200}}})
+        nested_patch = {'pool_economics': {'time_windows': {'monthly_usd': 25}},
+                        'time_windows': [dict(tw_rule, days=['fri', 'mon'])]}
+        _validate_patch(nested_patch, registry, context=nested_base)
+        nested_merged = _merge(nested_base, nested_patch)
+        check('root-only schedule normalization preserves a pool literally named time_windows',
+              nested_merged['pool_economics']['time_windows'] == {'monthly_usd': 25, 'monthly_cap_api_usd': 200}
+              and nested_merged['time_windows'][0]['days'] == ['mon', 'fri']
+              and nested_base['pool_economics']['time_windows']['monthly_usd'] == 20)
+        check('pool economics fragment merges bypass policy-root schedule handling',
+              _merge(nested_base['pool_economics'], nested_patch['pool_economics'], _depth=1)
+              == nested_merged['pool_economics'])
+        tw_saved = save_policy({'time_windows': [tw_rule]}, now=now, reg_mod=reg)
+        check('schedule save/load canonical round trip and convenience pool inference',
+              load_policy(reg)['time_windows'] == tw_saved['time_windows']
+              and check_agent_time_window('opus', now=midday, reg_mod=reg)['rule_id'] == 'peak'
+              and check_agent_time_window('sonnet', now=midday, reg_mod=reg) is None
+              and check_agent_time_window('opus', now=midday, policy={'time_windows': [pool_allow]},
+                                          reg_mod=reg) is None)
+        retired = dict(tw_rule, target='retired-agent')
+        with open(os.environ['AGY_ROUTING_CONFIG'], 'w') as stream:
+            json.dump({'time_windows': [retired, dict(retired, id='retired-pool', target_type='pool',
+                                                     target='retired-pool')]}, stream)
+        check('retired schedule targets remain readable and do not block registered agents',
+              len(load_policy(reg)['time_windows']) == 2
+              and check_agent_time_window('opus', now=midday, reg_mod=reg) is None)
+        save_policy({'time_windows': []}, now=now, reg_mod=reg)
+        live_dt = datetime.fromtimestamp(now, tz=ZoneInfo('UTC'))
+        start = live_dt.replace(minute=0).strftime('%H:%M')
+        end = live_dt.replace(hour=(live_dt.hour + 1) % 24, minute=0).strftime('%H:%M')
+        live_rule = dict(tw_rule, start=start, end=end, days=[])
+        tw_policy = _merge(base, {'time_windows': [live_rule], 'role_overrides': {
+            'project-coding': {'pin': 'opus:high', 'cooldown_fallback': 'sol:high', 'escalate_to': 'opus'}}})
+        rows.extend(run(aid='opus', thinking='high', role='project-coding', duration_s=50 + i,
+                        exit_class='ok', outcome='clean', outcome_source='user') for i in range(5))
+        tw_result = evaluate(tw_policy)
+        tw_gated = blocked(tw_result, 'project-coding', 'opus:high')
+        check('time-window gating retains historical evidence and runtime budgets',
+              tw_gated['reason'] == 'time_window' and tw_gated['n'] == 5
+              and tw_gated['time_window_blocked'] is True and tw_gated['time_window_rule_id'] == 'peak'
+              and tw_gated['duration_model'] and tw_gated['effective_deadline_s'] > 0
+              and tw_gated['time_window_summary'])
+        check('pin uses cooldown fallback for a schedule block',
+              tw_result['roles']['project-coding']['winner']['source'] == 'pin_fallback_time_window'
+              and tw_result['roles']['project-coding']['winner']['pair_id'] == 'sol:high'
+              and tw_result['roles']['project-coding']['winner']['pinned_unavailable_reason'] == 'time_window')
+        check('schedules exclude executors, inspectors and escalation targets even in no-burn previews',
+              all(c['agent_id'] != 'opus' and (c.get('escalate_to') or '').split(':')[0] != 'opus'
+                  for role in evaluate(tw_policy, simulate_no_burn=True)['roles'].values() for c in role['candidates'])
+              and all(role['winner'].get('agent_id') != 'opus'
+                      and (role.get('inspector', {}).get('pair_id') or '').split(':')[0] != 'opus'
+                      for role in tw_result['roles'].values()))
+        check('time-window status includes active rules and only blocked registered targets',
+              tw_result['time_window_status']['evaluated_at'] == now
+              and tw_result['time_window_status']['active_rule_ids'] == ['peak']
+              and set(tw_result['time_window_status']['blocked_agents']) == {'opus'}
+              and tw_result['time_window_status']['blocked_agents']['opus']['target_type'] == 'agent'
+              and tw_result['time_window_status']['blocked_pools'] == {})
+        pool_result = evaluate(_merge(tw_policy, {'time_windows': [
+            dict(live_rule, target_type='pool', target='claude')]}))
+        check('pool schedules report blocked pool and all pool members',
+              set(pool_result['time_window_status']['blocked_pools']) == {'claude'}
+              and {'opus', 'sonnet', 'haiku'} <= set(pool_result['time_window_status']['blocked_agents'])
+              and all(c['pool'] != 'claude' for role in pool_result['roles'].values() for c in role['candidates']))
+        with patch(__name__ + '.load_policy', return_value=tw_policy):
+            fallback = pick_quota_fallback(budget, reg, failed_pool='gpt-pi', mode='write', now=now)
+        check('quota failover cannot resurrect time-window blocked agent',
+              fallback['ok'] and fallback['agent_id'] != 'opus' and fallback['pool'] != 'gpt-pi')
+        snap['pools']['claude'].update(state='COOLDOWN', cooldown_until=now + 3600)
+        both_gates = evaluate(tw_policy)
+        check('combined schedule/cooldown reasons preserve schedule fallback precedence',
+              blocked(both_gates, 'project-coding', 'opus:high')['reasons'] == ['time_window', 'cooldown']
+              and both_gates['roles']['project-coding']['winner']['source'] == 'pin_fallback_time_window')
+        denied_tw = evaluate(_merge(tw_policy, {'deny_agents': ['opus']}))
+        check('structural denial/tier gates precede schedule pin fallback',
+              denied_tw['roles']['project-coding']['winner']['source'] == 'pin_blocked_gate'
+              and denied_tw['roles']['project-coding']['winner']['pinned_unavailable_reason'] == 'denied'
+              and blocked(tw_result, 'scout', 'opus:high')['reason'] == 'tier')
+        snap['pools']['claude'] = dict(pool='claude', state='NORMAL')
+        rows.clear()
+
+        result = evaluate()
+        haiku_prior = candidate(result, 'scout', 'haiku:high')
+        check('ordered action roles and complete legacy, agy and Flash Lite profile coverage',
+              list(ROLES) == ['scout', 'fast-task', 'project-coding', 'review', 'advisor']
+              and set(_defaults()['agent_profiles']) == set(profiles) | agy_ids | explicit_new_ids
+              and list(result['roles']) == list(ROLES))
+        check('read-only cache interface and unbounded thirty-day ledger', calls[:3] == [('snapshot', {'refresh': False, 'now': now}), ('budget', {'now': now}), ('runs', {'limit': None, 'days': None, 'now': now})])
+        tier_rows_before = list(rows)
+        rows[:] = [run(complexity_tier=tier, exit_class='ok', duration_s=i * 10,
+                       parent_conv_id=f'tier-{tier}', cost_api_eq=i / 10)
+                   for i, tier in enumerate(fleet_metrics.COMPLEXITY_TIERS, 1)]
+        tier_unsliced = evaluate(only_roles=['scout'])
+        check('routing omitted, empty and all complexity filters preserve the exact legacy response',
+              tier_unsliced == evaluate(only_roles=['scout'], complexity_tier='')
+              == evaluate(only_roles=['scout'], complexity_tier='all')
+              and 'complexity_tier' not in tier_unsliced)
+        for i, tier in enumerate(fleet_metrics.COMPLEXITY_TIERS, 1):
+            tier_view = evaluate(only_roles=['scout'], complexity_tier=tier)
+            tier_candidate = candidate(tier_view, 'scout', 'haiku:high')
+            check(f'routing complexity_tier={tier} isolates historical evidence before grouping',
+                  tier_view['complexity_tier'] == tier and tier_candidate['n'] == 1
+                  and tier_candidate['conv_n'] == 1 and tier_candidate['dur_p50_s'] == i * 10
+                  and tier_candidate['api_eq_p50_usd'] == i / 10)
+        rows[:] = [run(complexity_tier='L4', exit_class='ok', duration_s=40)]
+        check('explicit L4 scout stays in routing L4, never recomputed into L1',
+              candidate(evaluate(only_roles=['scout'], complexity_tier='L4'), 'scout', 'haiku:high')['n'] == 1
+              and candidate(evaluate(only_roles=['scout'], complexity_tier='L1'), 'scout', 'haiku:high')['n'] == 0)
+        for owns_meta, expected_tier in (({'owns_count': 4}, 'L4'),
+                                        ({'owns': ['a', 'b', 'c', 'd']}, 'L4'),
+                                        ({'owns_count': None, 'owns': ('a', 'b', 'c', 'd')}, 'L4'),
+                                        ({'owns_count': 3, 'owns': ['a', 'b', 'c', 'd']}, 'L3'),
+                                        ({'owns_count': '4', 'owns': ['a', 'b', 'c', 'd']}, 'L3'),
+                                        ({'owns_count': True, 'owns': ['a', 'b', 'c', 'd']}, 'L3')):
+            rows[:] = [run(aid='sonnet', role='review', specialty='reverify', complexity_tier='invalid',
+                           exit_class='ok', duration_s=77, **owns_meta)]
+            owns_policy = _merge(base, {'blind_spot_review': False})
+            check(f'routing fallback complexity matches usage/scoring owns semantics: {owns_meta!r}',
+                  candidate(evaluate(owns_policy, only_roles=['review'], complexity_tier=expected_tier),
+                            'review', 'sonnet:high')['n'] == 1
+                  and candidate(evaluate(owns_policy, only_roles=['review'], complexity_tier=
+                                         'L3' if expected_tier == 'L4' else 'L4'),
+                                'review', 'sonnet:high')['n'] == 0)
+        rows[:] = [run(aid='sonnet', role='write', complexity_tier='invalid', specialty='reverify',
+                       exit_class='ok', duration_s=77)]
+        derived_tier = fleet_metrics.derive_complexity_tier(role_table(base).get('project-coding'),
+                                                          role='project-coding', specialty='reverify')
+        check('routing derives invalid or missing complexity from normalized roles and specialty',
+              candidate(evaluate(only_roles=['project-coding'], complexity_tier=derived_tier),
+                        'project-coding', 'sonnet:high')['n'] == 1
+              and candidate(evaluate(only_roles=['project-coding'], complexity_tier='L1'),
+                            'project-coding', 'sonnet:high')['n'] == 0)
+        rows[0].pop('complexity_tier')
+        check('routing derives complexity for legacy rows without an explicit tier',
+              candidate(evaluate(only_roles=['project-coding'], complexity_tier=derived_tier),
+                        'project-coding', 'sonnet:high')['n'] == 1)
+        rejected_tiers = 0
+        for invalid_tier in ('bogus', 'unknown', 'l1', None, []):
+            try:
+                evaluate(complexity_tier=invalid_tier)
+            except ValueError:
+                rejected_tiers += 1
+        check('routing rejects invalid complexity tiers', rejected_tiers == 5)
+        rows[:] = tier_rows_before
+        check('sparse roles are hard gates, never a tier-one fallback', blocked(result, 'review', 'haiku:high')['reason'] == 'tier' and blocked(result, 'advisor', 'codex:')['reason'] == 'tier')
+        check('priors retain null observed durations, prices and clean rates', candidate(result, 'scout', 'haiku:high')['evidence'] == 'prior' and all(candidate(result, 'scout', 'haiku:high')[key] is None for key in ('dur_p50_s', 'api_eq_p50_usd', 'clean_rate')))
+        check('readonly verification comes from adapter code (omp verified, eligible for review)',
+              candidate(result, 'review', 'omp-sol:high')['capabilities']['readonly_verified'] is True
+              and blocked(result, 'scout', 'omp-sol:high')['capabilities']['readonly_verified'] is True
+              and blocked(result, 'scout', 'omp-sol:high')['reason'] == 'tier')
+        # Deliberately spoof JSON capability while granting roles to expose the cap gate on unverified kimi-cli.
+        spoofed = _defaults()
+        spoofed['agent_profiles']['omp-sol']['roles'].update(scout=2, review=4)
+        spoofed['agent_profiles']['kcode']['roles'].update(scout=2, review=4)
+        spoofed['agent_profiles']['kcode']['capabilities']['readonly_verified'] = True
+        registry['agents']['kcode']['route'] = 'kimi-cli'
+        with open(os.environ['AGY_AGENTS_REGISTRY'], 'w') as stream:
+            json.dump(registry, stream)
+        with patch(__name__ + '._defaults', return_value=spoofed):
+            spoof = evaluate()
+        check('kimi-cli cannot spoof readonly_verified in profiles while omp is verified for scout and review',
+              blocked(spoof, 'scout', 'kcode:high')['reason'] == 'cap:readonly_verified'
+              and blocked(spoof, 'review', 'kcode:high')['reason'] == 'cap:readonly_verified'
+              and blocked(spoof, 'review', 'kcode:high')['capabilities']['readonly_verified'] is False
+              and candidate(spoof, 'scout', 'omp-sol:high')['capabilities']['readonly_verified'] is True
+              and candidate(spoof, 'review', 'omp-sol:high')['capabilities']['readonly_verified'] is True)
+        no_caps = copy.deepcopy(spoofed)
+        no_caps['agent_profiles']['k3']['capabilities']['write'] = False
+        no_caps['agent_profiles']['sol']['capabilities']['no_tools_ok'] = False
+        with patch(__name__ + '._defaults', return_value=no_caps):
+            cap_result = evaluate()
+        check('write and no-tools capability gates apply before scoring', blocked(cap_result, 'project-coding', 'k3:high')['reason'] == 'cap:write' and blocked(cap_result, 'advisor', 'sol:high')['reason'] == 'cap:no_tools_ok')
+        registry['agents']['kcode']['route'] = 'pi'
+        with open(os.environ['AGY_AGENTS_REGISTRY'], 'w') as stream:
+            json.dump(registry, stream)
+        snap['pools']['kimi']['state'] = 'EXPIRING_SURPLUS'
+        burn, normal = evaluate(), evaluate(simulate_no_burn=True)
+        b, nb = candidate(burn, 'project-coding', 'k3:high'), candidate(normal, 'project-coding', 'k3:high')
+        check('burn is an orthogonal quota overlay, simulation neutralizes it', b['lambda_pool'] == 0.05 and b['is_burn'] and nb['lambda_pool'] == 1 and not nb['is_burn'] and b['p_clean'] == nb['p_clean'] and b['ec']['quota'] < nb['ec']['quota'])
+        snap['pools']['kimi']['weekly_hours_left'] = 6.0
+        snap['pools']['claude'].update(state='EXPIRING_SURPLUS', weekly_hours_left=60.0)
+        timed_burn = evaluate()
+        k_soon = candidate(timed_burn, 'project-coding', 'k3:high')
+        c_later = candidate(timed_burn, 'project-coding', 'sonnet:high')
+        check('burn urgency scales with time to weekly reset', k_soon['lambda_pool'] == 0.02 and k_soon['lambda_pool'] < c_later['lambda_pool'] < 0.25 and k_soon['weekly_hours_left'] == 6.0)
+        snap['pools']['kimi'].pop('weekly_hours_left', None)
+        snap['pools']['claude'].pop('weekly_hours_left', None)
+        snap['pools']['claude']['state'] = 'NORMAL'
+        focus = ('global', ['kimi'], now + 3600)
+        focused, unburned = evaluate(), evaluate(simulate_no_burn=True)
+        check('focus gates other pools only in live view', blocked(focused, 'scout', 'haiku:high')['reason'] == 'focus_pool' and candidate(unburned, 'scout', 'haiku:high')['lambda_pool'] == 1)
+        snap['pools']['kimi']['state'] = 'CONSERVE'
+        check('focused pool burns even when conserving; simulation is normal', candidate(evaluate(), 'scout', 'k3:high')['is_burn'] and candidate(evaluate(simulate_no_burn=True), 'scout', 'k3:high')['lambda_pool'] == 1)
+        focus = None
+        check('conserve quota multiplier is 2.6', candidate(evaluate(), 'scout', 'k3:high')['lambda_pool'] == 2.6)
+        snap['pools']['kimi']['state'] = 'NORMAL'
+        snap['pools']['claude'].update(state='COOLDOWN', cooldown_until=now + 7200)
+        cooled = evaluate(simulate_no_burn=True)
+        check('cooldown always gates, including simulations, with time left', blocked(cooled, 'scout', 'haiku:high')['reason'] == 'cooldown' and blocked(cooled, 'scout', 'haiku:high')['cooldown_hours_left'] == 2)
+        # Cooldown candidates still carry real historical evidence for read-only insights
+        # while remaining strictly excluded from live dispatch.
+        _saved_rows = list(rows)
+        rows.extend(run(aid='spark', thinking='high', role='scout', duration_s=25 + i,
+                        exit_class='ok', outcome='clean', outcome_source='user')
+                    for i in range(5))
+        _saved_muse = copy.deepcopy(snap['pools'].get('muse'))
+        snap['pools']['muse'] = dict(pool='muse', state='COOLDOWN', cooldown_until=now + 7200, fetched_at=now - 5)
+        cooled_ev = evaluate(simulate_no_burn=True)
+        _spark_gated = blocked(cooled_ev, 'scout', 'spark:high')
+        check('cooldown agent with historical runs stays gated but exposes real efficiency evidence',
+              _spark_gated['reason'] == 'cooldown'
+              and _spark_gated['reasons'] == ['cooldown']
+              and _spark_gated['n'] == 5
+              and _spark_gated['est_dur_s'] is not None and _spark_gated['est_dur_s'] > 0
+              and 0 < _spark_gated['p_clean'] < 1
+              and isinstance(_spark_gated['duration_model'], dict)
+              and _spark_gated['effective_deadline_s'] is not None
+              and not any(c['pair_id'] == 'spark:high' for c in cooled_ev['roles']['scout']['candidates'])
+              and cooled_ev['roles']['scout']['winner'].get('pair_id') != 'spark:high')
+        rows[:] = _saved_rows
+        if _saved_muse is not None:
+            snap['pools']['muse'] = _saved_muse
+        else:
+            snap['pools'].pop('muse', None)
+        # Focus-pool exhaustion fallback (universal quota fallback)
+        # Undated pool record must NOT relax focus even when aggregate snapshot is fresh
+        snap['pools']['claude'].pop('fetched_at', None)
+        snap['pools']['claude'].update(state='COOLDOWN', cooldown_until=now + 7200)
+        focus = ('global', ['claude'], now + 3600)
+        _undated = evaluate()
+        check('undated cooldown pool record does NOT relax locked focus_pool',
+              _undated['roles']['scout']['focus_pool_exhausted'] is False)
+        snap['pools']['claude'].update(state='COOLDOWN', cooldown_until=now + 7200, fetched_at=now - 5)
+        _exhausted = evaluate()
+        check('locked focus_pool [claude] in cooldown falls back outside with focus_fallback_cooldown',
+              _exhausted['roles']['scout']['winner']['source'] == 'focus_fallback_cooldown'
+              and _exhausted['roles']['scout']['focus_pool_exhausted'] is True
+              and _exhausted['roles']['scout']['winner'].get('pool') not in (None, 'claude'))
+        focus = ('global', ['claude', 'muse'], now + 3600)
+        _partial = evaluate()
+        check('locked focus_pool [claude, muse] with muse healthy stays inside muse',
+              _partial['roles']['scout']['winner'].get('pool') == 'muse'
+              and _partial['roles']['scout']['winner']['source'] != 'focus_fallback_cooldown'
+              and _partial['roles']['scout']['focus_pool_exhausted'] is False)
+        # pick_quota_fallback: write excludes failed claude pool; read-only refuses unverified omp
+        focus = ('global', ['claude'], now + 3600)
+        _fb_relaxed = pick_quota_fallback(budget, reg, failed_agent='sonnet', failed_pool='claude', mode='write', role='project-coding', now=now)
+        check('pick_quota_fallback relaxes focus only when all focused pools cooled',
+              _fb_relaxed.get('ok') is True and _fb_relaxed.get('pool') != 'claude' and _fb_relaxed.get('focus_relaxed') is True)
+        focus = None
+        snap['pools']['claude'].update(state='NORMAL')
+        snap['pools']['claude'].pop('cooldown_until', None)
+        snap['pools']['claude'].pop('fetched_at', None)
+        _fb_write = pick_quota_fallback(budget, reg, failed_agent='sonnet', failed_pool='claude', mode='write', role='project-coding', now=now)
+        check('pick_quota_fallback write picks healthy fallback excluding claude',
+              _fb_write.get('ok') is True and _fb_write.get('pool') != 'claude' and _fb_write.get('agent_id') != 'sonnet')
+        _fb_ro_omp = pick_quota_fallback(budget, reg, failed_agent='sol', failed_pool='gpt-pi,claude,kimi,muse,grok,codex', mode='read-only', role='review', now=now)
+        check('pick_quota_fallback read-only accepts verified omp-sol for review',
+              _fb_ro_omp.get('ok') is True and _fb_ro_omp.get('agent_id') == 'omp-sol' and _fb_ro_omp.get('pool') == 'gpt-omp')
+        _saved_kimi_routes = {aid: cfg['route'] for aid, cfg in registry['agents'].items() if cfg.get('pool') == 'kimi'}
+        for aid in _saved_kimi_routes:
+            registry['agents'][aid]['route'] = 'kimi-cli'
+        with open(os.environ['AGY_AGENTS_REGISTRY'], 'w') as stream:
+            json.dump(registry, stream)
+        _fb_ro_kimi = pick_quota_fallback(budget, reg, failed_agent='haiku', failed_pool='gpt-pi,claude,muse,grok,gpt-omp', mode='read-only', role='scout', now=now)
+        check('pick_quota_fallback read-only refuses unverified kimi-cli',
+              _fb_ro_kimi.get('ok') is False)
+        # P0.2 strict ALL: [claude, kimi] claude cooled, kimi healthy-but-unverified (kimi-cli) must NOT relax
+        snap['pools']['claude'].update(state='COOLDOWN', cooldown_until=now + 7200, fetched_at=now - 5)
+        snap['pools']['kimi'].update(state='NORMAL', fetched_at=now - 5)
+        snap['pools']['gpt-omp'].update(state='NORMAL', fetched_at=now - 5)
+        snap['pools']['gpt-pi'].update(state='NORMAL', fetched_at=now - 5)
+        focus = ('global', ['claude', 'kimi'], now + 3600)
+        _strict_unv = evaluate()
+        check('[claude, kimi-cli] with claude cooled and kimi-cli healthy-unverified does NOT relax focus',
+              _strict_unv['roles']['scout']['focus_pool_exhausted'] is False
+              and _strict_unv['roles']['scout']['winner'].get('pair_id') is None)
+        for aid, rname in _saved_kimi_routes.items():
+            registry['agents'][aid]['route'] = rname
+        with open(os.environ['AGY_AGENTS_REGISTRY'], 'w') as stream:
+            json.dump(registry, stream)
+        snap['pools']['kimi'].pop('fetched_at', None)
+        focus = ('global', ['claude', 'omp'], now + 3600)
+        _strict = evaluate()
+        check('[claude, omp] with claude cooled: scout stays unrelaxed (no omp tier), review picks verified omp-sol',
+              _strict['roles']['scout']['focus_pool_exhausted'] is False
+              and _strict['roles']['scout']['winner'].get('pair_id') is None
+              and _strict['roles']['review']['winner'].get('pair_id') == 'omp-sol:high')
+        focus = None
+        snap['pools']['claude'].update(state='NORMAL')
+        snap['pools']['claude'].pop('cooldown_until', None)
+        for _pk in ('claude', 'gpt-omp', 'gpt-pi'):
+            snap['pools'][_pk].pop('fetched_at', None)
+        _exclude_snap_saved = copy.deepcopy(snap)
+        focus = {'scope': 'global', 'mode': 'exclude', 'agents': ['claude'], 'expires_at': now + 3600}
+        _excluded = evaluate()
+        check('global exclude uses excluded_pool gates and never exposes a legacy focus tuple',
+              blocked(_excluded, 'scout', 'haiku:high')['reason'] == 'excluded_pool'
+              and blocked(_excluded, 'scout', 'haiku:high')['reasons'] == ['excluded_pool']
+              and _excluded['budget']['focus_pool'] is None
+              and _excluded['budget']['focus_rule'] == focus
+              and candidate(_excluded, 'scout', 'k3:high')['focus_allowed'] is True)
+        check('exclude complement receives no artificial focus burn discount',
+              candidate(_excluded, 'project-coding', 'k3:high')['lambda_pool'] == 1.0
+              and candidate(_excluded, 'project-coding', 'k3:high')['is_burn'] is False
+              and candidate(_excluded, 'project-coding', 'k3:high')['burn_reason'] is None
+              and all(not c.get('is_burn') for c in _excluded['roles']['project-coding']['candidates']))
+        focus = ('session', ['kimi'], now + 3600, 'exclude')
+        _session_excluded = evaluate()
+        check('session exclude 4-tuple takes the same deny path without affecting global output compatibility',
+              blocked(_session_excluded, 'scout', 'k3:high')['reason'] == 'excluded_pool'
+              and _session_excluded['budget']['focus_rule']['scope'] == 'session'
+              and _session_excluded['budget']['focus_rule']['mode'] == 'exclude'
+              and _session_excluded['budget']['focus_pool'] is None)
+        _grok_overlay = _pool_overlay(
+            'grok', {'grok': {'state': 'NORMAL'}},
+            {'scope': 'global', 'mode': 'exclude', 'agents': ['claude']}, False, reg, now)
+        check('exclude overlay leaves pools without a 5h window clean and unburned',
+              _grok_overlay['window_5h_rem_pct'] is None and _grok_overlay['burst_guarded'] is False
+              and _grok_overlay['focus_allowed'] is True and _grok_overlay['is_burn'] is False)
+        # With every non-excluded pool cooled, the excluded healthy pool is the
+        # universal fallback; a single healthy non-excluded pool forbids relaxation.
+        snap['pools'].setdefault('codex', {'pool': 'codex'})
+        for _pk, _rec in snap['pools'].items():
+            if _pk == 'claude':
+                _rec.update(state='NORMAL', fetched_at=now - 5)
+                _rec.pop('cooldown_until', None)
+            else:
+                _rec.update(state='COOLDOWN', cooldown_until=now + 7200, fetched_at=now - 5)
+        focus = {'scope': 'global', 'mode': 'exclude', 'agents': ['claude'], 'expires_at': now + 3600}
+        _exclude_exhausted = evaluate()
+        check('exclude exhaustion recovers excluded_pool candidates only after all non-excluded backends cool',
+              _exclude_exhausted['roles']['project-coding']['focus_pool_exhausted'] is True
+              and _exclude_exhausted['roles']['project-coding']['winner']['pool'] == 'claude'
+              and _exclude_exhausted['roles']['project-coding']['winner']['source'] == 'focus_fallback_cooldown')
+        _exclude_fb = pick_quota_fallback(
+            budget, reg, mode='write', role='project-coding', now=now)
+        check('pick_quota_fallback marks a recovered excluded candidate as focus_relaxed',
+              _exclude_fb.get('ok') is True and _exclude_fb.get('pool') == 'claude'
+              and _exclude_fb.get('focus_relaxed') is True)
+        snap['pools']['kimi'].update(state='NORMAL')
+        snap['pools']['kimi'].pop('cooldown_until', None)
+        _exclude_partial = evaluate()
+        check('one healthy non-excluded backend prevents exclude relaxation and artificial burn',
+              _exclude_partial['roles']['project-coding']['focus_pool_exhausted'] is False
+              and _exclude_partial['roles']['project-coding']['winner']['pool'] == 'kimi'
+              and blocked(_exclude_partial, 'project-coding', 'sonnet:high')['reason'] == 'excluded_pool'
+              and candidate(_exclude_partial, 'project-coding', 'k3:high')['lambda_pool'] == 1.0)
+        focus = {'scope': 'global', 'mode': 'exclude', 'agents': ['claude'], 'expires_at': now - 1}
+        _exclude_expired = evaluate()
+        check('expired exclude rules are ignored in memory',
+              _exclude_expired['budget']['focus_rule'] is None
+              and not any(c.get('reason') == 'excluded_pool'
+                          for role in _exclude_expired['roles'].values() for c in role['gated_out']))
+        snap = _exclude_snap_saved
+        focus = None
+        # ---- Audit regression tests (P1 #1-#4, P2 #5, #7) ----
+        _audit_snap_saved = copy.deepcopy(snap)
+        # P1 #1: classified recovery_unconfirmed / inflated COOLDOWN never relaxes focus; raw snapshot decides.
+        _orig_eb = budget.evaluate_budget
+
+        def _inflated_eb(flag):
+            def _eb(snapshot, **kw):
+                pools_c = copy.deepcopy(snapshot['pools'])
+                pools_c['claude'].update(state='COOLDOWN', refresh_pending=True)
+                if flag:
+                    pools_c['claude']['recovery_unconfirmed'] = True
+                return dict(pools=pools_c, gate_pool=focus, stale=False)
+            return _eb
+        snap['pools']['claude'].update(state='NORMAL', fetched_at=now - 5)
+        snap['pools']['claude'].pop('cooldown_until', None)
+        focus = ('global', ['claude'], now + 3600)
+        budget.evaluate_budget = _inflated_eb(True)
+        _uc_flag = evaluate()
+        _uc_fb = pick_quota_fallback(budget, reg, failed_agent='sonnet', failed_pool='claude', mode='write',
+                                     role='project-coding', now=now)
+        budget.evaluate_budget = _inflated_eb(False)
+        _uc_noflag = evaluate()
+        snap['pools']['claude'].update(state='COOLDOWN', cooldown_until=now + 7200)
+        _uc_confirmed = evaluate()
+        budget.evaluate_budget = _orig_eb
+        check('audit P1#1: recovery_unconfirmed / inflated classified COOLDOWN never relaxes focus; only raw snapshot cooldown does',
+              _uc_flag['roles']['scout']['focus_pool_exhausted'] is False
+              and _uc_flag['roles']['scout']['winner'].get('pair_id') is None
+              and _uc_fb.get('focus_relaxed') is not True and _uc_fb.get('pool') != 'claude'
+              and _uc_noflag['roles']['scout']['focus_pool_exhausted'] is False
+              and _uc_confirmed['roles']['scout']['focus_pool_exhausted'] is True)
+        snap = copy.deepcopy(_audit_snap_saved)
+        # P1 #2: exclude fallback universe = registered agent pools (built-ins only for an empty registry).
+        check('audit P1#2: exclude fallback backends come from registered pools, built-ins only when registry is empty',
+              _exclude_fallback_backends({'a': {'pool': 'gpt-pi'}, 'b': {'pool': 'claude'}, 'c': 'bad',
+                                          'd': {'pool': ''}, 'e': {'pool': 'gpt-omp'}}, ['claude'], reg) == ['pi', 'omp']
+              and _exclude_fallback_backends({}, ['claude'], reg) == [b for b in _BUILTIN_GATE_BACKENDS if b != 'claude']
+              and _exclude_fallback_backends({'a': {'pool': 'claude'}}, ['claude'], reg) == [])
+        for _pk, _rec in snap['pools'].items():
+            if _pk == 'claude':
+                _rec.update(state='NORMAL', fetched_at=now - 5)
+            else:
+                _rec.update(state='COOLDOWN', cooldown_until=now + 7200, fetched_at=now - 5)
+        snap['pools'].pop('codex', None)  # registered codex pool has no telemetry -> not positively cooled
+        focus = {'scope': 'global', 'mode': 'exclude', 'agents': ['claude'], 'expires_at': now + 3600}
+        _excl_unknown = evaluate()
+        snap['pools']['codex'] = dict(pool='codex', state='COOLDOWN', cooldown_until=now + 7200, fetched_at=now - 5)
+        _excl_all = evaluate()
+        with patch(__name__ + '._exclude_fallback_backends', return_value=[]):
+            _excl_empty = evaluate()
+        check('audit P1#2: a registered non-excluded backend without positive cooldown blocks exclude relaxation',
+              _excl_unknown['roles']['project-coding']['focus_pool_exhausted'] is False
+              and _excl_all['roles']['project-coding']['focus_pool_exhausted'] is True
+              and _excl_empty['roles']['project-coding']['focus_pool_exhausted'] is False)
+        snap = copy.deepcopy(_audit_snap_saved)
+        # P1 #3: inspector never resurrects an excluded reviewer; allowlists keep the cross-focus exemption.
+        _excl_set = ['claude', 'pi', 'omp', 'muse', 'grok', 'codex']
+        focus = {'scope': 'global', 'mode': 'exclude', 'agents': _excl_set, 'expires_at': None}
+        _insp_excl = evaluate()
+        _ie = _insp_excl['roles']['project-coding'].get('inspector') or {}
+        focus = ('global', ['kimi'], None)
+        _insp_only = evaluate()
+        _io = _insp_only['roles']['project-coding'].get('inspector') or {}
+        check('audit P1#3: exclude-mode inspector is never an excluded reviewer; only-mode keeps cross-focus exemption',
+              _insp_excl['roles']['project-coding']['winner'].get('pool') == 'kimi'
+              and _ie.get('mode') == 'shadow'
+              and _ie.get('pair_id') is None and _ie.get('reason') == 'no_independent_inspector'
+              and _ie.get('focus_exemption_needed') is not True
+              and _insp_only['roles']['project-coding']['winner'].get('pool') == 'kimi'
+              and _io.get('pair_id') is not None and _io.get('focus_exemption_needed') is True)
+        # P1 #4: --no-burn simulation keeps the deny list hard.
+        _ov_ex = _pool_overlay('claude', {'claude': {'state': 'NORMAL'}},
+                               {'scope': 'global', 'mode': 'exclude', 'agents': ['claude']}, True, reg, now)
+        _ov_only = _pool_overlay('claude', {'claude': {'state': 'NORMAL'}}, ('global', ['kimi'], None), True, reg, now)
+        focus = {'scope': 'global', 'mode': 'exclude', 'agents': ['claude'], 'expires_at': None}
+        _nb_excl = evaluate(simulate_no_burn=True)
+        _nb_plan = plan_for_role(budget, reg, 'scout', simulate_no_burn=True, now=now)
+        _claude_ids = {aid for aid, a in registry['agents'].items() if a.get('pool') == 'claude'}
+        check('audit P1#4: simulate_no_burn never disables exclude; plan --no-burn never suggests an excluded executor',
+              _ov_ex['focus_excluded'] is True and _ov_ex['focus_allowed'] is False
+              and _ov_only['focus_excluded'] is False
+              and blocked(_nb_excl, 'scout', 'haiku:high')['reason'] == 'excluded_pool'
+              and all(c['pool'] != 'claude' for r in _nb_excl['roles'].values() for c in r['candidates'])
+              and _nb_plan.get('pool') != 'claude' and _nb_plan.get('agent_id') not in _claude_ids
+              and not any((' ' + aid + ' ') in (_nb_plan.get('suggested_cmd') or '') for aid in _claude_ids))
+        focus = None
+        snap = copy.deepcopy(_audit_snap_saved)
+        # P2 #5: legacy gate module without active_gate_rule preserves exclude mode in the read-only view.
+        _gate_path = os.environ['AGY_FLEET_CONFIG']
+        _gate_prev = open(_gate_path).read() if os.path.exists(_gate_path) else None
+        _orig_sibling = _sibling
+        _legacy_gate = SimpleNamespace(active_focus_pool=lambda cfg, conv_id=None: ('global', ['legacy'], None))
+
+        def _write_gate(cfg):
+            with open(_gate_path, 'w') as stream:
+                json.dump(cfg, stream)
+        _lv = _LegacyReadOnlyBudget(real_budget, reg, registry)
+        _empty_snap = {'collected_at': now, 'pools': {}}
+        with patch(__name__ + '._sibling', side_effect=lambda name: _legacy_gate if name == 'fleet-gate.py' else _orig_sibling(name)):
+            _write_gate({'only_agents': {'agents': ['claude'], 'expires_at': None, 'mode': 'exclude'},
+                         'session_only': {'conv-s': {'agents': ['kimi'], 'expires_at': now + 600, 'mode': 'exclude'},
+                                          'conv-e': {'agents': ['muse'], 'expires_at': now - 1, 'mode': 'exclude'}}})
+            _lg_g = _lv.evaluate_budget(_empty_snap, now=now)['gate_rule']
+            _lg_s = _lv.evaluate_budget(_empty_snap, now=now, conv_id='conv-s')['gate_rule']
+            _lg_e = _lv.evaluate_budget(_empty_snap, now=now, conv_id='conv-e')['gate_rule']
+            _write_gate({'only_agents': {'agents': ['kimi'], 'expires_at': None}})
+            _lg_o = _lv.evaluate_budget(_empty_snap, now=now)['gate_rule']
+            _write_gate({})
+            _lg_t = _lv.evaluate_budget(_empty_snap, now=now)
+        if _gate_prev is None:
+            os.unlink(_gate_path)
+        else:
+            with open(_gate_path, 'w') as stream:
+                stream.write(_gate_prev)
+        check('audit P2#5: legacy gate fallback keeps exclude mode, session precedence and expiry before the 3-tuple',
+              _lg_g == {'scope': 'global', 'mode': 'exclude', 'agents': ['claude'], 'expires_at': None}
+              and _lg_s == {'scope': 'session', 'mode': 'exclude', 'agents': ['kimi'], 'expires_at': now + 600}
+              and _lg_e == _lg_g
+              and _lg_o == {'scope': 'global', 'mode': 'only', 'agents': ['kimi'], 'expires_at': None}
+              and _lg_t['gate_rule'] == {'scope': 'global', 'mode': 'only', 'agents': ['legacy'], 'expires_at': None}
+              and _lg_t['gate_pool'] == ('global', ['legacy'], None))
+        # P2 #7: default CLI path forwards --conv-id / ANTIGRAVITY_CONVERSATION_ID to evaluate_routing.
+        import io as _io_mod
+        from contextlib import redirect_stdout as _redirect_stdout
+        _cli_seen = []
+
+        def _fake_eval(*a, **kw):
+            _cli_seen.append(kw.get('conv_id'))
+            return {'ok': True}
+        with patch(__name__ + '.evaluate_routing', side_effect=_fake_eval), patch.dict(os.environ), \
+                _redirect_stdout(_io_mod.StringIO()):
+            os.environ['ANTIGRAVITY_CONVERSATION_ID'] = 'conv-env'
+            with patch.object(sys, 'argv', ['agent-routing.py']):
+                _rc_env = main()
+            with patch.object(sys, 'argv', ['agent-routing.py', '--conv-id', 'conv-flag']):
+                _rc_flag = main()
+            os.environ.pop('ANTIGRAVITY_CONVERSATION_ID', None)
+            with patch.object(sys, 'argv', ['agent-routing.py']):
+                _rc_none = main()
+        check('audit P2#7: default CLI evaluate_routing receives --conv-id or ANTIGRAVITY_CONVERSATION_ID',
+              _cli_seen == ['conv-env', 'conv-flag', None] and _rc_env == _rc_flag == _rc_none == 0)
+        snap = _audit_snap_saved
+        focus = None
+        _saved_kimi_routes2 = {aid: cfg['route'] for aid, cfg in registry['agents'].items() if cfg.get('pool') == 'kimi'}
+        for aid in _saved_kimi_routes2:
+            registry['agents'][aid]['route'] = 'kimi-cli'
+        with open(os.environ['AGY_AGENTS_REGISTRY'], 'w') as stream:
+            json.dump(registry, stream)
+        _fb_ro_flag = pick_quota_fallback(budget, reg, failed_agent='haiku', failed_pool='gpt-pi,claude,muse,grok,gpt-omp', mode='read-only', role='scout', now=now, allow_unverified_readonly=True)
+        for aid, rname in _saved_kimi_routes2.items():
+            registry['agents'][aid]['route'] = rname
+        with open(os.environ['AGY_AGENTS_REGISTRY'], 'w') as stream:
+            json.dump(registry, stream)
+        check('pick_quota_fallback read-only refuses unverified kimi-cli even with opt-in flag',
+              _fb_ro_flag.get('ok') is False)
+        _fb_stateful = pick_quota_fallback(budget, reg, failed_agent='sonnet', failed_pool='claude', mode='write', role='project-coding', now=now, stateful=True)
+        check('pick_quota_fallback --stateful excludes non-stateful adapters',
+              _fb_stateful.get('ok') is True and _fb_stateful.get('route') not in ('codex', 'grok', 'kimi-cli'))
+        _fb_excl = pick_quota_fallback(budget, reg, failed_agent='sonnet', failed_pool='claude,muse', mode='write', role='project-coding', now=now)
+        check('pick_quota_fallback excludes multiple failed pools (comma-separated)',
+              _fb_excl.get('ok') is True and _fb_excl.get('pool') not in ('claude', 'muse'))
+        snap['pools']['claude']['state'] = 'NORMAL'
+        c = candidate(result, 'scout', 'haiku:high')
+        fb = 1.0 - c['timeout_risk_at_budget']
+        fh = 1.0 - _survival(c['duration_model'], min(c['effective_deadline_s'], c['effective_timeout_s']))
+        check('EC has disjoint rework/timeout segments and all seven components',
+              math.isclose(c['ec']['total'], max(0.01, sum(c['ec'][k] for k in ('quota', 'cash', 'wait', 'rework', 'timeout', 'takeover')) - c['ec']['trial_credit']))
+              and math.isclose(c['ec']['wait'], c['expected_occupied_s'] / 60 * 0.18)
+              and math.isclose(c['ec']['rework'], fb * (1 - c['p_clean']) * (c['escalation_target_base_cost'] + ROLES['scout']['bad_outcome_usd']))
+              and math.isclose(c['ec']['timeout'], (1 - fb) * (c['escalation_target_base_cost'] + ROLES['scout']['bad_outcome_usd'] * 0.5))
+              and math.isclose(c['ec']['takeover'], (1 - c['p_clean'] * fb) ** 2 * 0.45))
+        check('Loss has disjoint quality/timeout segments and all six component totals',
+              math.isclose(c['p_clean_by_D'], c['p_clean'] * fh)
+              and math.isclose(c['loss']['quality'], fh * (1 - c['p_clean']) * 28)
+              and math.isclose(c['loss']['timeout'], (1 - fh) * 28)
+              and math.isclose(c['loss']['total'], max(0.5, sum(c['loss'][k] for k in ('quality', 'timeout', 'time', 'cash', 'quota')) - c['loss']['trial_credit'])))
+        check('both scorer rankings and deterministic component comparisons', all(r['ec']['ranked'] and r['loss']['ranked'] and 'largest component delta' in r['ec']['diff_sentence'] and 'largest component delta' in r['loss']['diff_sentence'] for r in result['roles'].values()) and result == evaluate())
+        check('Pareto frontier exactly matches duration/quality dominance', all(c['is_pareto'] == (not any(o['est_dur_s'] <= c['est_dur_s'] and o['p_clean'] >= c['p_clean'] and (o['est_dur_s'] < c['est_dur_s'] or o['p_clean'] > c['p_clean']) for o in r['candidates'])) for r in result['roles'].values() for c in r['candidates']))
+        # Economics enriches every focus-eligible pair before focus filtering;
+        # the default empty plan map must retain legacy quota accounting.
+        base_quota = _defaults()['base_quota_usd']
+        check('empty economics defaults preserve legacy quota and loss pricing',
+              base['pool_economics'] == {} and base['usd_cny_rate'] is None
+              and base['fx_fee_pct'] == DEFAULT_FX_FEE_PCT
+              and result['economics']['fx_spot_rate'] == DEFAULT_USD_CNY_RATE
+              and result['economics']['usd_cny_rate'] == round(DEFAULT_USD_CNY_RATE * (1.0 + DEFAULT_FX_FEE_PCT / 100.0), 4)
+              and result['economics']['fx_source'] == 'fallback'
+              and result['economics']['fx_manual'] is False
+              and all(c['pricing_source'] == 'quota_fallback' and c['sub_amortized_usd'] is None
+                      and c['sub_efficiency_x'] is None and c['direct_api_usd'] == round(c['base_api_eq_usd'], 4)
+                      and c['ec']['quota'] == base_quota * c['qw'] * c['lambda_pool']
+                      and math.isclose(c['loss']['quota'], min(25.0, c['qw'] * c['lambda_pool'] * 6.5))
+                      for r in result['roles'].values() for c in r['candidates']))
+        economics_patch = {'usd_cny_rate': 7.8, 'pool_economics': {
+            'claude': {'monthly_usd': 20, 'monthly_cap_api_usd': 200},
+            'future-plan': {'billing_mode': 'subscription', 'monthly_usd': 10, 'monthly_cap_api_usd': 40}}}
+        plan_policy = _merge(base, economics_patch)
+        plan_result = evaluate(plan_policy)
+        plan_c = candidate(plan_result, 'scout', 'haiku:high')
+        plan_api = haiku_prior['direct_api_usd']
+        plan_sub = round(plan_api * 0.1, 4)
+        expanded_sub = round(plan_api * 0.05, 4)
+        check('subscription economics exposes normalized monthly capacity, efficiency and amortized USD',
+              plan_result['economics']['usd_cny_rate'] == 7.8
+              and all(plan_result['economics']['pools']['claude'][key] == value for key, value in dict(
+                  billing_mode='subscription', monthly_usd=20.0, monthly_currency='USD',
+                  effective_monthly_usd=20.0, monthly_cap_api_usd=200.0,
+                  resets_per_month=4.33, live_reset_credits=0, effective_monthly_cap_usd=200.0,
+                  sub_efficiency_x=10.0, sub_rate=0.1, priced=True, cap_source='manual',
+                  observed_30d_api_usd=None, billing_parent=None, billing_parent_source=None,
+                  default_billing_parent=None, billing_members=['claude'],
+                  active_agents_count=3).items())
+              and plan_c['billing_mode'] == 'subscription' and plan_c['pricing_source'] == 'subscription_plan'
+              and plan_c['direct_api_usd'] == plan_api and plan_c['sub_amortized_usd'] == plan_sub
+              and plan_c['sub_efficiency_x'] == 10.0 and plan_c['ec']['cash'] == 0.0
+              and plan_c['ec']['quota'] == plan_sub * plan_c['lambda_pool']
+              and math.isclose(plan_c['loss']['quota'], (plan_sub / base_quota) * plan_c['lambda_pool'] * 6.5))
+        fx_plan = _merge(base, {'pool_economics': {
+            'kimi': {'monthly_usd': 134.4, 'monthly_currency': 'CNY', 'monthly_cap_api_usd': 200}}})
+        fx_res = evaluate_routing(budget, reg, policy=fx_plan, now=now,
+                                  live_fx={'rates': {'CNY': 6.72, 'HKD': 7.83, 'EUR': 0.92}, 'source': 'test-fx'})
+        fx_monthly = round((134.4 / 6.72) * 1.015, 4)
+        check('A5: foreign monthly_currency adds fee after spot conversion and preserves display FX map',
+              fx_res['economics']['pools']['kimi']['effective_monthly_usd'] == fx_monthly == 20.3
+              and fx_monthly > 134.4 / 6.72
+              and fx_res['economics']['pools']['kimi']['sub_efficiency_x'] == round(200 / fx_monthly, 2)
+              and fx_res['economics']['fx_effective_rates']['USD'] == 1.0
+              and fx_res['economics']['fx_effective_rates']['CNY'] == round(6.72 * 1.015, 4)
+              and fx_res['economics']['usd_cny_rate'] == round(6.72 * 1.015, 4)
+              and fx_res['economics']['fx_effective_rates']['HKD'] == round(7.83 * 1.015, 4)
+              and fx_res['economics']['fx_effective_rates']['EUR'] == round(0.92 * 1.015, 4))
+        for currency, amount, spot in (('USD', 20.0, 1.0), ('HKD', 156.6, 7.83), ('EUR', 18.4, 0.92)):
+            currency_policy = _merge(base, {'pool_economics': {
+                'kimi': {'monthly_usd': amount, 'monthly_currency': currency, 'monthly_cap_api_usd': 200}}})
+            currency_result = evaluate_routing(budget, reg, policy=currency_policy, now=now,
+                                               live_fx={'rates': {currency: spot}, 'source': 'test-fx'})
+            check('A5: ' + currency + ' billing converts at spot and charges fees only on foreign bills',
+                  currency_result['economics']['pools']['kimi']['effective_monthly_usd']
+                  == (20.0 if currency == 'USD' else 20.3))
+        manual_result = evaluate_routing(budget, reg, policy=_merge(fx_plan, {'usd_cny_rate': 6.72}),
+                                         now=now, live_fx={'rates': {'CNY': 7.0}, 'source': 'test-fx'})
+        no_fee_result = evaluate_routing(budget, reg, policy=_merge(fx_plan, {'fx_fee_pct': 0}),
+                                         now=now, live_fx={'rates': {'CNY': 6.72}, 'source': 'test-fx'})
+        check('A5: manual CNY all-in rate and zero fee preserve spot-only subscription charge',
+              manual_result['economics']['pools']['kimi']['effective_monthly_usd'] == 20.0
+              and manual_result['economics']['usd_cny_rate'] == 6.72
+              and manual_result['economics']['fx_effective_rates']['CNY'] == 6.72
+              and no_fee_result['economics']['pools']['kimi']['effective_monthly_usd'] == 20.0)
+        # At the finite-ratio boundary, dividing by a fee-marked display rate
+        # would incorrectly overflow efficiency and reject this valid plan.
+        finite_fx_plan = {'pool_economics': {
+            'kimi': {'monthly_usd': 6.68, 'monthly_currency': 'CNY', 'monthly_cap_api_usd': 1.79e308}}}
+        fx_cases = (
+            ('default fee', {}, {}, True),
+            ('omitted fee inherits zero', {}, {'fx_fee_pct': 0}, False),
+            ('null fee restores default', {'fx_fee_pct': None}, {'fx_fee_pct': 0}, True),
+            ('explicit zero fee overrides saved fee', {'fx_fee_pct': 0}, {'fx_fee_pct': 1.5}, False),
+            ('omitted fee inherits markup', {}, {'fx_fee_pct': 1.5}, True),
+            ('omitted manual FX inherits all-in rate', {}, {'usd_cny_rate': 6.6, 'fx_fee_pct': 0}, True),
+            ('manual FX never adds a fee', {}, {'usd_cny_rate': 6.8, 'fx_fee_pct': 15}, False),
+            ('explicit manual FX overrides saved rate', {'usd_cny_rate': 6.6, 'fx_fee_pct': 0},
+             {'usd_cny_rate': 6.8}, True),
+            ('null manual FX restores spot with zero fee', {'usd_cny_rate': None, 'fx_fee_pct': 0},
+             {'usd_cny_rate': 6.6}, False),
+            ('null manual FX restores spot with default fee', {'usd_cny_rate': None},
+             {'usd_cny_rate': 6.8}, True),
+            ('null fee preserves manual all-in rate', {'fx_fee_pct': None},
+             {'usd_cny_rate': 6.8, 'fx_fee_pct': 0}, False),
+        )
+        for description, fx_patch, saved_fx, expected_valid in fx_cases:
+            boundary_patch = _merge(finite_fx_plan, fx_patch)
+            try:
+                _validate_patch(boundary_patch, context=saved_fx)
+                validation_valid = True
+            except ValueError:
+                validation_valid = False
+            try:
+                boundary_result = evaluate(_merge(_merge(base, saved_fx), boundary_patch), only_roles=['scout'])
+                evaluation_valid = True
+            except ValueError:
+                evaluation_valid = False
+            check('audit #8: finite-ratio validation/evaluation agree on ' + description,
+                  validation_valid == evaluation_valid == expected_valid)
+            if expected_valid:
+                economics = boundary_result['economics']['pools']['kimi']
+                check('audit #8: accepted boundary plan exposes finite non-overflowing efficiency / ' + description,
+                      math.isfinite(economics['sub_efficiency_x'])
+                      and economics['effective_monthly_usd'] > 1.79e308 / sys.float_info.max)
+        with patch.dict(prices['pool_billing'], {'price-only': 'api_key', 'wrapped': {'billing_mode': 'subscription'}}), \
+                patch.dict(snap['pools'], {'budget-only': {'reset_credits_count': 2}}):
+            all_pools = evaluate(plan_policy)['economics']['pools']
+            expected_pools = ({a.get('pool', '') for a in registry['agents'].values()}
+                              | set(snap['pools']) | set(prices['pool_billing']) | set(plan_policy['pool_economics']))
+        check('economics includes registry-only, budget-only, price-only and policy-only pools',
+              set(all_pools) == expected_pools and all_pools['codex']['billing_mode'] == 'unknown'
+              and all_pools['budget-only']['live_reset_credits'] == 2
+              and all_pools['price-only']['billing_mode'] == 'api_key'
+              and all_pools['wrapped']['billing_mode'] == 'subscription'
+              and all_pools['future-plan']['priced'])
+        more_resets = evaluate(_merge(plan_policy, {'pool_economics': {'claude': {'resets_per_month': 8.66}}}))
+        more_cap = evaluate(_merge(plan_policy, {'pool_economics': {'claude': {'monthly_cap_api_usd': 400}}}))
+        check('more monthly resets or baseline capacity lowers subscription cash and raises efficiency',
+              all(candidate(r, 'scout', 'haiku:high')['sub_amortized_usd'] == expanded_sub < plan_c['sub_amortized_usd']
+                  and r['economics']['pools']['claude']['effective_monthly_cap_usd'] == 400.0
+                  and r['economics']['pools']['claude']['sub_efficiency_x'] == 20.0 > plan_c['sub_efficiency_x']
+                  for r in (more_resets, more_cap)))
+        with patch.dict(snap['pools']['claude'], {'reset_credits_count': 2}):
+            credited = evaluate(_merge(plan_policy, {'pool_economics': {'claude': {'resets_per_month': 8.66}}}))
+        credit_econ = credited['economics']['pools']['claude']
+        check('live reset credits are reported without double-counting configured monthly capacity',
+              credit_econ['live_reset_credits'] == 2
+              and credit_econ['effective_monthly_cap_usd'] == 400.0
+              and credit_econ['sub_efficiency_x'] == 20.0
+              and candidate(credited, 'scout', 'haiku:high')['sub_amortized_usd'] == expanded_sub)
+        api_policy = _merge(plan_policy, {'pool_economics': {'claude': {'billing_mode': 'api_key'}}})
+        api_result = evaluate(api_policy)
+        api_c = candidate(api_result, 'scout', 'haiku:high')
+        check('pool API-key override moves direct pricing into cash and zeros EC and loss quota',
+              api_c['billing_mode'] == api_c['pricing_source'] == 'api_key'
+              and api_c['sub_amortized_usd'] == api_c['direct_api_usd'] == api_c['ec']['cash'] == plan_api
+              and api_c['ec']['quota'] == api_c['loss']['quota'] == 0.0
+              and math.isclose(api_c['loss']['cash'], plan_api * 25) and api_c['sub_efficiency_x'] is None
+              and not api_result['economics']['pools']['claude']['priced'])
+        agent_billing = copy.deepcopy(registry)
+        agent_billing['agents']['haiku']['billing_mode'] = 'api_key'
+        with patch.object(reg, 'load_registry', return_value=agent_billing):
+            agent_api = candidate(evaluate(plan_policy), 'scout', 'haiku:high')
+        agent_billing['agents']['haiku']['billing_mode'] = 'subscription'
+        with patch.object(reg, 'load_registry', return_value=agent_billing):
+            agent_sub = candidate(evaluate(api_policy), 'scout', 'haiku:high')
+        check('agent billing overrides pool policy, which overrides price-list billing',
+              agent_api['billing_mode'] == agent_api['pricing_source'] == 'api_key'
+              and agent_api['ec']['cash'] == agent_api['direct_api_usd'] and agent_api['ec']['quota'] == 0
+              and agent_api['sub_efficiency_x'] == 10.0
+              and agent_sub['billing_mode'] == 'subscription' and agent_sub['pricing_source'] == 'quota_fallback'
+              and agent_sub['ec']['cash'] == 0 and agent_sub['ec']['quota'] > 0)
+        inherited = evaluate(_merge(plan_policy, {'pool_economics': {
+            'claude': {'billing_mode': None, 'resets_per_month': None}}}))
+        check('null billing and reset fields inherit pool billing and 4.33 monthly resets',
+              inherited['economics'] == plan_result['economics']
+              and candidate(inherited, 'scout', 'haiku:high') == plan_c)
+        unpriced_results = [evaluate(_merge(plan_policy, {'pool_economics': {'claude': fields}}))
+                            for fields in ({'monthly_usd': 0}, {'monthly_usd': None})]
+        check('zero or missing subscription prices retain legacy quota fallback',
+              all(not r['economics']['pools']['claude']['priced']
+                  and all(r['economics']['pools']['claude'][key] is None
+                          for key in ('effective_monthly_cap_usd', 'sub_efficiency_x', 'sub_rate'))
+                  and candidate(r, 'scout', 'haiku:high')['pricing_source'] == 'quota_fallback'
+                  and candidate(r, 'scout', 'haiku:high')['sub_amortized_usd'] is None
+                  and candidate(r, 'scout', 'haiku:high')['ec'] == c['ec'] for r in unpriced_results))
+        auto_est = evaluate(_merge(plan_policy, {'pool_economics': {'claude': {'monthly_cap_api_usd': None}}}))
+        auto_obs = evaluate_routing(budget, reg, policy=_merge(plan_policy, {'pool_economics': {'claude': {'monthly_cap_api_usd': None}}}),
+                                    now=now, observed_30d_api_usd={'claude': 140.0})
+        check('omitted monthly cap auto-activates pricing via 5x floor or higher 30d observed spend',
+              auto_est['economics']['pools']['claude']['priced'] is True
+              and auto_est['economics']['pools']['claude']['cap_source'] == 'estimated_default'
+              and auto_est['economics']['pools']['claude']['effective_monthly_cap_usd'] == 100.0
+              and auto_est['economics']['pools']['claude']['sub_efficiency_x'] == DEFAULT_SUB_EFFICIENCY_X
+              and auto_obs['economics']['pools']['claude']['priced'] is True
+              and auto_obs['economics']['pools']['claude']['cap_source'] == 'observed_30d'
+              and auto_obs['economics']['pools']['claude']['effective_monthly_cap_usd'] == 140.0
+              and auto_obs['economics']['pools']['claude']['sub_efficiency_x'] == 7.0)
+        with patch.dict(snap['pools'], {'agy': {'state': 'NORMAL'}, 'agy-3p': {'state': 'EXPIRING_SURPLUS'},
+                                        'gpt-omp': {'state': 'NORMAL', 'shared_account_with': 'gpt-pi'}}):
+            shared_plan = evaluate(_merge(base, {'pool_economics': {
+                'agy': {'billing_mode': 'subscription', 'monthly_usd': 285, 'monthly_currency': 'CNY'},
+                'gpt-pi': {'billing_mode': 'subscription', 'monthly_usd': 20}}}))
+        check('agy-3p inherits agy and gpt-omp inherits gpt-pi subscription plan while keeping independent quota',
+              shared_plan['economics']['pools']['agy']['priced'] is True
+              and 'agy-3p' in shared_plan['economics']['pools']['agy']['billing_members']
+              and shared_plan['economics']['pools']['agy-3p']['billing_parent'] == 'agy'
+              and shared_plan['economics']['pools']['agy-3p']['priced'] is True
+              and shared_plan['economics']['pools']['agy-3p']['sub_rate'] == shared_plan['economics']['pools']['agy']['sub_rate']
+              and 'gpt-omp' in shared_plan['economics']['pools']['gpt-pi']['billing_members']
+              and shared_plan['economics']['pools']['gpt-omp']['billing_parent'] == 'gpt-pi'
+              and shared_plan['economics']['pools']['gpt-omp']['priced'] is True
+              and shared_plan['economics']['pools']['gpt-omp']['sub_rate'] == shared_plan['economics']['pools']['gpt-pi']['sub_rate'])
+        shared_policy = _merge(base, {'pool_economics': {
+            'agy': {'billing_mode': 'subscription', 'monthly_usd': 285, 'monthly_currency': 'CNY'},
+            'gpt-pi': {'billing_mode': 'subscription', 'monthly_usd': 20}}})
+        shared_spend = {'agy': 120, 'agy-3p': 40, 'pi-ultra': 110, 'google-ai-ultra': 90,
+                        'gpt': 100, 'gpt-pi': 20, 'gpt-omp': 30, 'codex': 80}
+        with patch.dict(snap['pools'], {
+                'agy': {'state': 'CONSERVE', 'reset_credits_count': 1},
+                'agy-3p': {'state': 'NORMAL'}, 'google-ai-ultra': {'state': 'NORMAL'},
+                'pi-ultra': {'state': 'EXPIRING_SURPLUS', 'reset_credits_count': 2},
+                'gpt-omp': {'state': 'NORMAL', 'shared_account_with': 'gpt-pi'}}), \
+                patch.dict(prices['pool_billing'], {'agy': 'subscription', 'pi-ultra': 'subscription'}):
+            shared_econ = evaluate(shared_policy, observed_30d_api_usd=shared_spend)['economics']['pools']
+            agy_econ, pi_econ = shared_econ['agy'], shared_econ['pi-ultra']
+            check('pi-ultra defaults to an independent account separate from agy by default',
+                  pi_econ['billing_parent'] is None and pi_econ['default_billing_parent'] is None
+                  and pi_econ['billing_parent_source'] is None
+                  and 'pi-ultra' not in agy_econ['billing_members']
+                  and pi_econ['observed_30d_api_usd'] == 110
+                  and agy_econ['observed_30d_api_usd'] == 160
+                  and shared_econ['google-ai-ultra']['billing_parent'] is None
+                  and pi_econ['live_reset_credits'] == 2 and agy_econ['live_reset_credits'] == 1
+                  and real_budget.load_prices()['pool_billing']['pi-ultra'] == 'subscription')
+            bundled_econ = evaluate(_merge(shared_policy, {'pool_economics': {
+                'pi-ultra': {'billing_parent': 'agy'},
+                'google-ai-ultra': {'billing_parent': 'agy'}}}), observed_30d_api_usd=shared_spend)['economics']['pools']
+            check('explicit user-configured pi-ultra and legacy google-ai-ultra bundling folds spend into agy once',
+                  bundled_econ['pi-ultra']['billing_parent'] == 'agy'
+                  and bundled_econ['pi-ultra']['default_billing_parent'] is None
+                  and bundled_econ['pi-ultra']['billing_parent_source'] == 'explicit'
+                  and bundled_econ['agy']['observed_30d_api_usd'] == bundled_econ['pi-ultra']['observed_30d_api_usd'] == 360
+                  and bundled_econ['agy']['effective_monthly_cap_usd'] == 360
+                  and bundled_econ['agy']['cap_source'] == 'observed_30d'
+                  and bundled_econ['google-ai-ultra']['billing_parent'] == 'agy')
+            main_spend = {'agy': 1700, 'agy-3p': 67.4, 'pi-ultra': 15, 'google-ai-ultra': 25,
+                          'gpt': 30, 'gpt-pi': 10, 'gpt-omp': 5, 'codex': 2}
+            display_fields = ('observed_30d_main_api_usd', 'observed_30d_total_api_usd')
+            main_econ = evaluate(shared_policy, observed_30d_api_usd=shared_spend,
+                                 observed_30d_main_api_usd=main_spend)['economics']['pools']
+            check('main-session spend aggregates agy and agy-3p without leaking independent pi-ultra spend',
+                  all(main_econ[pool]['observed_30d_main_api_usd'] == 1767.4
+                      and main_econ[pool]['observed_30d_total_api_usd'] == 1927.4
+                      for pool in ('agy', 'agy-3p'))
+                  and main_econ['pi-ultra']['observed_30d_main_api_usd'] == 15
+                  and main_econ['pi-ultra']['observed_30d_total_api_usd'] == 125
+                  and main_econ['gpt-pi']['observed_30d_main_api_usd'] == 45
+                  and main_econ['gpt-omp']['observed_30d_total_api_usd'] == 195)
+            main_bundled = evaluate(_merge(shared_policy, {'pool_economics': {
+                'pi-ultra': {'billing_parent': 'agy'},
+                'google-ai-ultra': {'billing_parent': 'agy'}}}), observed_30d_api_usd=shared_spend,
+                observed_30d_main_api_usd=main_spend)['economics']['pools']
+            check('bundled main-session totals propagate to every child without counting provider aliases twice',
+                  all(main_bundled[pool]['observed_30d_main_api_usd'] == 1807.4
+                      and main_bundled[pool]['observed_30d_total_api_usd'] == 2167.4
+                      for pool in ('agy', 'agy-3p', 'pi-ultra', 'google-ai-ultra')))
+            main_split_policy = _merge(shared_policy, {'pool_economics': {
+                pool: {'billing_parent': ''} for pool in ('agy-3p', 'pi-ultra', 'google-ai-ultra', 'gpt-omp')}})
+            split_without_main = evaluate(main_split_policy, observed_30d_api_usd=shared_spend)['economics']['pools']
+            main_split = evaluate(main_split_policy, observed_30d_api_usd=shared_spend,
+                                  observed_30d_main_api_usd=main_spend)['economics']['pools']
+            check('standalone pools retain only their own main-session and total spend',
+                  all(main_split[pool]['observed_30d_main_api_usd'] == main
+                      and main_split[pool]['observed_30d_total_api_usd'] == total
+                      for pool, main, total in (('agy', 1700, 1820), ('agy-3p', 67.4, 107.4),
+                                                ('pi-ultra', 15, 125), ('google-ai-ultra', 25, 115),
+                                                ('gpt-pi', 40, 160), ('gpt-omp', 5, 35), ('codex', 2, 82))))
+            main_only_baseline = evaluate(shared_policy)['economics']['pools']
+            main_only = evaluate(shared_policy, observed_30d_main_api_usd=main_spend)['economics']['pools']
+            check('main-only spend is visible while absent observations remain null',
+                  main_only['agy']['observed_30d_api_usd'] is None
+                  and main_only['agy']['observed_30d_total_api_usd'] == 1767.4
+                  and main_only['claude']['observed_30d_main_api_usd'] is None
+                  and main_only['claude']['observed_30d_total_api_usd'] is None
+                  and all(pe['observed_30d_main_api_usd'] is None
+                          and pe['observed_30d_total_api_usd'] == pe['observed_30d_api_usd']
+                          for pe in shared_econ.values()))
+            manual_main_policy = _merge(shared_policy, {'pool_economics': {'agy': {'monthly_cap_api_usd': 500}}})
+            manual_without_main = evaluate(manual_main_policy, observed_30d_api_usd=shared_spend)['economics']['pools']
+            manual_with_main = evaluate(manual_main_policy, observed_30d_api_usd=shared_spend,
+                                        observed_30d_main_api_usd=main_spend)['economics']['pools']
+            check('main-session observations leave every existing economics field unchanged for default, observed, manual and split caps',
+                  all({key: val for key, val in after[pool].items() if key not in display_fields}
+                      == {key: val for key, val in before[pool].items() if key not in display_fields}
+                      for before, after in ((shared_econ, main_econ), (bundled_econ, main_bundled),
+                                            (split_without_main, main_split), (main_only_baseline, main_only),
+                                            (manual_without_main, manual_with_main))
+                      for pool in before))
+            explicit_policy = _merge(shared_policy, {'pool_economics': {'codex': {'billing_parent': 'gpt-pi'}}})
+            explicit_econ = evaluate(explicit_policy, observed_30d_api_usd=shared_spend)['economics']['pools']
+            check('explicit codex to gpt-pi bundles subscription billing and deduplicated 30d provider spend',
+                  explicit_econ['codex']['billing_parent'] == 'gpt-pi'
+                  and explicit_econ['codex']['billing_parent_source'] == 'explicit'
+                  and explicit_econ['codex']['default_billing_parent'] is None
+                  and set(explicit_econ['gpt-pi']['billing_members']) == {'gpt-pi', 'gpt-omp', 'codex'}
+                  and explicit_econ['codex']['observed_30d_api_usd'] == 230
+                  and explicit_econ['codex']['sub_rate'] == explicit_econ['gpt-pi']['sub_rate'] == 20 / 230)
+            split_econ = evaluate(_merge(shared_policy, {'pool_economics': {
+                pool: {'billing_parent': ''} for pool in ('gpt-omp', 'pi-ultra')}}),
+                observed_30d_api_usd=shared_spend)['economics']['pools']
+            check('standalone gpt-omp never duplicates gpt provider spend assigned to gpt-pi',
+                  split_econ['gpt-omp']['billing_parent'] is None
+                  and split_econ['gpt-omp']['observed_30d_api_usd'] == 30
+                  and split_econ['gpt-pi']['observed_30d_api_usd'] == 120
+                  and shared_econ['gpt-pi']['observed_30d_api_usd'] == 150)
+            check('independent pi-ultra and google-ai-ultra account spend separately without double counting',
+                  split_econ['pi-ultra']['billing_parent'] is None
+                  and split_econ['pi-ultra']['observed_30d_api_usd'] == 110
+                  and split_econ['google-ai-ultra']['billing_parent'] is None
+                  and split_econ['google-ai-ultra']['observed_30d_api_usd'] == 90
+                  and split_econ['agy']['observed_30d_api_usd'] == 160
+                  and sum(pe['observed_30d_api_usd'] or 0 for pe in split_econ.values()
+                          if pe['billing_parent'] is None) == sum(shared_spend.values()))
+            unbundled_policy = _merge(shared_policy, {'pool_economics': {
+                'agy-3p': {'billing_parent': ''}, 'pi-ultra': {'billing_parent': 'agy'}}})
+            unbundled = evaluate(unbundled_policy)['economics']['pools']
+            restored = evaluate(_merge(unbundled_policy, {'pool_economics': {
+                'agy-3p': {'billing_parent': None}}}))['economics']['pools']
+            check('empty billing_parent unbundles agy-3p without a standalone fee; null restores auto',
+                  all(unbundled[pool]['billing_parent'] is None
+                      and unbundled[pool]['billing_parent_source'] is None
+                      and unbundled[pool]['default_billing_parent'] == 'agy'
+                      and unbundled[pool]['billing_members'] == [pool] and not unbundled[pool]['priced']
+                      and pool not in unbundled['agy']['billing_members']
+                      and restored[pool]['billing_parent'] == 'agy'
+                      and restored[pool]['billing_parent_source'] == 'auto'
+                      and pool in restored['agy']['billing_members'] for pool in ('agy-3p',)))
+            standalone_results = [evaluate(_merge(shared_policy, {'pool_economics': {'pi-ultra': fields}}))
+                                  ['economics']['pools']['pi-ultra'] for fields in (
+                                      {'monthly_usd': 10}, {'billing_mode': 'api_key'},
+                                      {'billing_parent': 'missing-parent'})]
+            check('standalone fees, API keys and unknown explicit parents keep pi-ultra independent',
+                  all(pe['billing_parent'] is None and pe['billing_parent_source'] is None
+                      and pe['default_billing_parent'] is None for pe in standalone_results))
+
+        without_gpt_pi = dict(registry, agents={aid: agent for aid, agent in registry['agents'].items()
+                                                if agent.get('pool') != 'gpt-pi'})
+        with patch.object(reg, 'load_registry', return_value=without_gpt_pi), \
+                patch.dict(snap['pools'], {pool: rec for pool, rec in snap['pools'].items()
+                                           if pool != 'gpt-pi'}, clear=True), \
+                patch.dict(prices['pool_billing'], {pool: billing for pool, billing in prices['pool_billing'].items()
+                                                   if pool != 'gpt-pi'}, clear=True):
+            omp_only = evaluate(observed_30d_api_usd={'gpt': 100, 'gpt-omp': 30})['economics']['pools']
+        check('gpt-omp absorbs the gpt provider fallback only when gpt-pi is absent',
+              'gpt-pi' not in omp_only and omp_only['gpt-omp']['observed_30d_api_usd'] == 130)
+        with patch.dict(snap['pools'], {'agy': {'state': 'NORMAL'}, 'pi-ultra': {'state': 'NORMAL'}}):
+            alias_fallback = evaluate(shared_policy, observed_30d_api_usd={
+                'pi-ultra': 110, 'google-ai-ultra': 90})['economics']['pools']
+            alias_bundled = evaluate(_merge(shared_policy, {'pool_economics': {
+                'pi-ultra': {'billing_parent': 'agy'}}}), observed_30d_api_usd={
+                    'pi-ultra': 110, 'google-ai-ultra': 90})['economics']['pools']
+        check('pi-ultra absorbs legacy google-ai-ultra spend when no separate legacy pool exists',
+              'google-ai-ultra' not in alias_fallback
+              and alias_fallback['agy']['observed_30d_api_usd'] is None
+              and alias_fallback['pi-ultra']['observed_30d_api_usd'] == 200
+              and alias_bundled['agy']['observed_30d_api_usd'] == 200
+              and alias_bundled['pi-ultra']['observed_30d_api_usd'] == 200)
+
+        # Runtime reads tolerate bad hand-edited graphs; config writes reject them below.
+        for graph_name, bad_econ in (
+                ('cycle', {'codex': {'billing_parent': 'gpt-pi'}, 'gpt-pi': {'billing_parent': 'codex'}}),
+                ('chain', {'codex': {'billing_parent': 'gpt-pi'}, 'gpt-pi': {'billing_parent': 'kimi'}})):
+            hand_path = os.path.join(td, 'hand-edited-routing.json')
+            with open(hand_path, 'w') as stream:
+                json.dump(_merge(base, {'pool_economics': bad_econ}), stream)
+            with patch.dict(os.environ, {'AGY_ROUTING_CONFIG': hand_path}):
+                guarded = evaluate_routing(budget, reg, now=now)['economics']['pools']
+            check(f'hand-edited billing_parent {graph_name} never crashes or produces nested billing groups',
+                  all(pe['billing_parent_source'] is None if pe['billing_parent'] is None else
+                      guarded[pe['billing_parent']]['billing_parent'] is None for pe in guarded.values())
+                  and guarded['codex']['billing_parent'] is None
+                  and (guarded['gpt-pi']['billing_parent'] is None if graph_name == 'cycle' else
+                       guarded['gpt-pi']['billing_parent'] == 'kimi'))
+        with patch.dict(snap['pools'], {
+                'gpt-pi': {'state': 'NORMAL', 'shared_account_with': 'gpt-omp'},
+                'gpt-omp': {'state': 'NORMAL', 'shared_account_with': 'gpt-pi'},
+                'codex': {'state': 'NORMAL', 'shared_account_with': 'gpt-pi'}}):
+            guarded = evaluate()['economics']['pools']
+        check('cyclic and chained shared_account_with links never create nested or cyclic runtime billing',
+              all(guarded[pool]['billing_parent'] is None and guarded[pool]['billing_parent_source'] is None
+                  for pool in ('gpt-pi', 'gpt-omp', 'codex')))
+        with patch.dict(snap['pools']['claude'], {'state': 'EXPIRING_SURPLUS'}):
+            plan_burn = candidate(evaluate(plan_policy), 'scout', 'haiku:high')
+        check('plan costs honor live lambda but normal base costs never discount future rescue work',
+              plan_burn['sub_amortized_usd'] == plan_c['sub_amortized_usd']
+              and plan_burn['ec']['quota'] == plan_burn['sub_amortized_usd'] * plan_burn['lambda_pool']
+              and math.isclose(_base_cost(plan_burn, 'scout', base_quota),
+                               plan_burn['ec']['quota'] + plan_burn['ec']['cash'] + plan_burn['ec']['wait'])
+              and _base_cost(plan_burn, 'scout', base_quota, use_normal_lambda=True)
+                  == _base_cost(plan_c, 'scout', base_quota, use_normal_lambda=True)
+              and _base_cost(api_c, 'scout', base_quota) == api_c['direct_api_usd'] + api_c['ec']['wait'])
+        with patch.object(budget, 'load_runs', return_value=[run(cost_api_eq=0.1234567, exit_class='ok')]):
+            rounded_api = candidate(evaluate(api_policy), 'scout', 'haiku:high')
+        check('direct API cash uses the required four-decimal price rather than unrounded evidence',
+              rounded_api['base_api_eq_usd'] != rounded_api['direct_api_usd']
+              and rounded_api['ec']['cash'] == rounded_api['sub_amortized_usd']
+                  == rounded_api['direct_api_usd'] == round(rounded_api['base_api_eq_usd'], 4))
+        trial_plan = evaluate(_merge(plan_policy, {'auto_trial': {'bonus_usd': 10}}))
+        basis_candidates = [c for r in (result, plan_result, api_result, trial_plan)
+                            for role in r['roles'].values() for c in role['candidates']]
+        check('effective EC basis is an exact snapshot of the existing effective scoreboard',
+              all(set(c['ec']['basis']) == {'effective', 'sub_cash', 'api_list'}
+                  and c['ec']['basis']['effective'] == {key: c['ec'][key] for key in ('quota', 'cash', 'total', 'rank_total')}
+                  for c in basis_candidates))
+        for basis in ('sub_cash', 'api_list'):
+            exact = True
+            for item in basis_candidates:
+                ec = item['ec']
+                sc = (item['direct_api_usd'] if basis == 'api_list' or item['billing_mode'] == 'api_key'
+                      else item['sub_amortized_usd'] if item['pricing_source'] == 'subscription_plan'
+                      else base_quota * item['qw'])
+                rt = sc + ec['wait'] + ec['rework'] + ec['timeout'] + ec['takeover'] - ec['trial_credit']
+                exact = exact and ec['basis'][basis] == dict(quota=0.0, cash=sc, total=max(0.01, rt), rank_total=rt)
+            check(f'{basis} EC basis has exact cash, overheads and unflattened trial-credit arithmetic', exact)
+        check('every EC basis floors only its display total, not negative trial-credit rank totals',
+              all(candidate(trial_plan, 'scout', 'haiku:high')['ec']['basis'][basis]['total'] == 0.01
+                  and candidate(trial_plan, 'scout', 'haiku:high')['ec']['basis'][basis]['rank_total'] < 0
+                  for basis in ('effective', 'sub_cash', 'api_list')))
+        focus = ('global', ['kimi'], now + 3600)
+        plan_focus = evaluate(plan_policy)
+        focus = None
+        tooltip_fields = ('direct_api_usd', 'sub_amortized_usd', 'sub_efficiency_x', 'pricing_source', 'billing_mode')
+        check('focus_pool gated pairs carry complete pricing fields for Pareto tooltips',
+              blocked(plan_focus, 'scout', 'haiku:high')['sub_amortized_usd'] == plan_sub
+              and all(all(item[key] == candidate(plan_result, role, item['pair_id'])[key] for key in tooltip_fields)
+                      for role, view in plan_focus['roles'].items() for item in view['gated_out']
+                      if item['reason'] == 'focus_pool'))
+        check('all economics, pricing fields and EC bases serialize as strict finite JSON',
+              all(bool(json.dumps(r, allow_nan=False)) for r in
+                  (plan_result, more_resets, more_cap, credited, api_result, trial_plan, plan_focus)))
+        loss_policy = _merge(base, {'live_engine': 'expected_loss'})
+        check('live engine switches without hiding either scoreboard', all(r['auto_winner'] == r['loss']['winner'] for r in evaluate(loss_policy)['roles'].values()))
+        # Runtime observations distinguish exact completion from right-censoring.
+        rows.extend([run(duration_s=40, exit_class='ok'),
+                     run(duration_s=900, exit_class='timeout_generating', exit_code=142,
+                         timing={'censor_elapsed_s': 100.0}),
+                     run(duration_s=999, exit_class='timeout_in_tool', exit_code=142),
+                     run(duration_s=900, exit_class='timeout_stalled', exit_code=142),
+                     run(duration_s=900, exit_class='running')])
+        survival = candidate(evaluate(), 'scout', 'haiku:high')
+        model = survival['duration_model']
+        expected_b = haiku_prior['duration_model']['b'] + 140.0
+        check('right-censored survival uses exact completions and pre-teardown exposure only',
+              model == dict(kind='gamma_exponential', a=8, b=expected_b, completed_n=1, censored_n=1,
+                            missing_censor_n=1, exposure_s=140.0, extrapolated=False)
+              and survival['active_timeout_count'] == 2 and survival['hard_failure_count'] == 1
+              and survival['in_flight_n'] == 1 and math.isclose(survival['est_dur_s'], expected_b / 7))
+        check('posterior survival, predictive mean and tail-quantile timeout follow conjugate math',
+              _survival(model, 0) == 1 and math.isclose(_survival(model, 80), (expected_b / (expected_b + 80)) ** 8)
+              and survival['recommended_timeout_s'] == max(30, math.ceil(expected_b * (0.10 ** (-1 / 8) - 1)))
+              and survival['timeout_risk_at_budget'] <= 0.10)
+        check('occupied time truncates the predictive mean at the effective timeout budget',
+              math.isclose(survival['expected_occupied_s'], (expected_b / 7) * (1 - (expected_b / (expected_b + survival['effective_timeout_s'])) ** 7))
+              and 0 < survival['expected_occupied_s'] < min(survival['est_dur_s'], survival['effective_timeout_s']))
+        only_censor = _evidence([rows[1]], {}, 1, 20, 0.08)
+        check('censor-only posterior is explicitly extrapolated and does not add completion events',
+              only_censor['duration_model']['a'] == 7 and only_censor['duration_model']['b'] == 220
+              and only_censor['duration_model']['extrapolated'] and only_censor['est_dur_s'] > 20
+              and only_censor['dur_p50_s'] is None)
+        invalid_censors = [dict(exit_class='timeout_working', duration_s=900, timing={'censor_elapsed_s': value})
+                           for value in (None, 0, -1, True, '20', float('nan'), float('inf'), {})]
+        missing_censors = _evidence(invalid_censors, {}, 1, 20, 0.08)['duration_model']
+        check('invalid or missing censor telemetry never falls back to teardown wall duration',
+              missing_censors['missing_censor_n'] == 8 and missing_censors['censored_n'] == 0
+              and missing_censors['b'] == 120 and missing_censors['completed_n'] == 0)
+        check('recommended timeouts clamp to sane 30..3600 second bounds',
+              _runtime_evidence([], 1, _defaults()['timeout_model'])['recommended_timeout_s'] == 30
+              and _runtime_evidence([], 100000, _defaults()['timeout_model'])['recommended_timeout_s'] == 3600)
+        # Neutral exits (killed/quota/cancelled) carry no completion evidence, even with a shell duration_s.
+        _rt_cfg = _defaults()['timeout_model']
+        _rt_empty = _runtime_evidence([], 20, _rt_cfg)['duration_model']
+        _rt_neutral = [dict(exit_class=_cls, exit_code=_code, duration_s=500)
+                       for _cls, _code in (('killed', 137), ('quota', 75), ('cancelled', 130))]
+        _rt_neutral_only = _runtime_evidence(_rt_neutral, 20, _rt_cfg)
+        _rt_neutral_mixed = _runtime_evidence(_rt_neutral + [dict(exit_class='ok', exit_code=0, duration_s=40)], 20, _rt_cfg)
+        check('runtime evidence excludes killed/quota/cancelled neutral exits from completed even when duration_s is present',
+              all(fleet_metrics.classify_exit_kind(row) == 'neutral' for row in _rt_neutral)
+              and _rt_neutral_only['duration_model'] == _rt_empty and _rt_neutral_only['duration_n'] == 0
+              and _rt_neutral_only['duration_model']['completed_n'] == 0
+              and _rt_neutral_only['duration_model']['censored_n'] == 0
+              and _rt_neutral_only['duration_model']['exposure_s'] == 0 and _rt_neutral_only['dur_p50_s'] is None
+              and _rt_neutral_mixed['duration_model']['completed_n'] == 1
+              and _rt_neutral_mixed['duration_model']['exposure_s'] == 40 and _rt_neutral_mixed['dur_p50_s'] == 40)
+        # execution_elapsed_s (agent execution only) beats shell duration_s; invalid/absent values fall back to duration_s.
+        _rt_exec = _runtime_evidence([dict(exit_class='ok', duration_s=100, timing={'execution_elapsed_s': 40.0})], 20, _rt_cfg)
+        _rt_legacy = _runtime_evidence([dict(exit_class='ok', duration_s=100)], 20, _rt_cfg)
+        _rt_other_timing = _runtime_evidence([dict(exit_class='ok', duration_s=100, timing={'censor_elapsed_s': 5.0})], 20, _rt_cfg)
+        check('runtime evidence prefers positive finite timing.execution_elapsed_s over shell duration_s for completed runs',
+              _rt_exec['duration_model']['completed_n'] == 1 and _rt_exec['duration_model']['exposure_s'] == 40.0
+              and _rt_exec['dur_p50_s'] == 40.0 and _rt_exec['duration_n'] == 1
+              and _rt_legacy['duration_model']['exposure_s'] == 100 and _rt_legacy['dur_p50_s'] == 100
+              and _rt_other_timing['duration_model']['exposure_s'] == 100
+              and _rt_exec['duration_model']['b'] == _rt_empty['b'] + 40.0
+              and _rt_legacy['duration_model']['b'] == _rt_empty['b'] + 100)
+        _rt_fallback = [
+            dict(exit_class='ok', duration_s=70),                                                      # legacy run, no timing
+            dict(exit_class='ok', duration_s=60, timing={'execution_elapsed_s': 0}),                   # not positive
+            dict(exit_class='ok', duration_s=50, timing={'execution_elapsed_s': -3}),                  # negative
+            dict(exit_class='ok', duration_s=30, timing={'execution_elapsed_s': float('nan')}),        # not finite
+            dict(exit_class='ok', duration_s=20, timing={'execution_elapsed_s': True}),                # bool is not a number
+            dict(exit_class='ok', duration_s=10, timing={'execution_elapsed_s': '5'}),                 # string
+            dict(exit_class='ok', duration_s=15, timing={'execution_elapsed_s': float('inf')}),        # infinite
+            dict(exit_class='ok', duration_s=25, timing={}),                                           # key absent
+            dict(exit_class='ok', duration_s=5, timing='bad')]                                         # timing not a mapping
+        _rt_fb = _runtime_evidence(_rt_fallback, 20, _rt_cfg)['duration_model']
+        check('runtime evidence falls back to duration_s for legacy rows and absent or invalid execution_elapsed_s',
+              _rt_fb['completed_n'] == len(_rt_fallback) and _rt_fb['exposure_s'] == 285 and _rt_fb['censored_n'] == 0)
+        short = candidate(evaluate(_merge(base, {'role_overrides': {'scout': {'deadline_s': 120, 'timeout_s': 10}}})), 'scout', 'haiku:high')
+        long = candidate(evaluate(_merge(base, {'role_overrides': {'scout': {'deadline_s': 10, 'timeout_s': 120}}})), 'scout', 'haiku:high')
+        check('Loss uses min(deadline,budget), while EC timeout is measured at budget alone',
+              short['effective_timeout_s'] == 10 and short['effective_deadline_s'] == 120
+              and math.isclose(short['p_clean_by_D'], long['p_clean_by_D'])
+              and math.isclose(short['loss']['timeout'], 28 * _survival(model, 10))
+              and math.isclose(long['loss']['timeout'], short['loss']['timeout'])
+              and short['ec']['timeout'] > long['ec']['timeout']
+              and short['timeout_risk_at_deadline'] < short['timeout_risk_at_budget']
+              and math.isclose(short['loss']['time'], 14 * short['expected_occupied_s'] / 120))
+        check('base and escalation costs charge expected occupied time rather than unbounded duration',
+              math.isclose(_base_cost(short, 'scout', 0.18), short['ec']['cash'] + short['ec']['quota'] + short['ec']['wait']))
+        rows.clear()
+        for clip in sorted(ACTIVE_CLIPS):
+            row = run(exit_class=clip, exit_code=142, outcome='fail')
+            rows.append(row)
+            outcomes[row['run_id']] = {'label': 'fail', 'source': 'auto-exit'}
+        clips = candidate(evaluate(), 'scout', 'haiku:high')
+        check('all active timeout classes ignore auto-exit failures and copied ledger labels',
+              clips['rated_n'] == 0 and clips['unrated_bad_count'] == 0 and not clips['degraded']
+              and clips['recent_n'] == 0 and clips['hard_failure_count'] == 0
+              and math.isclose(clips['p_clean'], haiku_prior['p_clean']))
+        outcomes[rows[0]['run_id']] = {'label': 'clean', 'source': 'user'}
+        outcomes[rows[1]['run_id']] = {'label': 'rework', 'source': 'user'}
+        user_clips = candidate(evaluate(), 'scout', 'haiku:high')
+        check('active clips retain explicit user quality ratings only',
+              user_clips['rated_n'] == 2 and user_clips['clean_count'] == 1
+              and user_clips['recent_n'] == 2 and user_clips['recent_bad'] == 1
+              and math.isclose(user_clips['p_clean'], haiku_prior['p_clean'] ** 0.35
+                               * (6 * haiku_prior['p_clean'] ** 0.65 + 1) / 8))
+        outcomes[rows[0]['run_id']] = {'label': 'fail'}
+        check('sourceless active-clip labels cannot masquerade as user ratings', _label(rows[0], outcomes) == 'unrated')
+        # Neutral exits (killed/canceled/cancelled/quota) with nonzero codes never degrade or auto-fail quality labels.
+        rows.clear()
+        outcomes.clear()
+        neutral_specs = (('killed', 137), ('killed', -9), ('canceled', 130), ('canceled', 1), ('cancelled', 143), ('quota', 1))
+        for diagnosis, code in neutral_specs:
+            row = run(exit_class=diagnosis, exit_code=code, outcome='fail', outcome_source='auto-exit')
+            rows.append(row)
+            outcomes[row['run_id']] = {'label': 'fail', 'source': 'auto-exit'}
+        neutral = candidate(evaluate(), 'scout', 'haiku:high')
+        check('killed/canceled/cancelled/quota nonzero exits never auto-fail quality labels or degrade',
+              all(_label(row, outcomes) == 'unrated' for row in rows)
+              and all(_label(row, {}) == 'unrated' for row in rows)
+              and all(not _bad_exit(row) for row in rows)
+              and neutral['rated_n'] == 0 and neutral['recent_n'] == 0 and neutral['recent_bad'] == 0
+              and not neutral['degraded'] and neutral['hard_failure_count'] == 0 and neutral['unrated_bad_count'] == 0
+              and math.isclose(neutral['p_clean'], haiku_prior['p_clean']))
+        outcomes[rows[0]['run_id']] = {'label': 'fail', 'source': 'user'}
+        outcomes[rows[1]['run_id']] = {'label': 'rework', 'source': 'inspector'}
+        check('neutral exits keep explicit trusted user/inspector quality ratings',
+              _label(rows[0], outcomes) == 'fail' and _label(rows[1], outcomes) == 'rework'
+              and all(_label(row, outcomes) == 'unrated' for row in rows[2:]))
+        rows.clear()
+        outcomes.clear()
+        rows.append(run(exit_class='error', exit_code=1))
+        for diagnosis, code in neutral_specs:
+            row = run(exit_class=diagnosis, exit_code=code)
+            row['ts'] = now  # Newer than the single hard failure: must neither add to nor displace it.
+            rows.append(row)
+            outcomes[row['run_id']] = {'label': 'fail', 'source': 'auto-exit'}
+        one_hard = candidate(evaluate(), 'scout', 'haiku:high')
+        check('killed/canceled exits neither pair with nor displace a single hard failure',
+              not one_hard['degraded'] and one_hard['recent_n'] == one_hard['recent_bad'] == 1
+              and one_hard['hard_failure_count'] == 1)
+        rows.clear()
+        outcomes.clear()
+        rows.extend([run(exit_class='error', exit_code=1), run(exit_class='timeout_stalled', exit_code=142)])
+        for diagnosis in ('timeout_working', 'timeout_in_tool', 'timeout_generating', 'cancelled', 'quota', 'unknown', 'lost', ''):
+            row = run(exit_class=diagnosis, exit_code=142 if diagnosis else None)
+            row['ts'] = now  # All these neutral/unknown exits are newer than the hard failures.
+            rows.append(row)
+        degraded = candidate(evaluate(), 'scout', 'haiku:high')
+        check('unrated active, cancelled, quota and unknown exits do not displace recent hard failures',
+              degraded['degraded'] and degraded['recent_n'] == degraded['recent_bad'] == 2
+              and degraded['hard_failure_count'] == degraded['unrated_bad_count'] == 2
+              and degraded['unknown_exit_count'] == 3 and math.isclose(degraded['p_clean'], 6 * haiku_prior['p_clean'] / 8))
+        check('exit diagnoses take precedence over nonzero wrapper codes; legacy codes still work',
+              not _bad_exit(dict(exit_class='quota', exit_code=75))
+              and not _bad_exit(dict(exit_class='timeout_generating', exit_code=142))
+              and not _bad_exit(dict(exit_class='unknown', exit_code=1))
+              and _bad_exit(dict(exit_code=1)) and _bad_exit(dict(exit_code=-15)))
+        explicit_bad = [dict(run_id=str(i), exit_class='timeout_working', ts=i) for i in range(2)]
+        check('two explicit user fail/rework ratings still degrade active clips',
+              _evidence(explicit_bad, {'0': {'label': 'fail', 'source': 'user'},
+                                       '1': {'label': 'rework', 'source': 'user'}}, 1, 20, 0.08)['degraded'])
+        rows.clear()
+        for run_role in ('project-coding', 'write', 'review', 'audit', 'advisor', 'brainstorm', 'unknown', '', None):
+            rows.append(run('sol', role=run_role, exit_class='ok', duration_s=40))
+        rows.extend([run(role='research', exit_class='ok', duration_s=30),
+                     run(role='fast-task', exit_class='error', duration_s=90)])
+        scoped = evaluate()
+        check('evidence is scoped by agent, thinking and normalized action role',
+              all(candidate(scoped, role, 'sol:high')['n'] == 2 for role in ('project-coding', 'review', 'advisor'))
+              and all(candidate(scoped, role, 'sol:low')['n'] == 0 for role in ('project-coding', 'review', 'advisor'))
+              and candidate(scoped, 'scout', 'haiku:high')['n'] == 1
+              and candidate(scoped, 'fast-task', 'haiku:high')['n'] == 1
+              and candidate(scoped, 'scout', 'haiku:high')['hard_failure_count'] == 0
+              and candidate(scoped, 'fast-task', 'haiku:high')['hard_failure_count'] == 1)
+        rows.clear()
+        # Authority preference is lexicographic, after every capability/pool gate.
+        frontend_policy = _merge(base, {'role_overrides': {'advisor': {'specialty': 'ui-design'}}})
+        frontend = evaluate(frontend_policy)['roles']['advisor']
+        check('specialty catalogs expose built-in authority metadata alongside immutable timeout defaults',
+              result['specialty_catalog'] == {
+                  sid: dict(spec, is_custom=False,
+                            authority_agents=[aid for aid in registry['agents']
+                                              if sid in profiles[aid].get('specialty_authorities', [])])
+                  for sid, spec in _defaults()['specialty_catalog'].items()}
+              and result['timeout_model'] == _defaults()['timeout_model']
+              and not ({'timeout_model', 'specialty_catalog', 'specialty_policy'} & POLICY_KEYS))
+        check('specialty authority wins both engines ahead of cheaper generalists',
+              frontend['selected_specialty'] == 'ui-design' and frontend['authority_available']
+              and not frontend['specialty_fallback'] and frontend['winner']['agent_id'] == 'opus'
+              and candidate({'roles': {'advisor': frontend}}, 'advisor', frontend['ec']['winner'])['authority_match']
+              and candidate({'roles': {'advisor': frontend}}, 'advisor', frontend['loss']['winner'])['authority_match']
+              and frontend['unconstrained_winner'] != frontend['auto_winner'])
+        check('unconstrained ranks and authority cost delta retain the engine-only comparison',
+              all(sorted(c['unconstrained_' + engine + '_rank'] for c in frontend['candidates']) == list(range(1, len(frontend['candidates']) + 1)) for engine in ('ec', 'loss'))
+              and frontend['authority_cost_delta_usd'] == round(frontend['winner']['ec']['total'] - next(c['ec']['total'] for c in frontend['candidates'] if c['pair_id'] == frontend['unconstrained_winner']), 3)
+              and frontend['authority_cost_delta_usd'] > 0)
+        specialty_loss = evaluate(_merge(frontend_policy, {'live_engine': 'expected_loss'}))['roles']['advisor']
+        check('authority preference and unconstrained winner follow the selected live engine',
+              specialty_loss['auto_winner'] == specialty_loss['loss']['winner']
+              and next(c for c in specialty_loss['candidates'] if c['pair_id'] == specialty_loss['unconstrained_winner'])['unconstrained_loss_rank'] == 1)
+        snap['pools']['claude']['state'] = 'COOLDOWN'
+        general = evaluate(frontend_policy)['roles']['advisor']
+        check('unavailable specialty authorities fall back cleanly to eligible generalists',
+              general['specialty_fallback'] and not general['authority_available']
+              and general['winner']['pair_id'] == general['unconstrained_winner']
+              and general['authority_cost_delta_usd'] is None and not general['winner']['authority_match'])
+        snap['pools']['claude']['state'] = 'NORMAL'
+        long_policy = _merge(base, {'role_overrides': {'review': {'specialty': 'long-context-synthesis', 'pin': 'astra:high'}}})
+        long_context = evaluate(long_policy)
+        check('1M specialty capability gate precedes authority ranking and cannot be bypassed by a pin',
+              blocked(long_context, 'review', 'astra:high')['reason'] == 'cap:long_ctx_1m'
+              and all(c['capabilities']['long_ctx_1m'] for c in long_context['roles']['review']['candidates'])
+              and long_context['roles']['review']['winner']['source'] == 'pin_blocked_gate'
+              and long_context['roles']['review']['winner']['authority_match'])
+        snap['pools']['kimi']['state'] = 'COOLDOWN'
+        long_fallback = evaluate(long_policy)['roles']['review']
+        check('1M fallback keeps capability gates even when all 1M authorities are unavailable',
+              long_fallback['specialty_fallback'] and not long_fallback['authority_available']
+              and long_fallback['candidates'] and all(c['capabilities']['long_ctx_1m'] for c in long_fallback['candidates']))
+        snap['pools']['kimi']['state'] = 'NORMAL'
+        # Quota fallback must enforce the specialty's `requires`. Only astra (no 1M context) and
+        # sol (1M) keep a review tier, so the specialty gate is the sole difference between runs.
+        _fb_1m_defaults = _defaults()
+        for _fb_aid, _fb_profile in _fb_1m_defaults['agent_profiles'].items():
+            if _fb_aid not in ('astra', 'sol'):
+                _fb_profile['roles'].pop('review', None)
+        with patch(__name__ + '._defaults', return_value=_fb_1m_defaults):
+            _fb_plain = pick_quota_fallback(budget, reg, failed_agent='sol', mode='read-only', role='review', now=now)
+            _fb_1m = pick_quota_fallback(budget, reg, failed_agent='sol', mode='read-only', role='review',
+                                         specialty='long-context-synthesis', now=now)
+            _fb_1m_astra = pick_quota_fallback(budget, reg, failed_agent='astra', mode='read-only', role='review',
+                                               specialty='long-context-synthesis', now=now)
+        check('pick_quota_fallback without a specialty may pick a non-1M review fallback (control for the specialty gate)',
+              profiles['astra']['capabilities']['long_ctx_1m'] is False and profiles['sol']['capabilities']['long_ctx_1m'] is True
+              and _fb_plain.get('ok') is True and _fb_plain.get('agent_id') == 'astra')
+        check('pick_quota_fallback with long-context-synthesis enforces requires long_ctx_1m and refuses the non-1M astra fallback',
+              _fb_1m.get('ok') is False and 'astra' not in str(_fb_1m.get('agent_id'))
+              and str(_fb_1m.get('reason', '')).startswith("no healthy fallback available for role 'review'"))
+        check('pick_quota_fallback with long-context-synthesis still picks a 1M-capable agent when one remains',
+              _fb_1m_astra.get('ok') is True and _fb_1m_astra.get('agent_id') == 'sol'
+              and profiles[_fb_1m_astra['agent_id']]['capabilities']['long_ctx_1m'] is True)
+        requested = evaluate(frontend_policy, role_overrides={'advisor': {'specialty': 'backend-systems'}})['roles']['advisor']
+        check('request role overrides select specialty without mutating persisted policy',
+              requested['selected_specialty'] == 'backend-systems' and requested['winner']['authority_match']
+              and frontend_policy['role_overrides']['advisor']['specialty'] == 'ui-design')
+        check('without a selected specialty ranking remains engine-only, with no fallback or authority surcharge',
+              all(r['selected_specialty'] is None and not r['authority_available'] and not r['specialty_fallback']
+                  and r['auto_winner'] == r['unconstrained_winner'] and r['authority_cost_delta_usd'] is None
+                  for r in result['roles'].values()))
+        rows.extend([run(duration_s=10, exit_class='ok'), run(duration_s=30, exit_class='ok')])
+        unrated = candidate(evaluate(), 'scout', 'haiku:high')
+        check('unrated successful exits improve execution but are not clean artifact outcomes',
+              unrated['n'] == 2 and unrated['rated_n'] == 0 and unrated['clean_rate'] is None
+              and unrated['p_clean'] > haiku_prior['p_clean']
+              and math.isclose(unrated['p_artifact_clean'], haiku_prior['p_clean'] ** 0.65)
+              and unrated['quality_coverage'] == 0)
+        check('completed exposure updates Gamma posterior, with empirical median retained',
+              unrated['dur_p50_s'] == 20 and unrated['duration_model']['a'] == 9
+              and unrated['duration_model']['b'] == haiku_prior['duration_model']['b'] + 40
+              and math.isclose(unrated['est_dur_s'], (haiku_prior['duration_model']['b'] + 40) / 8))
+        outcomes[rows[0]['run_id']] = {'label': 'clean'}
+        rated = candidate(evaluate(), 'scout', 'haiku:high')
+        check('rated outcomes override ledger and update artifacts separately from execution',
+              rated['rated_n'] == 1 and rated['quality_coverage'] == 0.5
+              and math.isclose(rated['p_clean'], ((6 * haiku_prior['p_clean'] ** 0.35 + 2) / 8)
+                               * ((6 * haiku_prior['p_clean'] ** 0.65 + 1) / 7)))
+        # Lower thinking effort on T2+ roles must not inherit full default-thinking quality prior.
+        sol_hi = candidate(result, 'project-coding', 'sol:high')
+        sol_lo = candidate(result, 'project-coding', 'sol:low')
+        check('sub-default thinking on T2+ roles lowers quality prior', sol_lo['p_clean'] < sol_hi['p_clean'] and sol_lo['qw'] < sol_hi['qw'])
+        rows.clear()
+        outcomes.clear()
+        rows.extend([run(exit_class='timeout_stalled', exit_code=142), run(exit_class='error')])
+        bad = candidate(evaluate(), 'scout', 'haiku:high')
+        check('rolling errors demote quality and disable exploration', bad['degraded'] and bad['recent_bad'] == 2 and bad['p_clean'] < c['p_clean'] and not bad['is_trial'])
+        check('degraded multipliers apply only to rework/quality, not timeout segments',
+              math.isclose(bad['ec']['rework'], (1 - bad['timeout_risk_at_budget']) * (1 - bad['p_clean']) * (bad['escalation_target_base_cost'] + ROLES['scout']['bad_outcome_usd']) * 1.5)
+              and math.isclose(bad['loss']['quality'], (1 - _survival(bad['duration_model'], min(bad['effective_deadline_s'], bad['effective_timeout_s']))) * (1 - bad['p_clean']) * 28 * 1.35)
+              and math.isclose(bad['ec']['timeout'], bad['timeout_risk_at_budget'] * (bad['escalation_target_base_cost'] + ROLES['scout']['bad_outcome_usd'] * 0.5)))
+        # Ineligible scout escalation target ('opus') must be blocked and fall back; eligible higher-cost target ('k3' vs 'sonnet') raises rework cost.
+        blocked_esc = candidate(evaluate(_merge(base, {'role_overrides': {'scout': {'escalate_to': 'opus'}}})), 'scout', 'haiku:high')
+        check('ineligible escalation target is blocked and falls back to eligible target', blocked_esc['escalate_to_blocked'] == 'opus' and blocked_esc['escalate_to'] != 'opus' and blocked_esc['escalate_to_available'])
+        registry['agents']['kcode']['route'] = 'kimi-cli'
+        with open(os.environ['AGY_AGENTS_REGISTRY'], 'w') as stream:
+            json.dump(registry, stream)
+        blocked_kimi = candidate(evaluate(_merge(base, {'role_overrides': {'scout': {'escalate_to': 'kcode'}}})), 'scout', 'haiku:high')
+        registry['agents']['kcode']['route'] = 'pi'
+        with open(os.environ['AGY_AGENTS_REGISTRY'], 'w') as stream:
+            json.dump(registry, stream)
+        allowed_omp = candidate(evaluate(_merge(base, {'role_overrides': {'review': {'escalate_to': 'omp-sol'}}})), 'review', 'sonnet:high')
+        check('escalation cannot bypass readonly_verified gate for kimi-cli while verified omp-sol is allowed',
+              blocked_kimi['escalate_to_blocked'] == 'kcode' and blocked_kimi['escalate_to'] != 'kcode'
+              and allowed_omp['escalate_to_blocked'] is None and allowed_omp['escalate_to'] == 'omp-sol')
+        expensive_pc = evaluate(_merge(base, {'role_overrides': {'project-coding': {'escalate_to': 'opus'}}}))
+        cheap_pc = evaluate(_merge(base, {'role_overrides': {'project-coding': {'escalate_to': 'kcode'}}}))
+        check('escalation uses target pricing, not failing worker pricing', candidate(expensive_pc, 'project-coding', 'kcode:high')['ec']['rework'] > candidate(cheap_pc, 'project-coding', 'kcode:high')['ec']['rework'])
+        # In-progress runs must not skew duration medians or displace failures from degraded window.
+        rows.extend([run(duration_s=1.0, exit_class='running') for _ in range(5)])
+        with_inflight = candidate(evaluate(), 'scout', 'haiku:high')
+        check('running runs excluded from duration medians and degradation window', with_inflight['degraded'] and with_inflight['in_flight_n'] == 5 and with_inflight['dur_p50_s'] is None)
+        rows.clear()
+        rows.extend(run(outcome='clean', duration_s=None, cost_api_eq=None, exit_class='ok') for _ in range(20))
+        established = candidate(evaluate(), 'scout', 'haiku:high')
+        check('twenty-run evidence becomes established without inventing telemetry', established['evidence'] == 'established' and established['rated_n'] == 20 and established['dur_p50_s'] is None)
+        check('pair statistics never leak into another thinking effort', candidate(evaluate(), 'scout', 'haiku:low')['n'] == 0)
+        rows.clear()
+        rows.append(run(ts_unused=True, duration_s=float('nan'), cost_api_eq=float('inf')))
+        finite = evaluate()
+        check('invalid measured telemetry stays unknown with strict finite JSON', candidate(finite, 'scout', 'haiku:high')['dur_p50_s'] is None and bool(json.dumps(finite, allow_nan=False)))
+        rows[0]['ts'] = now - 31 * 86400
+        check('runs outside the thirty-day window are excluded', candidate(evaluate(), 'scout', 'haiku:high')['n'] == 0)
+        rows.clear()
+        check('trial gives both default bonuses and excludes grok', c['is_trial'] and c['ec']['trial_credit'] == 0.12 and c['loss']['trial_credit'] == 8 and not candidate(result, 'scout', 'grok:')['is_trial'])
+        excluded = _merge(base, {'auto_trial': {'exclude_agents': ['haiku'], 'max_n': 5}})
+        check('explicit exclusion and disabled/max_n=0 trial remove credits', not candidate(evaluate(excluded), 'scout', 'haiku:high')['is_trial'] and not candidate(evaluate(_merge(base, {'auto_trial': {'enabled': False}})), 'scout', 'haiku:high')['is_trial'] and not candidate(evaluate(_merge(base, {'auto_trial': {'max_n': 0}})), 'scout', 'haiku:high')['is_trial'])
+        prices['pool_billing']['claude'] = 'api_key'
+        cash = candidate(evaluate(), 'scout', 'haiku:high')
+        check('API-key cash is charged and subscription quota is zero in both EC and Loss', cash['ec']['quota'] == 0 and cash['loss']['quota'] == 0 and cash['ec']['cash'] == cash['direct_api_usd'] == round(cash['base_api_eq_usd'], 4) and cash['loss']['cash'] > 0)
+        prices['pool_billing']['claude'] = 'subscription'
+        pin_policy = _merge(base, {'role_overrides': {'scout': {'pin': 'sonnet:high', 'pin_set_at': now - 8 * 86400, 'cooldown_fallback': 'k3:high'}}})
+        pinned = evaluate(pin_policy)['roles']['scout']
+        check('eligible pin wins with EC regret and stale timestamp', pinned['winner']['source'] == 'pin' and pinned['winner']['pair_id'] == 'sonnet:high' and pinned['winner']['stale_pin'] and pinned['winner']['regret_usd'] == round(pinned['winner']['ec']['total'] - candidate(evaluate(), 'scout', pinned['ec']['winner'])['ec']['total'], 3))
+        auto_ignored = evaluate(_merge(pin_policy, {'mode': 'auto'}))['roles']['scout']
+        check('auto mode ignores manual pin and uses formula winner', auto_ignored['winner']['source'] == 'auto' and auto_ignored['winner']['pin_ignored_by_auto'] and auto_ignored['winner']['pair_id'] == auto_ignored['auto_winner'])
+        manual_res = evaluate(_merge(base, {'mode': 'manual'}))['roles']['scout']
+        check('manual mode disables auto-trial exploration bonus', not any(c['is_trial'] for c in manual_res['candidates']))
+        # Expiring saved reset credit triggers burn urgency unless paused by 5h burst guard.
+        snap['pools']['gpt-pi'].update(state='CONSERVE', weekly_hours_left=156.0, window_5h_rem_pct=62.0,
+                                       reset_credits_count=2, reset_credits_soonest=now + 30 * 3600)
+        cred_eval = evaluate()
+        sol_cred = candidate(cred_eval, 'project-coding', 'sol:high')
+        kimi_norm = candidate(cred_eval, 'project-coding', 'k3:high')
+        check('expiring reset credit triggers burn discount ahead of normal pools',
+              sol_cred['is_burn'] and sol_cred['burn_reason'] == 'expiring_credit'
+              and sol_cred['lambda_pool'] < 0.15 < kimi_norm['lambda_pool']
+              and sol_cred['reset_credits_count'] == 2 and sol_cred['credit_hours_left'] == 30.0)
+        snap['pools']['gpt-pi']['window_5h_rem_pct'] = 30.0
+        burst_eval = evaluate()
+        sol_burst = candidate(burst_eval, 'project-coding', 'sol:high')
+        check('5h burst guard (<50%) pauses automatic expiring-credit burn',
+              not sol_burst['is_burn'] and sol_burst['burst_guarded'] and sol_burst['lambda_pool'] == 2.6)
+        _h5_pool = {'state': 'NORMAL', 'window_5h_rem_pct': 10.0, 'reset_credits_count': 1,
+                    'reset_credits_soonest': now + 30 * 3600}
+        _h5_elapsed = _pool_overlay('zz', {'zz': dict(_h5_pool, window_5h_resets_at=now - 60, burst_guarded=True)},
+                                    None, False, None, now)
+        _h5_boundary = _pool_overlay('zz', {'zz': dict(_h5_pool, window_5h_resets_at=now)}, None, False, None, now)
+        _h5_active = _pool_overlay('zz', {'zz': dict(_h5_pool, window_5h_resets_at=now + 3600)}, None, False, None, now)
+        _h5_absent = _pool_overlay('zz', {'zz': dict(_h5_pool)}, None, False, None, now)
+        check('elapsed 5h window never burst-guards from stale pre-reset 5h% (active/absent reset still guards)',
+              _h5_elapsed['burst_guarded'] is False and _h5_elapsed['is_burn'] is True
+              and _h5_boundary['burst_guarded'] is False
+              and _h5_active['burst_guarded'] is True and _h5_active['is_burn'] is False
+              and _h5_absent['burst_guarded'] is True and _h5_absent['is_burn'] is False)
+        for k in ('weekly_hours_left', 'window_5h_rem_pct', 'reset_credits_count', 'reset_credits_soonest'):
+            snap['pools']['gpt-pi'].pop(k, None)
+        snap['pools']['gpt-pi']['state'] = 'NORMAL'
+        snap['pools']['claude']['state'] = 'COOLDOWN'
+        fallback = evaluate(pin_policy)['roles']['scout']['winner']
+        check('cooldown pin uses eligible explicit fallback', fallback['source'] == 'pin_fallback_cooldown' and fallback['pair_id'] == 'k3:high' and fallback['pinned_unavailable_reason'] == 'cooldown')
+        snap['pools']['kimi']['state'] = 'COOLDOWN'
+        fallback = evaluate(pin_policy)['roles']['scout']
+        check('gated cooldown fallback cannot bypass gates; use auto', fallback['winner']['pair_id'] == fallback['auto_winner'] and fallback['winner']['source'] == 'pin_fallback_cooldown')
+        snap['pools']['claude']['state'] = snap['pools']['kimi']['state'] = 'NORMAL'
+        refused = evaluate(_merge(base, {'role_overrides': {'review': {'pin': 'haiku:high'}}}))['roles']['review']['winner']
+        check('pin cannot bypass sparse tier eligibility', refused['source'] == 'pin_blocked_gate' and refused['pair_id'] != 'haiku:high')
+        registry['agents']['kcode']['route'] = 'kimi-cli'
+        with open(os.environ['AGY_AGENTS_REGISTRY'], 'w') as stream:
+            json.dump(registry, stream)
+        with patch(__name__ + '._defaults', return_value=spoofed):
+            refused = evaluate(_merge(base, {'role_overrides': {'review': {'pin': 'kcode:high'}}}))['roles']['review']['winner']
+            omp_pinned = evaluate(_merge(base, {'role_overrides': {'review': {'pin': 'omp-sol:high'}}}))['roles']['review']['winner']
+        registry['agents']['kcode']['route'] = 'pi'
+        with open(os.environ['AGY_AGENTS_REGISTRY'], 'w') as stream:
+            json.dump(registry, stream)
+        check('pin cannot bypass adapter readonly verification (kimi-cli blocked, verified omp-sol allowed)',
+              refused['source'] == 'pin_blocked_gate' and refused['pinned_unavailable_reason'] == 'cap:readonly_verified'
+              and omp_pinned['source'] == 'pin' and omp_pinned['pair_id'] == 'omp-sol:high')
+        rows.append(run('sol', role='project-coding', mode='write'))
+        # Planned writer now outranks ledger provenance; pin it explicitly for
+        # this legacy blind-spot gate test instead of assuming history wins.
+        blind_policy = _merge(base, {'blind_spot_review': True,
+                                    'role_overrides': {'project-coding': {'pin': 'sol:high'}}})
+        blind = evaluate(blind_policy)
+        check('blind-spot review excludes writer family only when alternatives exist', blind['latest_write_family'] == 'gpt' and blocked(blind, 'review', 'astra:high')['reason'] == 'same_family_review' and candidate(blind, 'review', 'opus:high')['family'] == 'claude')
+        snap['pools']['claude']['state'] = snap['pools']['kimi']['state'] = 'COOLDOWN'
+        same_only = evaluate(blind_policy)
+        check('blind-spot review never eliminates all otherwise eligible reviewers', candidate(same_only, 'review', 'astra:high')['family'] == 'gpt')
+        snap['pools']['claude']['state'] = snap['pools']['kimi']['state'] = 'NORMAL'
+        rows.clear()
+        # Phase 1 burn inspection/scoring regressions. Fixtures remain private;
+        # restore the same registry/pools before persistence tests below.
+        original_registry, original_snap = copy.deepcopy(registry), copy.deepcopy(snap)
+
+        def persist_registry():
+            with open(os.environ['AGY_AGENTS_REGISTRY'], 'w') as stream:
+                json.dump(registry, stream)
+
+        for aid in ('spark', 'wonder', 'ember'):
+            registry['agents'][aid].update(thinking_levels=['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+                                          default_thinking='max')
+        persist_registry()
+        muse = evaluate()
+        spark = candidate(muse, 'project-coding', 'spark:max')
+        wonder = candidate(muse, 'project-coding', 'wonder:xhigh')
+        check('Muse none and off have identical penalties, never max quality',
+              THINK_RANK['none'] == THINK_RANK['off'] == 0
+              and _thinking_adjust('none', 'max', 1) == _thinking_adjust('off', 'max', 1)
+              and _thinking_adjust('none', 'max', 1)[0] == -0.12
+              and candidate(muse, 'scout', 'spark:none')['p_clean'] == candidate(muse, 'scout', 'spark:off')['p_clean']
+              < candidate(muse, 'scout', 'spark:max')['p_clean'])
+        check('L1 Muse effort scales retain a medium reference despite a max default',
+              _thinking_adjust('medium', 'max', 1) == (0.0, 1.0, 1.0)
+              and _thinking_adjust('minimal', 'max', 1) == (-0.08, 0.8, 0.84))
+        for min_tier in (1, 2):
+            effort_scales = [_thinking_adjust(effort, '', min_tier)
+                             for effort in ('low', 'medium', 'high', 'xhigh')]
+            check('empty default preserves ordered effort quality, duration and quota at tier ' + str(min_tier),
+                  all(all(left[i] < right[i] for left, right in zip(effort_scales, effort_scales[1:]))
+                      for i in range(3)))
+        check('L1 low and medium have gentle penalties with high or empty defaults',
+              all(_thinking_adjust('low', default, 1) == (-0.015, 0.9, 0.92)
+                  and _thinking_adjust('medium', default, 1) == (0.0, 1.0, 1.0)
+                  for default in ('high', '')))
+        check('explicit low defaults remain the L1 reference and unknown effort stays neutral',
+              _thinking_adjust('low', 'low', 1) == (0.0, 1.0, 1.0)
+              and _thinking_adjust('medium', 'low', 1) == (0.006, 1.12, 1.1)
+              and all(_thinking_adjust(effort, 'high', tier) == (0.0, 1.0, 1.0)
+                      for effort in ('', 'unknown') for tier in (1, 2)))
+        check('Muse hierarchy is spark T2 then wonder T3, with no review/advisor roles',
+              spark['tier'] == 2 < wonder['tier'] == 3 and spark['qw'] < wonder['qw']
+              and all(blocked(muse, role, aid + ':max')['reason'] == 'tier'
+                      for role in ('review', 'advisor') for aid in ('spark', 'wonder', 'ember'))
+              and profiles['ember']['escalate_to'] == 'spark')
+        check('spark escalation preserves the exact registered wonder:xhigh pair',
+              spark['escalate_to'] == 'wonder:xhigh' and spark['escalate_to_blocked'] is None
+              and math.isclose(spark['escalation_target_base_cost'], _base_cost(wonder, 'project-coding', 0.18, True)))
+        _validate_patch({'role_overrides': {'project-coding': {'escalate_to': 'wonder:xhigh'}}}, registry)
+        check('role escalation overrides accept exact pairs as well as agent IDs',
+              candidate(evaluate(_merge(base, {'role_overrides': {'project-coding': {'escalate_to': 'wonder:xhigh'}}})),
+                        'project-coding', 'spark:max')['escalate_to'] == 'wonder:xhigh')
+        gated_wonder = _defaults()
+        gated_wonder['agent_profiles']['wonder']['capabilities']['write'] = False
+        with patch(__name__ + '._defaults', return_value=gated_wonder):
+            fallback_spark = candidate(evaluate(), 'project-coding', 'spark:max')
+        check('exact pair escalation cannot reconstruct a capability-gated target',
+              fallback_spark['escalate_to_blocked'] == 'wonder:xhigh'
+              and fallback_spark['escalate_to'] not in ('wonder', 'wonder:xhigh')
+              and fallback_spark['escalate_to_available'])
+        registry['agents']['wonder']['thinking_levels'].remove('xhigh')
+        persist_registry()
+        check('missing exact effort does not silently resolve another effort of that agent',
+              candidate(evaluate(), 'project-coding', 'spark:max')['escalate_to_blocked'] == 'wonder:xhigh')
+        registry['agents']['wonder']['thinking_levels'].append('xhigh')
+        persist_registry()
+        large_trial = evaluate(_merge(base, {'auto_trial': {'bonus_usd': 10, 'bonus_loss': 100}}))
+        check('Auto-Trial floors are display-only; EC and Loss rank unflattened totals',
+              all(r[engine]['ranked'] == [c['pair_id'] for c in _rank(r['candidates'], engine)]
+                  for r in large_trial['roles'].values() for engine in ('ec', 'loss'))
+              and all(candidate(large_trial, 'scout', 'spark:' + effort)['ec']['total'] == 0.01
+                      for effort in ('max', 'off', 'none'))
+              and candidate(large_trial, 'scout', 'spark:max')['ec']['rank_total']
+              < candidate(large_trial, 'scout', 'spark:off')['ec']['rank_total'] < 0)
+        check('both engines expose exact unsubsidized totals minus trial credits without floors',
+              all(math.isclose(c[engine]['rank_total'], c[engine]['unsubsidized_total'] - c[engine]['trial_credit'])
+                  and math.isclose(c[engine]['unsubsidized_total'], sum(v for k, v in c[engine].items()
+                                  if k not in ('trial_credit', 'total', 'rank_total', 'unsubsidized_total', 'basis')))
+                  for r in large_trial['roles'].values() for c in r['candidates'] for engine in ('ec', 'loss')))
+        rescue_policy = _merge(base, {'role_overrides': {'project-coding': {'escalate_to': 'k3:high'}}})
+        rescue_normal = candidate(evaluate(rescue_policy), 'project-coding', 'spark:max')
+        snap['pools']['kimi']['state'] = 'EXPIRING_SURPLUS'
+        rescue_burn = candidate(evaluate(rescue_policy), 'project-coding', 'spark:max')
+        check('burning a rescue pool never discounts rework or timeout segments',
+              rescue_normal['escalation_target_base_cost'] == rescue_burn['escalation_target_base_cost']
+              and rescue_normal['ec']['rework'] == rescue_burn['ec']['rework']
+              and rescue_normal['ec']['timeout'] == rescue_burn['ec']['timeout'])
+        review_burn = evaluate(_merge(base, {'auto_trial': {'roles': ['review']}}))['roles']['review']
+        check('review is burn-exempt, normally priced, and never receives Auto-Trial even if configured',
+              review_burn['burn_exempt'] and any(c['lambda_burn'] < c['lambda_normal'] for c in review_burn['candidates'])
+              and all(c['lambda_pool'] == c['lambda_normal'] and not c['is_burn'] and c['burn_reason'] is None
+                      and not c['is_trial'] and c['ec']['trial_credit'] == c['loss']['trial_credit'] == 0
+                      for c in review_burn['candidates']))
+        snap['pools']['kimi']['state'] = 'NORMAL'
+        quality_rows = [dict(run_id='q' + str(i), ts=i, exit_class='ok') for i in range(9)]
+        quality_outcomes = {'q0': {'label': 'takeover', 'source': 'inspector'},
+                            'q1': {'label': 'rework', 'source': 'user'},
+                            'q2': {'label': 'fail', 'source': 'auto-exit'}, 'q3': 'clean'}
+        quality = _evidence(quality_rows, quality_outcomes, 2, 40, 0.12)
+        clustered_rows = [dict(exit_class='ok', parent_conv_id=pcid)
+                          for pcid in ('conv-a', ' conv-a ', 'conv-b', None, '', '  ', 42)]
+        clustered_rows += [dict(exit_class='ok'),
+                           dict(exit_class='running', parent_conv_id='in-flight'),
+                           dict(exit_class='ok', parent_conv_id='observation', telemetry_only=True)]
+        clustered = _evidence(clustered_rows, {}, 2, 40, 0.12)
+        check('evidence counts distinct terminal conversations and missing or invalid parent ids',
+              clustered['conv_n'] == 2 and clustered['unclustered_n'] == 5
+              and clustered['n'] == 8 and clustered['in_flight_n'] == 1)
+        empty_evidence = _evidence([], {}, 2, 40, 0.12)
+        check('empty evidence has zero conversation and unclustered counts',
+              empty_evidence['conv_n'] == empty_evidence['unclustered_n'] == 0)
+        check('takeover is a bad rated outcome; newer unrated ok exits cannot clear degradation',
+              quality['degraded'] and quality['recent_n'] == 4 and quality['recent_bad'] == 3
+              and quality['bad_rated_count'] == 3 and quality['fail_or_rework_count'] == 2)
+        check('trusted rated evidence accepts only user and inspector, excluding auto-exit and sourceless legacy strings',
+              quality['rated_n'] == 4 and quality['trusted_rated_n'] == 2)
+        clip = dict(run_id='clip_inspector', exit_class='timeout_working')
+        check('active clips accept inspector quality labels as trusted evidence',
+              _label(clip, {'clip_inspector': {'label': 'takeover', 'source': 'inspector'}}) == 'takeover'
+              and _evidence([clip], {'clip_inspector': {'label': 'takeover', 'source': 'inspector'}}, 2, 40, 0.12)['trusted_rated_n'] == 1)
+        hard_rows = [dict(run_id='h' + str(i), ts=i, exit_class='error' if i < 2 else 'ok') for i in range(10)]
+        check('unrated ok exits also cannot displace unrated hard failures',
+              _evidence(hard_rows, {}, 2, 40, 0.12)['degraded'])
+        focus = ('session', ['muse'], now + 3600)
+        burn_pin = _merge(base, {'role_overrides': {'project-coding': {'pin': 'wonder:off'}}})
+        focused_plan = evaluate(burn_pin)
+        inspection = focused_plan['roles']['project-coding']['inspector']
+        executor = focused_plan['roles']['project-coding']['winner']
+        check('a pin never waives mandatory focus/burn inspection or weak-thinking reasons',
+              executor['source'] == 'pin' and inspection['required'] and inspection['status'] == 'ready'
+              and 'focus' in inspection['reasons'] and 'weak_thinking' in inspection['reasons']
+              and 'low_rated_n' in inspection['reasons'] and 'weak_tier' in inspection['reasons'])
+        check('independent inspector can cross focus, with an explicit focus exemption',
+              inspection['family'] != executor['family'] and inspection['focus_exemption_needed']
+              and inspection['tier'] >= 4 and inspection['lambda_pool'] == inspection['lambda_normal']
+              and not inspection['is_burn'] and inspection['trial_credit'] == 0
+              and inspection['thinking'] == registry['agents'][inspection['agent_id']]['default_thinking'])
+        check('paired cost conservatively adds one full normal-priced inspection to unsubsidized executor EC',
+              inspection['estimate_kind'] == 'conservative_one_inspection'
+              and inspection['executor_unsubsidized_ec'] == round(executor['ec']['unsubsidized_total'], 4)
+              and inspection['paired_total_ec'] == round(inspection['executor_unsubsidized_ec'] + inspection['incremental_ec'], 4)
+              and inspection['paired_total_ec'] > executor['ec']['total'])
+        check('same-focus neutral reference also pays for its own independent inspection',
+              inspection['reference']['pair_id'].split(':')[0] in ('spark', 'wonder')
+              and inspection['reference']['required'] and inspection['reference']['inspector_pair_id']
+              and inspection['reference']['paired_total_ec'] == round(inspection['reference']['executor_unsubsidized_ec']
+                                                                    + inspection['reference']['incremental_ec'], 4)
+              and inspection['delta_ec'] == round(inspection['paired_total_ec'] - inspection['reference']['paired_total_ec'], 4)
+              and inspection['unfocused_reference']['requires_focus_change']
+              and not inspection['unfocused_reference']['required'])
+        # False-economy burn: expiring muse spark + mandatory T4 review exceeds
+        # neutral no-inspection alternative without auto-switching in shadow mode.
+        saved_focus = focus
+        focus = None
+        snap['pools']['muse']['state'] = 'EXPIRING_SURPLUS'
+        warn_plan = evaluate(base)
+        warn_role = warn_plan['roles']['project-coding']
+        warn_insp = warn_role['inspector']
+        check('conservative paired economics warn on false-economy burn, never auto-switch',
+              warn_role['winner']['pool'] == 'muse' and warn_insp['required'] and warn_insp['status'] == 'ready'
+              and warn_insp['cross_family'] and not warn_insp['focus_exemption_needed']
+              and warn_insp['delta_ec'] > 0.01 and warn_insp['economic_warning'])
+        snap['pools']['muse']['state'] = 'NORMAL'
+        focus = saved_focus
+        counterfactual = evaluate(_merge(burn_pin, {'auto_trial': {'bonus_usd': 100, 'bonus_loss': 100}}))
+        check('neutral references are independent of Auto-Trial credits and manual pins',
+              counterfactual['roles']['project-coding']['inspector']['reference'] == inspection['reference'])
+        no_burn_view = evaluate(burn_pin, simulate_no_burn=True)['roles']['project-coding']['inspector']
+        check('legacy no-burn simulation disables focus and mandatory burn inspection',
+              not no_burn_view['required'] and 'unfocused_reference' not in no_burn_view)
+        check('off burn guard returns the exact disabled schema',
+              evaluate(_merge(burn_pin, {'burn_guard': {'mode': 'off'}}))['roles']['project-coding']['inspector']
+              == dict(mode='off', required=False, reasons=[], status='disabled', reason=None, pair_id=None))
+        same_families = _defaults()
+        for profile in same_families['agent_profiles'].values():
+            if profile['roles'].get('review'):
+                profile['family'] = 'muse'
+        with patch(__name__ + '._defaults', return_value=same_families):
+            same_family_inspector = evaluate(burn_pin)['roles']['project-coding']['inspector']
+        check('same-family-only inspectors fail closed with no paired cost or economic warning',
+              same_family_inspector['required'] and same_family_inspector['status'] == 'blocked'
+              and same_family_inspector['reason'] == 'no_independent_inspector'
+              and all(same_family_inspector[k] is None for k in ('pair_id', 'paired_total_ec', 'delta_ec'))
+              and not same_family_inspector['economic_warning'])
+        for unknown_side in ('executor', 'inspector'):
+            unknown = _defaults()
+            for aid, profile in unknown['agent_profiles'].items():
+                if (unknown_side == 'executor' and aid == 'wonder') or (unknown_side == 'inspector' and profile['roles'].get('review')):
+                    profile['family'] = None
+            with patch(__name__ + '._defaults', return_value=unknown):
+                unknown_inspector = evaluate(burn_pin)['roles']['project-coding']['inspector']
+            check('unknown ' + unknown_side + ' family fails closed',
+                  unknown_inspector['status'] == 'blocked' and unknown_inspector['reason'] == 'no_independent_inspector')
+        low_tier = _defaults()
+        for profile in low_tier['agent_profiles'].values():
+            if profile['roles'].get('review'):
+                profile['roles']['review'] = 3
+        with patch(__name__ + '._defaults', return_value=low_tier):
+            strict_tier = evaluate(burn_pin)['roles']['project-coding']['inspector']
+            relaxed_tier = evaluate(_merge(burn_pin, {'burn_guard': {'inspector_min_tier': 3}}))['roles']['project-coding']['inspector']
+        check('inspector tier policy is a hard gate, with explicit T3 opt-in',
+              strict_tier['status'] == 'blocked' and relaxed_tier['status'] == 'ready' and relaxed_tier['tier'] == 3)
+        for pool in ('gpt-pi', 'gpt-omp', 'kimi', 'claude'):
+            snap['pools'][pool]['state'] = 'COOLDOWN'
+        check('cooldown inspectors are never resurrected by focus exemption',
+              evaluate(burn_pin)['roles']['project-coding']['inspector']['status'] == 'blocked')
+        snap.clear()
+        snap.update(copy.deepcopy(original_snap))
+        for aid, profile in profiles.items():
+            if profile['roles'].get('review'):
+                rows.extend(run(aid, role='review', outcome='takeover', exit_class='ok') for _ in range(2))
+        check('degraded reviewers are not eligible independent inspectors',
+              evaluate(burn_pin)['roles']['project-coding']['inspector']['status'] == 'blocked')
+        rows.clear()
+        for aid, profile in profiles.items():
+            if profile['roles'].get('review'):
+                registry['agents'][aid]['default_thinking'] = 'max'
+        persist_registry()
+        check('sub-default-thinking reviewers cannot be independent inspectors',
+              evaluate(burn_pin)['roles']['project-coding']['inspector']['status'] == 'blocked')
+        registry.clear()
+        registry.update(copy.deepcopy(original_registry))
+        persist_registry()
+        focus = ('session', ['kimi'], now + 3600)
+        long_inspection = evaluate(_merge(base, {'role_overrides': {'project-coding': {
+            'pin': 'k3:high', 'specialty': 'long-context-synthesis'}}}))['roles']['project-coding']['inspector']
+        check('independent inspectors satisfy all selected specialty capabilities across focus',
+              long_inspection['status'] == 'ready' and profiles[long_inspection['agent_id']]['capabilities']['long_ctx_1m'])
+        focus = ('session', ['muse', 'claude'], now + 3600)
+        # Pin a registered Muse executor explicitly: with priced bad outcomes a T4
+        # Claude writer can win auto routing, which would make Claude the same family.
+        in_focus_insp = evaluate(_merge(base, {'role_overrides': {'project-coding': {'pin': 'wonder:high'}}}))['roles']['project-coding']['inspector']
+        check('in-focus independent inspector is preferred before crossing focus',
+              in_focus_insp['status'] == 'ready' and in_focus_insp['pool'] == 'claude'
+              and not in_focus_insp['focus_exemption_needed'] and in_focus_insp['cross_family'])
+        focus = ('global', ['muse'], now + 3600)
+        specialty_inspection = evaluate(_merge(base, {'burn_guard': {'inspector_min_tier': 3},
+            'role_overrides': {'project-coding': {
+                'pin': 'spark:high', 'specialty': 'frontend-ux'}}}))['roles']['project-coding']['inspector']
+        check('non-authority executors trigger inspection and eligible engineering authorities rank first',
+              'non_authority' in specialty_inspection['reasons'] and specialty_inspection['agent_id'] == 'sonnet')
+        focus = None
+        rows.append(run('opus', role='project-coding', mode='write'))
+        unfiltered_rev = evaluate(_merge(base, {'blind_spot_review': False,
+                                                'role_overrides': {'project-coding': {'pin': 'sol:high'}}}))['roles']['review']
+        check('review does not claim excluded_write_family when blind_spot_review is off',
+              unfiltered_rev['write_family'] == 'gpt'
+              and unfiltered_rev['write_family_source'] == 'planned_project_coding'
+              and unfiltered_rev['excluded_write_family'] is None)
+        planned = evaluate(_merge(base, {'blind_spot_review': True,
+                                       'role_overrides': {'project-coding': {'pin': 'sol:high'}}}))
+        check('planned project writer family takes precedence over a conflicting historical writer',
+              planned['latest_write_family'] == 'claude'
+              and planned['roles']['review']['write_family_source'] == 'planned_project_coding'
+              and planned['roles']['review']['excluded_write_family'] == 'gpt'
+              and blocked(planned, 'review', 'astra:high')['reason'] == 'same_family_review')
+        no_project = _defaults()
+        for profile in no_project['agent_profiles'].values():
+            profile['roles'].pop('project-coding', None)
+        with patch(__name__ + '._defaults', return_value=no_project):
+            historical = evaluate(_merge(base, {'blind_spot_review': True}))
+        check('review falls back to ledger provenance when no planned project writer is eligible',
+              historical['roles']['project-coding']['winner']['pair_id'] is None
+              and historical['roles']['review']['write_family_source'] == 'historical_ledger'
+              and historical['roles']['review']['excluded_write_family'] == 'claude'
+              and historical['roles']['project-coding']['inspector']['reason'] == 'no_executor')
+        rows.clear()
+        snap.clear()
+        snap.update(original_snap)
+        check('optional inspections do not inflate executor plan costs or emit economic warnings',
+              all(not r['inspector']['required'] and r['inspector']['status'] == 'optional'
+                  and r['inspector']['paired_total_ec'] == r['inspector']['executor_unsubsidized_ec']
+                  and r['inspector']['delta_ec'] is None and not r['inspector']['economic_warning']
+                  for r in evaluate()['roles'].values() if 'inspector' in r))
+        # Model upgrades must not inherit another model's failures or ratings.
+        original_astra_model = registry['agents']['astra']['model']
+        registry['agents']['astra']['model'] = 'openai-codex/gpt-6-astra'
+        persist_registry()
+        rows.extend(run('astra', role='review', model=' OpenAI-Codex / GPT-6-Astra ',
+                        exit_class='error', outcome='fail') for _ in range(2))
+        old_astra = candidate(evaluate(), 'review', 'astra:high')
+        registry['agents']['astra']['model'] = 'openai-codex/gpt-6.3-astra'
+        persist_registry()
+        upgraded_astra = candidate(evaluate(), 'review', 'astra:high')
+        check('upgrading a registered model isolates old failures, ratings and degradation',
+              old_astra['n'] == old_astra['rated_n'] == old_astra['hard_failure_count'] == 2 and old_astra['degraded']
+              and upgraded_astra['model_identity'] == 'openai-codex/gpt-6.3-astra'
+              and upgraded_astra['n'] == upgraded_astra['rated_n'] == upgraded_astra['hard_failure_count'] == 0
+              and not upgraded_astra['degraded'] and upgraded_astra['p_clean'] == candidate(result, 'review', 'astra:high')['p_clean'])
+        rows.extend([run('astra', role='audit', model=' OPENAI-CODEX / GPT-6.3-ASTRA ', exit_class='ok', outcome='clean'),
+                     run('astra', role='review', model='', exit_class='ok'),
+                     run('astra', role='review', exit_class='ok'),
+                     run('astra', role='review', model='other-provider/gpt-6.3-astra', exit_class='error')])
+        matching_astra = candidate(evaluate(), 'review', 'astra:high')
+        check('model evidence normalizes provider/case/whitespace while retaining model-less legacy rows',
+              matching_astra['n'] == 3 and matching_astra['rated_n'] == 1
+              and matching_astra['hard_failure_count'] == 0 and not matching_astra['degraded'])
+        registry['agents']['astra']['model'] = ''
+        persist_registry()
+        check('agents without a declared model retain all legacy evidence',
+              candidate(evaluate(), 'review', 'astra:high')['n'] == len(rows))
+        registry['agents']['astra']['model'] = original_astra_model
+        persist_registry()
+        rows.clear()
+
+        denied_ids = ['opus', 'k3', 'k3.1', 'k3.1-hs']
+        denied_policy = _merge(base, {'deny_agents': denied_ids, 'role_overrides': {
+            'project-coding': {'pin': 'sol:high', 'escalate_to': 'opus'},
+            'review': {'pin': 'opus:high', 'cooldown_fallback': 'k3:high'},
+            'scout': {'pin': 'haiku:high', 'cooldown_fallback': 'k3:high'}}})
+        denied_plan = evaluate(denied_policy)
+        check('deny_agents hard-gates every role and all escalation targets',
+              all(c['agent_id'] not in denied_ids and (c['escalate_to'] or '').split(':')[0] not in denied_ids
+                  for role in denied_plan['roles'].values() for c in role['candidates'])
+              and all(blocked(denied_plan, role, aid + ':high')['reason'] == 'denied'
+                      for role in ROLES for aid in denied_ids)
+              and candidate(denied_plan, 'project-coding', 'sol:high')['escalate_to_blocked'] == 'opus')
+        denied_pin = denied_plan['roles']['review']['winner']
+        snap['pools']['claude']['state'] = 'COOLDOWN'
+        denied_cooled = evaluate(denied_policy)
+        check('denied pins fail the hard gate even on cooldown, and denied cooldown fallbacks stay blocked',
+              denied_pin['source'] == 'pin_blocked_gate' and denied_pin['pinned_unavailable_reason'] == 'denied'
+              and denied_cooled['roles']['review']['winner']['source'] == 'pin_blocked_gate'
+              and denied_cooled['roles']['review']['winner']['pinned_unavailable_reason'] == 'denied'
+              and denied_cooled['roles']['scout']['winner']['source'] == 'pin_fallback_cooldown'
+              and denied_cooled['roles']['scout']['winner']['agent_id'] not in denied_ids)
+        snap['pools']['claude']['state'] = 'NORMAL'
+        focus = ('global', ['pi'], now + 3600)
+        denied_inspection = evaluate(denied_policy)['roles']['project-coding']['inspector']
+        check('denied inspectors cannot reenter through focus exemptions or neutral references',
+              denied_inspection['required'] and denied_inspection['status'] == 'blocked'
+              and denied_inspection['reason'] == 'no_independent_inspector'
+              and denied_inspection['reference']['status'] == 'blocked'
+              and all(c['agent_id'] not in denied_ids for role in evaluate(denied_policy, simulate_no_burn=True)['roles'].values()
+                      for c in role['candidates']))
+        focus = None
+
+        # Curated Antigravity candidates share an adapter but not pools/families.
+        for aid in sorted(agy_ids):
+            pool = 'agy-3p' if aid.startswith('agy-') else 'agy'
+            model = {'agy-opus': 'claude-opus-5-5', 'agy-sonnet': 'claude-sonnet-5-5'}.get(aid, 'gemini-4-' + aid)
+            registry['agents'][aid] = dict(route='agy', pool=pool, model=model,
+                                           thinking_levels=['high'], default_thinking='high')
+        persist_registry()
+        for pool in ('agy', 'agy-3p'):
+            snap['pools'][pool] = real_budget.classify_pool(dict(
+                pool=pool, conf='high', weekly_rem_pct=80, weekly_resets_at=now + 24 * 3600,
+                window_5h_rem_pct=80, window_5h_resets_at=now + 3600), now=now)
+            prices['pool_billing'][pool] = 'subscription'
+        agy_plan = evaluate()
+        check('all five agy models route with verified readonly and independent expiring subscription pools',
+              all(candidate(agy_plan, 'project-coding', aid + ':high')['adapter'] == 'agy'
+                  and candidate(agy_plan, 'project-coding', aid + ':high')['is_burn']
+                  and candidate(agy_plan, 'project-coding', aid + ':high')['billing_mode'] == 'subscription'
+                  and candidate(agy_plan, 'review', aid + ':high')['capabilities']['readonly_verified']
+                  and not candidate(agy_plan, 'review', aid + ':high')['is_burn'] for aid in agy_ids)
+              and candidate(agy_plan, 'project-coding', 'carbon:high')['pool'] == 'agy'
+              and candidate(agy_plan, 'project-coding', 'agy-opus:high')['pool'] == 'agy-3p')
+        agy_only_policy = _merge(base, {'deny_agents': list(profiles), 'role_overrides': {
+            'project-coding': {'pin': 'carbon:high'}}})
+        focus = ('session', ['agy'], now + 3600)
+        google_executor = evaluate(agy_only_policy)
+        google_inspector = google_executor['roles']['project-coding']['inspector']
+        check('agy Google executors can use a cross-focus Claude inspector from agy-3p',
+              google_executor['roles']['project-coding']['winner']['agent_id'] == 'carbon'
+              and blocked(google_executor, 'project-coding', 'agy-opus:high')['reason'] == 'focus_pool'
+              and google_inspector['status'] == 'ready' and google_inspector['agent_id'] == 'agy-opus'
+              and google_inspector['family'] == 'claude' and google_inspector['pool'] == 'agy-3p'
+              and google_inspector['cross_family'] and google_inspector['focus_exemption_needed'])
+        focus = ('session', ['agy-3p'], now + 3600)
+        claude_executor = evaluate(_merge(agy_only_policy, {'role_overrides': {'project-coding': {'pin': 'agy-opus:high'}}}))
+        claude_inspector = claude_executor['roles']['project-coding']['inspector']
+        check('agy-3p Claude executors can use cross-focus Google inspectors from agy',
+              claude_executor['roles']['project-coding']['winner']['agent_id'] == 'agy-opus'
+              and claude_inspector['status'] == 'ready' and claude_inspector['agent_id'] in ('carbon', 'neon')
+              and claude_inspector['family'] == 'google' and claude_inspector['pool'] == 'agy'
+              and claude_inspector['cross_family'] and claude_inspector['focus_exemption_needed'])
+        focus = ('session', ['agy'], now + 3600)
+        denied_agy_inspector = evaluate(_merge(agy_only_policy, {'deny_agents': list(profiles) + ['agy-opus']}))['roles']['project-coding']['inspector']
+        check('deny_agents remains a hard inspector gate across the agy pool boundary',
+              denied_agy_inspector['required'] and denied_agy_inspector['status'] == 'blocked'
+              and denied_agy_inspector['pair_id'] is None)
+        focus = None
+        registry.clear()
+        registry.update(copy.deepcopy(original_registry))
+        persist_registry()
+        snap.clear()
+        snap.update(copy.deepcopy(original_snap))
+        for pool in ('agy', 'agy-3p'):
+            prices['pool_billing'].pop(pool, None)
+
+        # Newly registered agents absent from profiles: bare-model inheritance
+        # (pi-neon -> neon) and dynamic fallback (deepseek-r2).
+        def _has_cand(res, role, pair):
+            return any(c['pair_id'] == pair for c in res['roles'][role]['candidates'])
+
+        def _gated_reasons(res, role, pair):
+            hit = next((c for c in res['roles'][role]['gated_out'] if c['pair_id'] == pair), None)
+            return list(hit['reasons']) if hit else []
+
+        def _cand_or_none(res, role, pair):
+            return next((c for c in res['roles'][role]['candidates'] if c['pair_id'] == pair), None)
+
+        _saved_registry_new = copy.deepcopy(registry)
+        _saved_snap_new = copy.deepcopy(snap)
+        for _donor, _model in (('neon', 'gemini-4-neon'), ('carbon', 'gemini-4-carbon'),
+                               ('hydrogen', 'gemini-4-hydrogen')):
+            registry['agents'][_donor] = dict(route='agy', pool='agy', model=_model,
+                                              thinking_levels=['high'], default_thinking='high', burn_weight=1.0)
+        snap['pools']['agy'] = dict(pool='agy', state='NORMAL')
+        prices['pool_billing']['agy'] = 'subscription'
+        registry['agents']['pi-neon'] = dict(route='pi', pool='pi-ultra', model='google-ai-ultra/gemini-4-neon',
+                                             thinking_levels=['low', 'high'], default_thinking='high', burn_weight=1.0)
+        registry['agents']['pi-carbon'] = dict(route='pi', pool='pi-ultra', model='google-ai-ultra/gemini-4-carbon',
+                                               thinking_levels=['low', 'high'], default_thinking='high', burn_weight=1.0)
+        registry['agents']['pi-hydrogen'] = dict(route='pi', pool='pi-ultra', model='google-ai-ultra/gemini-4-hydrogen',
+                                                 thinking_levels=['low', 'high'], default_thinking='high', burn_weight=1.0)
+        snap['pools']['pi-ultra'] = dict(pool='pi-ultra', state='NORMAL')
+        prices['pool_billing']['pi-ultra'] = 'subscription'
+        persist_registry()
+        _donor_before = copy.deepcopy(_defaults()['agent_profiles']['neon'])
+        _inherited = _resolve_agent_profile('pi-neon', registry['agents']['pi-neon'], registry['agents'],
+                                            _defaults()['agent_profiles'], 'pi',
+                                            getattr(reg, 'ADAPTER_CAPABILITIES', {}))
+        check('pi-neon inherits neon profile by exact bare model without copying authorities',
+              _inherited.get('family') == 'google' and _inherited.get('qw') == _donor_before.get('qw')
+              and _inherited.get('prior_api_eq_usd') == _donor_before.get('prior_api_eq_usd')
+              and _inherited.get('specialty_authorities') == []
+              and _inherited.get('roles') == _donor_before.get('roles')
+              and _defaults()['agent_profiles']['neon'] == _donor_before)
+        new_plan = evaluate()
+        check('pi-neon enters only donor roles (project-coding/review) with google family',
+              all(_has_cand(new_plan, role, 'pi-neon:high') for role in ('project-coding', 'review'))
+              and _gated_reasons(new_plan, 'scout', 'pi-neon:high') == ['tier']
+              and _cand_or_none(new_plan, 'project-coding', 'pi-neon:high') is not None
+              and _cand_or_none(new_plan, 'project-coding', 'pi-neon:high')['tier'] == 4
+              and _cand_or_none(new_plan, 'project-coding', 'pi-neon:high')['family'] == 'google'
+              and _cand_or_none(new_plan, 'project-coding', 'pi-neon:high')['capabilities']['write'] is True
+              and _cand_or_none(new_plan, 'review', 'pi-neon:high')['capabilities']['readonly_verified'] is True)
+        with patch.dict(snap['pools']['agy'], {'state': 'COOLDOWN', 'cooldown_until': now + 7200,
+                                               'reset_credits_count': 1}), \
+                patch.dict(snap['pools']['pi-ultra'], {'state': 'EXPIRING_SURPLUS', 'reset_credits_count': 2}):
+            pi_priced = evaluate(_merge(base, {'pool_economics': {
+                'agy': {'monthly_usd': 30}, 'pi-ultra': {'billing_parent': 'agy'}}}))
+        pi_candidate = candidate(pi_priced, 'project-coding', 'pi-neon:high')
+        check('explicitly bundled pi-ultra inherits agy pricing while retaining independent burn quota and reset credits',
+              pi_candidate['pricing_source'] == 'subscription_plan' and pi_candidate['is_burn']
+              and pi_candidate['lambda_pool'] < 1
+              and blocked(pi_priced, 'project-coding', 'neon:high')['reason'] == 'cooldown'
+              and pi_priced['economics']['pools']['pi-ultra']['sub_rate'] == 0.2
+              and pi_priced['economics']['pools']['pi-ultra']['live_reset_credits'] == 2
+              and pi_priced['economics']['pools']['agy']['live_reset_credits'] == 1)
+        check('pi-carbon and pi-hydrogen also inherit by bare model',
+              _has_cand(new_plan, 'project-coding', 'pi-carbon:high')
+              and _has_cand(new_plan, 'scout', 'pi-hydrogen:high')
+              and _cand_or_none(new_plan, 'project-coding', 'pi-carbon:high')['family'] == 'google')
+        _pi_hyd_prof = _resolve_agent_profile('pi-hydrogen', registry['agents']['pi-hydrogen'], registry['agents'],
+                                              _defaults()['agent_profiles'], 'pi',
+                                              getattr(reg, 'ADAPTER_CAPABILITIES', {}))
+        check('pi-hydrogen remaps donor escalate_to targets to same-route peers when registered, leaving unmatched targets unchanged',
+              _pi_hyd_prof.get('specialty_authorities') == []
+              and _pi_hyd_prof.get('escalate_to', {}).get('scout') == 'pi-neon'
+              and _pi_hyd_prof.get('escalate_to', {}).get('project-coding') == 'pi-carbon'
+              and _pi_hyd_prof.get('escalate_to', {}).get('default') == 'pi-carbon'
+              and _pi_hyd_prof.get('escalate_to', {}).get('review') == 'astra'
+              and candidate(new_plan, 'project-coding', 'pi-hydrogen:high')['escalate_to'] == 'pi-carbon'
+              and candidate(new_plan, 'scout', 'pi-hydrogen:high')['escalate_to_blocked'] == 'pi-neon')
+        _patched_defaults = copy.deepcopy(_defaults())
+        _patched_defaults['agent_profiles']['hydrogen']['escalate_to'] = {'project-coding': None, 'default': 'carbon'}
+        with patch(__name__ + '._defaults', return_value=_patched_defaults):
+            _default_esc_plan = evaluate(_merge(base, {
+                'custom_roles': {'triage': {'label': 'Triage', 'mode': 'read-only', 'min_tier': 2,
+                                            'deadline_s': 120, 'inherit_from': 'project-coding'}},
+            }), only_roles=['triage'])
+        check('dict escalate_to falls back to default key when role and inherit_from have no entry',
+              candidate(_default_esc_plan, 'triage', 'hydrogen:high')['escalate_to'] == 'carbon')
+        _exact_defaults = copy.deepcopy(_defaults())
+        _exact_defaults['agent_profiles']['hydrogen']['escalate_to'] = {'project-coding': 'carbon:xhigh', 'default': 'carbon'}
+        _exact_prof = _resolve_agent_profile('pi-hydrogen', registry['agents']['pi-hydrogen'], registry['agents'],
+                                             _exact_defaults['agent_profiles'], 'pi',
+                                             getattr(reg, 'ADAPTER_CAPABILITIES', {}))
+        with patch(__name__ + '._defaults', return_value=_exact_defaults):
+            _exact_plan = evaluate()
+        check('same-route escalation remapping preserves :<effort> and blocks rather than downgrading when peer lacks that effort',
+              _exact_prof.get('escalate_to', {}).get('project-coding') == 'pi-carbon:xhigh'
+              and candidate(_exact_plan, 'project-coding', 'pi-hydrogen:high')['escalate_to_blocked'] == 'pi-carbon:xhigh'
+              and candidate(_exact_plan, 'project-coding', 'pi-hydrogen:high')['escalate_to'] != 'pi-carbon')
+        _saved_agents_exact = copy.deepcopy(registry['agents'])
+        _exact_2_defaults = copy.deepcopy(_defaults())
+        _exact_2_defaults['agent_profiles']['pi-hydrogen'] = copy.deepcopy(_exact_prof)
+        _exact_2_defaults['agent_profiles']['pi-carbon'] = copy.deepcopy(
+            _resolve_agent_profile('pi-carbon', _saved_agents_exact['pi-carbon'], _saved_agents_exact,
+                                   _defaults()['agent_profiles'], 'pi', getattr(reg, 'ADAPTER_CAPABILITIES', {})))
+        try:
+            registry['agents'] = {k: copy.deepcopy(_saved_agents_exact[k]) for k in ('pi-hydrogen', 'pi-carbon')}
+            persist_registry()
+            with patch(__name__ + '._defaults', return_value=_exact_2_defaults):
+                _exact_2_plan = evaluate(only_roles=['project-coding'])
+            _exact_2_cand = candidate(_exact_2_plan, 'project-coding', 'pi-hydrogen:high')
+            check('2-agent restricted registry does not downgrade blocked pi-carbon:xhigh to bare pi-carbon',
+                  _exact_2_cand['escalate_to_blocked'] == 'pi-carbon:xhigh'
+                  and _exact_2_cand['escalate_to'] is None
+                  and _exact_2_cand['escalate_to_available'] is False)
+        finally:
+            registry['agents'] = _saved_agents_exact
+            persist_registry()
+        registry['agents'].pop('pi-carbon', None)
+        _pi_hyd_no_carbon = _resolve_agent_profile('pi-hydrogen', registry['agents']['pi-hydrogen'], registry['agents'],
+                                                   _defaults()['agent_profiles'], 'pi',
+                                                   getattr(reg, 'ADAPTER_CAPABILITIES', {}))
+        check('pi-hydrogen keeps original escalate_to target when same-route peer is absent',
+              _pi_hyd_no_carbon.get('escalate_to', {}).get('project-coding') == 'carbon'
+              and _pi_hyd_no_carbon.get('escalate_to', {}).get('default') == 'carbon'
+              and _pi_hyd_no_carbon.get('escalate_to', {}).get('scout') == 'pi-neon')
+        registry['agents'].pop('pi-hydrogen', None)
+        # Astra P1: donor capability inheritance must never bypass adapter no_tools_ok=False.
+        _saved_agents_notool = copy.deepcopy(registry['agents'])
+        try:
+            registry['agents']['sol']['model'] = 'openai-codex/gpt-6.1-sol'
+            registry['agents']['codex-sol-donor'] = dict(
+                route='codex', pool='codex', model='openai-codex/gpt-6.1-sol',
+                thinking_levels=['high'], default_thinking='high', burn_weight=1.0)
+            registry['agents']['codex-sol-t3'] = dict(
+                route='codex', pool='codex', model='openai-codex/gpt-6.1-sol',
+                thinking_levels=['high'], default_thinking='high', burn_weight=1.0)
+            persist_registry()
+            _donor_notool_prof = _resolve_agent_profile(
+                'codex-sol-donor', registry['agents']['codex-sol-donor'], registry['agents'],
+                _defaults()['agent_profiles'], 'codex', getattr(reg, 'ADAPTER_CAPABILITIES', {}))
+            _donor_notool_defaults = copy.deepcopy(_defaults())
+            _donor_notool_defaults['agent_profiles']['codex-sol-t3'] = dict(
+                copy.deepcopy(_donor_notool_prof), roles=dict(_donor_notool_prof['roles'], advisor=3))
+            with patch(__name__ + '._defaults', return_value=_donor_notool_defaults):
+                _donor_notool_t3_plan = evaluate(only_roles=['advisor', 'review'])
+            _donor_notool_plan = evaluate(only_roles=['advisor', 'review'])
+            check('Astra P1: codex donor-inheriting agent has adapter no_tools_ok=False in profile and candidates',
+                  _donor_notool_prof['capabilities']['no_tools_ok'] is False
+                  and _donor_notool_prof['roles'].get('advisor', 0) >= 3
+                  and _donor_notool_plan['roles']['advisor']['gated_out'])
+            check('Astra P1: T3 codex agent inheriting curated pi donor is still blocked from advisor by cap:no_tools_ok',
+                  blocked(_donor_notool_t3_plan, 'advisor', 'codex-sol-t3:high').get('reason') == 'cap:no_tools_ok'
+                  and blocked(_donor_notool_plan, 'advisor', 'codex-sol-donor:high').get('reason') == 'cap:no_tools_ok')
+            # Explicit profile no_tools_ok=False must survive even on an adapter allowing True.
+            _explicit_notool_defaults = copy.deepcopy(_defaults())
+            _explicit_notool_defaults['agent_profiles']['pi-neon'] = dict(
+                copy.deepcopy(_explicit_notool_defaults['agent_profiles']['neon']),
+                roles={'advisor': 4}, capabilities=dict(
+                    _explicit_notool_defaults['agent_profiles']['neon']['capabilities'], no_tools_ok=False))
+            with patch(__name__ + '._defaults', return_value=_explicit_notool_defaults):
+                _explicit_notool_plan = evaluate(only_roles=['advisor'])
+            check('explicit profile no_tools_ok=False is preserved when pi adapter allows no_tools_ok',
+                  _cand_or_none(_explicit_notool_plan, 'advisor', 'pi-neon:high') is None
+                  and blocked(_explicit_notool_plan, 'advisor', 'pi-neon:high').get('reason') == 'cap:no_tools_ok')
+        finally:
+            registry['agents'] = _saved_agents_notool
+            persist_registry()
+        # pi-neon as quota fallback when claude/muse cooled: cool every other pool.
+        def _cool_except(_keep):
+            _all = {a.get('pool', '') for a in registry['agents'].values()} | set(snap['pools'])
+            for _pool in _all:
+                if not _pool or _pool == _keep:
+                    continue
+                snap['pools'][_pool] = dict(snap['pools'].get(_pool, {'pool': _pool}),
+                                            state='COOLDOWN', cooldown_until=now + 7200)
+
+        _cool_except('pi-ultra')
+        focus = None
+        _fb_pi = pick_quota_fallback(budget, reg, failed_agent='sonnet', failed_pool='claude',
+                                     mode='read-only', role='review', now=now)
+        check('pick_quota_fallback selects pi-neon when claude/muse are in cooldown',
+              _fb_pi.get('ok') is True and _fb_pi.get('agent_id') == 'pi-neon' and _fb_pi.get('pool') == 'pi-ultra')
+        snap.clear()
+        snap.update(copy.deepcopy(_saved_snap_new))
+        snap['pools']['pi-ultra'] = dict(pool='pi-ultra', state='NORMAL')
+        _fb_pi_trigger = pick_quota_fallback(budget, reg, failed_agent='pi-neon', failed_pool='pi-ultra',
+                                             mode='write', role='project-coding', now=now)
+        check('pick_quota_fallback triggered by pi-neon quota hit picks another healthy pool',
+              _fb_pi_trigger.get('ok') is True and _fb_pi_trigger.get('agent_id') != 'pi-neon'
+              and _fb_pi_trigger.get('pool') != 'pi-ultra')
+        # Brand-new model with no donor profile.
+        registry['agents']['deepseek-r2'] = dict(route='pi', pool='deepseek', model='deepseek/deepseek-r2',
+                                                 thinking_levels=['low', 'high'], default_thinking='high', burn_weight=1.0)
+        snap['pools']['deepseek'] = dict(pool='deepseek', state='NORMAL')
+        prices['pool_billing']['deepseek'] = 'subscription'
+        persist_registry()
+        _dyn = _resolve_agent_profile('deepseek-r2', registry['agents']['deepseek-r2'], registry['agents'],
+                                      _defaults()['agent_profiles'], 'pi',
+                                      getattr(reg, 'ADAPTER_CAPABILITIES', {}))
+        check('deepseek-r2 gets a dynamic default profile',
+              _dyn.get('family') == 'deepseek' and _dyn.get('prior_api_eq_usd') == 0.25 and _dyn.get('qw') == 1.0
+              and _dyn.get('prior_dur_s') == 45.0 and _dyn.get('capabilities', {}).get('write') is True
+              and _dyn.get('roles', {}).get('scout') == 2 and _dyn.get('roles', {}).get('project-coding') == 2)
+        dyn_plan = evaluate()
+        check('deepseek-r2 enters scout, fast-task and project-coding candidates',
+              all(_has_cand(dyn_plan, role, 'deepseek-r2:high') for role in ('scout', 'fast-task', 'project-coding'))
+              and _cand_or_none(dyn_plan, 'scout', 'deepseek-r2:high')['family'] == 'deepseek'
+              and _cand_or_none(dyn_plan, 'scout', 'deepseek-r2:high')['tier'] == 2)
+        _cool_except('deepseek')
+        _fb_ds_serve = pick_quota_fallback(budget, reg, failed_agent='sonnet', failed_pool='claude',
+                                           mode='write', role='project-coding', now=now)
+        check('deepseek-r2 can serve as quota fallback',
+              _fb_ds_serve.get('ok') is True and _fb_ds_serve.get('agent_id') == 'deepseek-r2')
+        snap.clear()
+        snap.update(copy.deepcopy(_saved_snap_new))
+        snap['pools']['pi-ultra'] = dict(pool='pi-ultra', state='NORMAL')
+        snap['pools']['deepseek'] = dict(pool='deepseek', state='NORMAL')
+        _fb_ds_trigger = pick_quota_fallback(budget, reg, failed_agent='deepseek-r2', failed_pool='deepseek',
+                                             mode='write', role='project-coding', now=now)
+        check('deepseek-r2 quota hit triggers fallback to another healthy pool',
+              _fb_ds_trigger.get('ok') is True and _fb_ds_trigger.get('agent_id') != 'deepseek-r2'
+              and _fb_ds_trigger.get('pool') != 'deepseek')
+        # Unrelated vendor/foo-opus must NOT inherit Opus T4/authorities (exact match only)
+        _unrel = _resolve_agent_profile('vendor-foo', {'model': 'vendor/foo-opus', 'burn_weight': 2.0},
+                                        registry['agents'], _defaults()['agent_profiles'], 'pi',
+                                        getattr(reg, 'ADAPTER_CAPABILITIES', {}))
+        check('vendor/foo-opus does NOT inherit Opus T4 or authorities; fallback stays neutral coding T2',
+              _unrel.get('specialty_authorities') == [] and _unrel.get('roles') == AUTO_BASELINE_ROLES
+              and _unrel.get('roles', {}).get('project-coding') == 2)
+        # Gray-test / channel / deployment variants inherit the base model profile
+        # by stem (Priority 1), then -full fallback (Priority 2), never across
+        # capability-changing suffixes or over an exact/explicit match.
+        _saved_wonder_model = registry['agents']['wonder'].get('model')
+        registry['agents']['wonder']['model'] = 'muse-wonder-1.0'
+        try:
+            registry['agents']['muse-wonder-1-0-contributor'] = dict(
+                route='muse', pool='muse', model='muse-wonder-1.0-contributor',
+                thinking_levels=['low', 'high'], default_thinking='high', burn_weight=1.0)
+            registry['agents']['muse-wonder-full-1-0-contributor'] = dict(
+                route='muse', pool='muse', model='muse-wonder-full-1.0-contributor',
+                thinking_levels=['low', 'high'], default_thinking='high', burn_weight=1.0)
+            registry['agents']['hydrogen-tiered-high'] = dict(
+                route='agy', pool='agy', model='gemini-4-hydrogen-tiered-high',
+                thinking_levels=['low', 'high'], default_thinking='high', burn_weight=1.0)
+            persist_registry()
+            _contrib_prof = _resolve_agent_profile(
+                'muse-wonder-1-0-contributor', registry['agents']['muse-wonder-1-0-contributor'],
+                registry['agents'], _defaults()['agent_profiles'], 'muse',
+                getattr(reg, 'ADAPTER_CAPABILITIES', {}))
+            _contrib_cand = _cand_or_none(evaluate(only_roles=['project-coding']),
+                                           'project-coding', 'muse-wonder-1-0-contributor:high')
+            check('muse-wonder-1.0-contributor inherits wonder profile (project-coding T3, not hardcoded T2)',
+                  _contrib_prof.get('family') == 'muse'
+                  and _contrib_prof.get('roles', {}).get('project-coding') == 3
+                  and _contrib_prof.get('specialty_authorities') == []
+                  and _contrib_cand is not None and _contrib_cand['tier'] == 3)
+            _full_contrib_prof = _resolve_agent_profile(
+                'muse-wonder-full-1-0-contributor', registry['agents']['muse-wonder-full-1-0-contributor'],
+                registry['agents'], _defaults()['agent_profiles'], 'muse',
+                getattr(reg, 'ADAPTER_CAPABILITIES', {}))
+            _full_contrib_cand = _cand_or_none(evaluate(only_roles=['project-coding']),
+                                               'project-coding', 'muse-wonder-full-1-0-contributor:high')
+            check('muse-wonder-full-1.0-contributor inherits wonder profile via Priority-2 -full fallback',
+                  _full_contrib_prof.get('family') == 'muse'
+                  and _full_contrib_prof.get('roles', {}).get('project-coding') == 3
+                  and _full_contrib_cand is not None and _full_contrib_cand['tier'] == 3)
+            _full_donor_profiles = copy.deepcopy(_defaults()['agent_profiles'])
+            _full_donor_profiles['wonder-full'] = dict(_full_donor_profiles['wonder'], qw=1.9)
+            _full_p1_prof = _resolve_agent_profile(
+                'muse-wonder-full-1-0-contributor', registry['agents']['muse-wonder-full-1-0-contributor'],
+                dict(registry['agents'], **{
+                    'wonder-full': dict(route='muse', pool='muse', model='muse-wonder-full-1.0',
+                                        thinking_levels=['low', 'high'], default_thinking='high')}),
+                _full_donor_profiles, 'muse', getattr(reg, 'ADAPTER_CAPABILITIES', {}))
+            check('explicit muse-wonder-full-1.0 donor wins Priority-1 stem match over Priority-2 -full fallback',
+                  _full_p1_prof.get('qw') == 1.9)
+            _hyd_tiered_prof = _resolve_agent_profile(
+                'hydrogen-tiered-high', registry['agents']['hydrogen-tiered-high'],
+                registry['agents'], _defaults()['agent_profiles'], 'agy',
+                getattr(reg, 'ADAPTER_CAPABILITIES', {}))
+            _hyd_tiered_cand = _cand_or_none(evaluate(only_roles=['project-coding']),
+                                             'project-coding', 'hydrogen-tiered-high:high')
+            check('gemini-4-hydrogen-tiered-high inherits hydrogen profile (project-coding T3, not hardcoded T2)',
+                  _hyd_tiered_prof.get('family') == 'google'
+                  and _hyd_tiered_prof.get('roles', {}).get('project-coding') == 3
+                  and _hyd_tiered_cand is not None and _hyd_tiered_cand['tier'] == 3)
+            _cap_agents = {
+                'gpt6': {'route': 'pi', 'model': 'gpt-6'},
+                'gpt6-mini': {'route': 'pi', 'model': 'gpt-6-mini'},
+                'gem4': {'route': 'agy', 'model': 'gemini-4'},
+                'gem4-flash': {'route': 'agy', 'model': 'gemini-4-flash'},
+            }
+            _cap_profiles = {
+                'gpt6': {'roles': {'project-coding': 4}, 'family': 'gpt'},
+                'gem4': {'roles': {'project-coding': 4}, 'family': 'google'},
+            }
+            _mini_prof = _resolve_agent_profile('gpt6-mini', _cap_agents['gpt6-mini'], _cap_agents,
+                                                _cap_profiles, 'pi', {})
+            _flash_prof = _resolve_agent_profile('gem4-flash', _cap_agents['gem4-flash'], _cap_agents,
+                                                 _cap_profiles, 'agy', {})
+            _exact_prof = _resolve_agent_profile(
+                'new-contrib', {'route': 'muse', 'model': 'muse-wonder-1.0-contributor'},
+                {'wonder': {'route': 'muse', 'model': 'muse-wonder-1.0'},
+                 'wonder-contrib': {'route': 'muse', 'model': 'muse-wonder-1.0-contributor'}},
+                {'wonder': {'roles': {'project-coding': 3}, 'family': 'muse'},
+                 'wonder-contrib': {'roles': {'project-coding': 4}, 'family': 'muse'}}, 'muse', {})
+            check('capability-different variants (mini/flash) never inherit base model profiles',
+                  _mini_prof.get('roles', {}).get('project-coding') == 2
+                  and _flash_prof.get('roles', {}).get('project-coding') == 2)
+            check('exact bare-model donor (Priority 0) wins over stem donor (Priority 1)',
+                  _exact_prof.get('roles', {}).get('project-coding') == 4)
+        finally:
+            registry['agents'].pop('muse-wonder-1-0-contributor', None)
+            registry['agents'].pop('muse-wonder-full-1-0-contributor', None)
+            registry['agents'].pop('hydrogen-tiered-high', None)
+            if _saved_wonder_model is None:
+                registry['agents']['wonder'].pop('model', None)
+            else:
+                registry['agents']['wonder']['model'] = _saved_wonder_model
+            persist_registry()
+        check('pi-neon gets family google matching defaults/routing.json',
+              _inherited.get('family') == 'google')
+        # Cache-backed 6-pool focus: False inside, True only when ALL 6 cooled
+        _six = ['claude', 'kimi', 'muse', 'grok', 'pi', 'omp']
+        _six_pools = ['claude', 'kimi', 'muse', 'grok', 'gpt-pi', 'gpt-omp']
+        for _p in _six_pools:
+            snap['pools'][_p] = dict(pool=_p, state='COOLDOWN', cooldown_until=now + 7200, fetched_at=now - 5)
+        snap['pools']['kimi'] = dict(pool='kimi', state='NORMAL', fetched_at=now - 5)
+        focus = ('global', _six, now + 3600)
+        _six_partial = evaluate()
+        snap['pools']['kimi'] = dict(pool='kimi', state='COOLDOWN', cooldown_until=now + 7200, fetched_at=now - 5)
+        _six_all = evaluate()
+        check('6-pool focus: focus_relaxed=False inside, True only when ALL 6 cooled',
+              _six_partial['roles']['scout']['focus_pool_exhausted'] is False
+              and _six_partial['roles']['scout']['winner'].get('pool') == 'kimi'
+              and _six_all['roles']['scout']['focus_pool_exhausted'] is True
+              and _six_all['roles']['scout']['winner'].get('pool') in ('pi-ultra', 'deepseek', 'agy'))
+        focus = None
+        snap.clear()
+        snap.update(copy.deepcopy(_saved_snap_new))
+        snap['pools']['pi-ultra'] = dict(pool='pi-ultra', state='NORMAL')
+        snap['pools']['deepseek'] = dict(pool='deepseek', state='NORMAL')
+        # Explicit profiles remain untouched, including write:false / low tiers.
+        _explicit = {'roles': {'scout': 1}, 'family': 'claude', 'qw': 0.3, 'prior_api_eq_usd': 0.08,
+                     'prior_dur_s': 35, 'capabilities': {'write': False}, 'specialty_authorities': []}
+        _explicit_map = {'haiku': _explicit}
+        check('existing explicit profiles remain 100% untouched by the resolver',
+              _resolve_agent_profile('haiku', {'model': 'haiku'}, {'haiku': {'model': 'haiku'}},
+                                     _explicit_map, 'pi', getattr(reg, 'ADAPTER_CAPABILITIES', {})) is _explicit
+              and _explicit['capabilities']['write'] is False and _explicit['roles']['scout'] == 1
+              and blocked(new_plan, 'review', 'haiku:high')['reason'] == 'tier')
+        registry.clear()
+        registry.update(copy.deepcopy(_saved_registry_new))
+        persist_registry()
+        snap.clear()
+        snap.update(copy.deepcopy(_saved_snap_new))
+        for _pool in ('pi-ultra', 'deepseek', 'agy'):
+            prices['pool_billing'].pop(_pool, None)
+        focus = None
+
+        # Exercise the ±15% soft band with exact controlled scores (including
+        # negative trial-credit totals), while retaining all real eligibility gates.
+        score_candidates = _score_candidates
+
+        def preferred_view(best_ec, preferred_ec, patch_value=None):
+            def controlled_score(candidates, role, *args, **kwargs):
+                score_candidates(candidates, role, *args, **kwargs)
+                if role == 'scout':
+                    for item in candidates:
+                        item['ec']['rank_total'] = (best_ec if item['pair_id'] == 'haiku:high' else
+                                                    preferred_ec if item['pair_id'] == 'sonnet:high' else 100)
+            policy = _merge(base, {'prefer_agents': ['sonnet']})
+            policy = _merge(policy, patch_value or {})
+            with patch(__name__ + '._score_candidates', side_effect=controlled_score):
+                return evaluate(policy, only_roles=['scout'])['roles']['scout']
+
+        for best_ec, inside, outside in ((1.0, 1.15, 1.151), (-1.0, -0.85, -0.849)):
+            accepted, refused = preferred_view(best_ec, inside), preferred_view(best_ec, outside)
+            check(f'prefer_agents includes the +15% boundary but refuses worse EC (best={best_ec})',
+                  accepted['winner']['pair_id'] == 'sonnet:high' and accepted['winner']['prefer_applied']
+                  and refused['winner']['pair_id'] == 'haiku:high' and not refused['prefer_applied'])
+        ordered = preferred_view(1, 1.1, {'prefer_agents': ['sonnet', 'haiku']})
+        reversed_order = preferred_view(1, 1.1, {'prefer_agents': ['haiku', 'sonnet']})
+        better = preferred_view(1, 0.8)
+        check('prefer_agents honors list order within the band without penalizing a cheaper preferred agent',
+              ordered['preferred_agent'] == 'sonnet' and reversed_order['preferred_agent'] == 'haiku'
+              and better['winner']['agent_id'] == 'sonnet' and not better['prefer_applied'])
+        denied_preferred = preferred_view(1, 1.1, {'deny_agents': ['sonnet']})
+        with patch.dict(snap['pools']['claude'], {'state': 'COOLDOWN'}):
+            cooled_preferred = preferred_view(1, 1.1)
+        check('prefer_agents never resurrects denied or cooldown agents',
+              denied_preferred['winner']['agent_id'] != 'sonnet'
+              and cooled_preferred['winner']['agent_id'] != 'sonnet')
+        pinned_preferred = preferred_view(1, 1.1, {'role_overrides': {'scout': {'pin': 'haiku:high'}}})
+        check('explicit guided pins take precedence over soft preferences',
+              pinned_preferred['winner']['source'] == 'pin'
+              and pinned_preferred['winner']['pair_id'] == 'haiku:high'
+              and not pinned_preferred['winner']['prefer_applied'])
+        authority_preferred = evaluate(_merge(base, {'prefer_agents': ['sol'],
+            'role_overrides': {'advisor': {'specialty': 'ui-design'}}}), only_roles=['advisor'])['roles']['advisor']
+        check('prefer_agents cannot bypass specialty authority priority',
+              authority_preferred['winner']['authority_match'] and authority_preferred['winner']['agent_id'] == 'opus')
+
+        def tree_fingerprint():
+            return {os.path.relpath(os.path.join(root, name), td):
+                    (os.stat(os.path.join(root, name)).st_mtime_ns, open(os.path.join(root, name), 'rb').read())
+                    for root, _, names in os.walk(td) for name in names}
+
+        before_plan = tree_fingerprint()
+        plans = {rid: plan_for_role(budget, reg, rid, now=now) for rid in ROLES}
+        plan_keys = {'ok', 'role', 'specialty', 'mode', 'complexity_tier', 'status', 'executor', 'agent_id', 'thinking', 'pool',
+                     'inspector', 'inspection_required', 'focus_exemption_needed', 'recommended_checkin_s',
+                     'hard_timeout_s', 'suggested_cmd', 'reasons', 'explore_candidate'}
+        check('plan_for_role projects every built-in role into the strict finite JSON execution contract',
+              all(set(plan) == plan_keys and plan['ok'] and plan['status'] == 'ready'
+                  and plan['executor'] == plan['agent_id'] + ':' + plan['thinking']
+                  and plan['mode'] == ROLES[rid]['mode'] and bool(json.dumps(plan, allow_nan=False))
+                  for rid, plan in plans.items()))
+        check('plan_for_role canonicalizes every legacy action alias',
+              all(plan_for_role(budget, reg, alias, now=now) == plans[rid] for alias, rid in ROLE_ALIASES.items()))
+        clean_runs = budget.load_runs()
+        malformed_runs = [dict({'ts': now, 'agent_id': 'sol', 'thinking': 'high', 'role': 'scout', 'specialty': ''},
+                              **{dimension: []})
+                          for dimension in ('agent_id', 'thinking', 'role', 'specialty')]
+        with patch.object(budget, 'load_runs', return_value=clean_runs + malformed_runs):
+            malformed_plan = plan_for_role(budget, reg, 'scout', now=now)
+        check('routing skips malformed ledger dimension rows without changing the selected plan',
+              malformed_plan == plans['scout'])
+        advisor_plan = plan_for_role(budget, reg, 'advisor', specialty='ui-design', now=now)
+        check('plan specialty override selects authority without persisting policy',
+              advisor_plan['specialty'] == 'ui-design' and advisor_plan['agent_id'] == 'opus'
+              and tree_fingerprint() == before_plan)
+        frontend_advisor = evaluate(_merge(base, {'role_overrides': {
+            'advisor': {'specialty': 'frontend-ux'}}}))['roles']['advisor']
+        check('frontend advisor falls back when its authorities lack advisor roles',
+              frontend_advisor['specialty_fallback'] and not frontend_advisor['authority_available']
+              and frontend_advisor['auto_winner'] == frontend_advisor['unconstrained_winner'])
+        check('plan command preserves role, agent, thinking, mode, dynamic timeout and write-session template',
+              all((lambda argv: argv[:3] == ['aw', plan['agent_id'], '<label>']
+                   and argv[argv.index('--role') + 1] == rid
+                   and argv[argv.index('-t') + 1:argv.index('-t') + 3]
+                       == [str(plan['hard_timeout_s']), '--dynamic-timeout']
+                   and ('--write' if plan['mode'] == 'write' else '--read-only') in argv
+                   and ('-s' in argv) == (plan['mode'] == 'write') and argv[-2:] == ['--', '<prompt>']
+                   and (not plan['thinking'] or argv[argv.index('--thinking') + 1] == plan['thinking']))
+                  (shlex.split(plan['suggested_cmd'])) for rid, plan in plans.items()))
+        for rid, plan in plans.items():
+            selected = evaluate(only_roles=[rid])['roles'][rid]
+            winner = selected['winner']
+            tier = fleet_metrics.derive_complexity_tier(selected, role=rid, specialty=selected['selected_specialty'])
+            expected_checkin = min(300, max(60, winner['recommended_timeout_s']))
+            expected_hard = max(expected_checkin * 2, 180,
+                                math.ceil(_tail_quantile(winner['duration_model'], 0.015)))
+            expected_hard = min(1800, max(600, expected_hard)) if tier == 'L4' else min(1200, expected_hard)
+            check(f'plan timeouts use clamped check-in and 1.5% predictive survival tail for {rid}',
+                  plan['complexity_tier'] == tier and plan['recommended_checkin_s'] == expected_checkin
+                  and plan['hard_timeout_s'] == expected_hard)
+        projected = evaluate(only_roles=['scout'])
+        for recommendation, model, expected in ((None, {}, (90, 180)), (1, {'a': 7, 'b': 1}, (60, 180)),
+                                                 (3600, {'a': 7, 'b': 50000}, (300, 1200))):
+            projection = copy.deepcopy(projected)
+            projection['roles']['scout']['winner'].update(recommended_timeout_s=recommendation, duration_model=model)
+            with patch(__name__ + '.evaluate_routing', return_value=projection):
+                bounded = plan_for_role(budget, reg, 'scout', now=now)
+            check(f'plan timeout fallback/bounds handle recommendation={recommendation}',
+                  (bounded['recommended_checkin_s'], bounded['hard_timeout_s']) == expected)
+        for recommendation, model, expected in ((None, {}, (90, 600)),
+                                                 (3600, {'a': 7, 'b': 50000}, (300, 1800))):
+            projection = copy.deepcopy(projected)
+            projection['roles']['scout']['min_tier'] = 4
+            projection['roles']['scout']['winner'].update(recommended_timeout_s=recommendation, duration_model=model)
+            with patch(__name__ + '.evaluate_routing', return_value=projection):
+                l4_plan = plan_for_role(budget, reg, 'scout', now=now)
+            check(f'L4 plan uses 600s floor and 1800s ceiling for recommendation={recommendation}',
+                  l4_plan['complexity_tier'] == 'L4'
+                  and (l4_plan['recommended_checkin_s'], l4_plan['hard_timeout_s']) == expected
+                  and shlex.split(l4_plan['suggested_cmd'])[-3:] == ['--dynamic-timeout', '--', '<prompt>'])
+        focus = ('session', ['muse'], now + 3600)
+        focus_plan = plan_for_role(budget, reg, 'project-coding', conv_id='plan-session', now=now)
+        simulated_plan = plan_for_role(budget, reg, 'project-coding', simulate_no_burn=True, now=now)
+        check('plan forwards conversation focus, mandatory inspector and cross-focus exemption; no-burn stays neutral',
+              focus_plan['inspection_required'] and focus_plan['inspector']['status'] == 'ready'
+              and focus_plan['focus_exemption_needed'] and focus_plan['status'] == 'ready'
+              and not simulated_plan['inspection_required']
+              and ('budget', {'now': now, 'conv_id': 'plan-session'}) in calls)
+        with patch.object(reg, 'load_registry', return_value=dict(registry, agents={
+                aid: agent for aid, agent in registry['agents'].items() if profiles[aid]['family'] == 'muse'})):
+            blocked_plan = plan_for_role(budget, reg, 'project-coding', now=now)
+        check('plan fails closed when mandatory independent inspection is unavailable',
+              blocked_plan['status'] == 'blocked' and blocked_plan['inspection_required']
+              and blocked_plan['suggested_cmd'] is None and 'no_independent_inspector' in blocked_plan['reasons'])
+        focus = ('session', ['unavailable-pool'], now + 3600)
+        no_executor = plan_for_role(budget, reg, 'scout', now=now)
+        focus = None
+        check('plan reports a blocked executor without inventing an agent or command',
+              no_executor['status'] == 'blocked' and no_executor['executor'] is None
+              and no_executor['agent_id'] is None and no_executor['suggested_cmd'] is None
+              and 'no_eligible_executor' in no_executor['reasons'])
+        check('all built-in, specialized, simulated and blocked plans are read-pure', tree_fingerprint() == before_plan)
+
+        explore_projection = evaluate(only_roles=['scout'])
+        clean_projection = copy.deepcopy(explore_projection)
+        explore_sel = explore_projection['roles']['scout']
+        explore_win = explore_sel['winner']
+        win_ec = explore_win['ec']['rank_total']
+        synth = copy.deepcopy(explore_win)
+        synth.update(pair_id='explore-a:high', agent_id='explore-a', pool='explore-pool',
+                     family='explore-family', n=0)
+        synth['ec'] = dict(synth['ec'], rank_total=win_ec + 0.033, total=win_ec + 0.033)
+        explore_sel['candidates'] = [explore_win, synth]
+        with patch(__name__ + '.evaluate_routing', return_value=clean_projection):
+            base_plan = plan_for_role(budget, reg, 'scout', now=now)
+        with patch(__name__ + '.evaluate_routing', return_value=explore_projection):
+            explore_plan = plan_for_role(budget, reg, 'scout', now=now)
+        explore_hint = explore_plan['explore_candidate']
+        for launcher in ('yf', 'custom-cli_1.2', '', 'bad name', 'yf;echo', 'yf\n'):
+            with patch.dict(os.environ, {'AGY_FLEET_CLI_NAME': launcher}), \
+                    patch(__name__ + '.evaluate_routing', return_value=explore_projection):
+                named_plan = plan_for_role(budget, reg, 'scout', now=now)
+            expected = launcher if launcher in ('yf', 'custom-cli_1.2') else 'aw'
+            check(f'plan and explore command hints validate active launcher {launcher!r}',
+                  shlex.split(named_plan['suggested_cmd'])[0] == expected
+                  and shlex.split(named_plan['explore_candidate']['suggested_cmd'])[0] == expected)
+        with patch.dict(os.environ):
+            os.environ.pop('AGY_FLEET_CLI_NAME', None)
+            with patch(__name__ + '.evaluate_routing', return_value=explore_projection):
+                default_plan = plan_for_role(budget, reg, 'scout', now=now)
+        check('unset launcher defaults plan and explore commands to aw',
+              shlex.split(default_plan['suggested_cmd'])[0] == 'aw'
+              and shlex.split(default_plan['explore_candidate']['suggested_cmd'])[0] == 'aw')
+        check('explore candidate surfaces a low-sample cross-pool hint without changing routing',
+              explore_plan['status'] == base_plan['status'] == 'ready'
+              and explore_plan['executor'] == base_plan['executor'] == explore_win['pair_id']
+              and explore_plan['suggested_cmd'] == base_plan['suggested_cmd']
+              and explore_plan['reasons'] == base_plan['reasons']
+              and explore_hint is not None and explore_hint['pair_id'] == 'explore-a:high'
+              and explore_hint['agent_id'] == 'explore-a' and explore_hint['pool'] == 'explore-pool'
+              and explore_hint['family'] == 'explore-family' and explore_hint['n'] == 0
+              and explore_hint['ec'] == round(win_ec + 0.033, 4) and explore_hint['ec_delta'] == 0.033
+              and shlex.split(explore_hint['suggested_cmd'])[:2] == ['aw', 'explore-a']
+              and ('--write' if explore_plan['mode'] == 'write' else '--read-only')
+                  in shlex.split(explore_hint['suggested_cmd']))
+
+        def explore_variant(**mods):
+            variant = copy.deepcopy(synth)
+            for key, value in mods.items():
+                if key == 'ec':
+                    variant['ec'] = dict(variant['ec'], **value)
+                else:
+                    variant[key] = value
+            return _pick_explore_candidate({'candidates': [explore_win, variant]}, explore_win,
+                                           role='scout', hard_timeout=600, mode='read-only')
+
+        check('explore candidate excludes same pool/agent, high n, far ec and gated or unverified candidates',
+              explore_variant(pool=explore_win['pool']) is None
+              and explore_variant(pair_id='explore-a:high', agent_id=explore_win['agent_id']) is None
+              and explore_variant(n=3) is None
+              and explore_variant(n='many') is None
+              and explore_variant(ec={'rank_total': win_ec + 0.151, 'total': win_ec + 0.151}) is None
+              and explore_variant(focus_allowed=False) is None
+              and explore_variant(time_window_blocked=True) is None
+              and explore_variant(cooldown_hours_left=1.5) is None
+              and explore_variant(burst_guarded=True) is None
+              and explore_variant(pool_state='COOLDOWN') is None
+              and explore_variant(capabilities={'readonly_verified': False}) is None
+              and explore_variant(ec={'rank_total': win_ec + 0.15, 'total': win_ec + 0.15}) is not None)
+        check('explore candidate requires a winner with finite ec, a candidate list and ignores write-mode readonly',
+              _pick_explore_candidate({'candidates': [synth]}, None,
+                                      role='scout', hard_timeout=600, mode='read-only') is None
+              and _pick_explore_candidate({'candidates': 'n/a'}, explore_win,
+                                          role='scout', hard_timeout=600, mode='read-only') is None
+              and _pick_explore_candidate({'candidates': [synth]}, dict(explore_win, ec=None),
+                                          role='scout', hard_timeout=600, mode='read-only') is None
+              and _pick_explore_candidate({'candidates': [explore_win, dict(synth, capabilities={'readonly_verified': False})]},
+                                          explore_win, role='fast-task', hard_timeout=600, mode='write') is not None)
+
+        path = os.environ['AGY_ROUTING_CONFIG']
+        custom_spec = dict(label='Data Audit', mode='read-only', min_tier=3, deadline_s=150, inherit_from='review')
+        custom_saved = save_custom_role('data-audit', custom_spec, now=now, reg_mod=reg)
+        check('save_custom_role normalizes optional defaults and persists a custom role',
+              custom_saved == load_policy(reg) and custom_saved['custom_roles']['data-audit'] ==
+              dict(custom_spec, description='', requires=[], wait_usd_per_min=0.25, bad_outcome_usd=2.0)
+              and 'data-audit' not in ROLES)
+        updated_custom = save_custom_role('data-audit', dict(custom_spec, label='Updated Audit', requires=['web_search']),
+                                         now=now, reg_mod=reg)
+        check('save_custom_role replaces the full spec and retains the inherited role tier',
+              updated_custom['custom_roles']['data-audit']['label'] == 'Updated Audit'
+              and role_table(updated_custom)['data-audit']['requires'] == ['readonly_verified', 'web_search'])
+        specialty_saved = save_custom_specialty('data-ops', {'label': 'Data Ops', 'authority_agents': ['sol']}, now=now, reg_mod=reg)
+        check('save_custom_specialty normalizes requirements and persists explicit authorities',
+              specialty_saved == load_policy(reg) and specialty_saved['custom_specialties']['data-ops'] ==
+              dict(label='Data Ops', requires=[], authority_agents=['sol']))
+        replaced_specialty = save_custom_specialty('data-ops', {'label': 'Data Operations'}, now=now, reg_mod=reg)
+        check('save_custom_specialty replaces rather than merges omitted authority fields',
+              replaced_specialty['custom_specialties']['data-ops'] == dict(label='Data Operations', requires=[], authority_agents=[]))
+        save_custom_specialty('data-ops', {'label': 'Data Ops', 'authority_agents': ['sol'], 'requires': ['web_search']}, now=now, reg_mod=reg)
+        save_policy({'role_overrides': {'data-audit': {'specialty': 'frontend-ux'},
+                                        'advisor': {'specialty': 'data-ops'}}}, now=now, reg_mod=reg)
+        before_custom_plan = tree_fingerprint()
+        custom_plan = plan_for_role(budget, reg, 'data-audit', specialty='data-ops', now=now)
+        check('custom-role planning inherits tiers and selects a custom specialty authority without writes',
+              custom_plan['role'] == 'data-audit' and custom_plan['mode'] == 'read-only'
+              and custom_plan['status'] == 'ready' and custom_plan['agent_id'] == 'sol'
+              and custom_plan['specialty'] == 'data-ops' and '--role data-audit' in custom_plan['suggested_cmd']
+              and tree_fingerprint() == before_custom_plan
+              and load_policy(reg)['role_overrides']['data-audit']['specialty'] == 'frontend-ux')
+        rejected_custom = []
+        for action in (lambda: save_custom_role('scout', custom_spec, reg_mod=reg),
+                       lambda: save_custom_role('audit', custom_spec, reg_mod=reg),
+                       lambda: save_custom_role('bad-role', dict(custom_spec, min_tier=5), reg_mod=reg),
+                       lambda: save_custom_role('bad-role', {'label': 'Missing fields'}, reg_mod=reg),
+                       lambda: save_custom_specialty('frontend-ux', {'label': 'Collision'}, reg_mod=reg),
+                       lambda: save_custom_specialty('bad-spec', {'label': 'Invalid', 'authority_agents': ['missing']}, reg_mod=reg),
+                       lambda: save_policy({'prefer_agents': ['sol', 'sol']}, reg_mod=reg),
+                       lambda: save_policy({'prefer_agents': ['missing']}, reg_mod=reg),
+                       lambda: delete_custom_role('review', reg_mod=reg),
+                       lambda: delete_custom_specialty('backend-systems', reg_mod=reg),
+                       lambda: plan_for_role(budget, reg, 'missing-role', now=now),
+                       lambda: plan_for_role(budget, reg, 'scout', specialty='missing-spec', now=now)):
+            try:
+                action()
+            except ValueError:
+                rejected_custom.append(True)
+        check('custom CRUD, preference validation and unknown plan targets reject invalid inputs without writes',
+              len(rejected_custom) == 12 and tree_fingerprint() == before_custom_plan)
+        deleted_spec = delete_custom_specialty('data-ops', now=now, reg_mod=reg)
+        check('delete_custom_specialty prunes every selecting role override and keeps unrelated specialties',
+              'data-ops' not in deleted_spec['custom_specialties']
+              and deleted_spec['role_overrides']['advisor']['specialty'] is None
+              and deleted_spec['role_overrides']['data-audit']['specialty'] == 'frontend-ux')
+        deleted_role = delete_custom_role('data-audit', now=now, reg_mod=reg)
+        check('delete_custom_role removes both definition and override, preserving built-ins',
+              'data-audit' not in deleted_role['custom_roles'] and 'data-audit' not in deleted_role['role_overrides']
+              and all(rid in deleted_role['role_overrides'] for rid in ROLES) and load_policy(reg) == deleted_role)
+        before_missing = tree_fingerprint()
+        missing_deletes = []
+        for action in (lambda: delete_custom_role('missing-role', reg_mod=reg),
+                       lambda: delete_custom_specialty('missing-spec', reg_mod=reg)):
+            try:
+                action()
+            except PolicyNotFound:
+                missing_deletes.append(True)
+        check('missing custom deletes raise PolicyNotFound and leave policy and lock metadata untouched',
+              missing_deletes == [True, True] and tree_fingerprint() == before_missing)
+        save_policy(base, now=now, reg_mod=reg)
+
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+        with patch(__name__ + '._sibling', side_effect=lambda filename: budget if filename == 'agent-budget.py' else reg):
+            with patch('sys.argv', ['agent-routing.py', 'plan', '--role', 'research', '--json']), redirect_stdout(io.StringIO()) as out:
+                cli_code = main()
+            cli_plan = json.loads(out.getvalue())
+            check('plan CLI emits strict JSON with canonical legacy roles', cli_code == 0 and cli_plan['role'] == 'scout' and set(cli_plan) == plan_keys)
+            with patch('sys.argv', ['agent-routing.py', 'plan', '--role', 'scout', '--no-burn', '--conv-id', 'cli-session']), redirect_stdout(io.StringIO()) as out:
+                cli_code = main()
+            cli_lines = out.getvalue().splitlines()
+            check('plan CLI defaults to a human summary plus advisory explore line and forwards conversation id',
+                  cli_code == 0 and len(cli_lines) == 4 and cli_lines[3].startswith('Explore candidate: ')
+                  and ' ec) — aw ' in cli_lines[3]
+                  and ('budget', {'now': now, 'conv_id': 'cli-session'}) in calls)
+            with patch(__name__ + '.evaluate_routing', return_value=copy.deepcopy(explore_projection)), \
+                    patch('sys.argv', ['agent-routing.py', 'plan', '--role', 'scout']), redirect_stdout(io.StringIO()) as out:
+                cli_code = main()
+            cli_lines = out.getvalue().splitlines()
+            check('plan CLI prints an advisory explore line when a candidate qualifies',
+                  cli_code == 0 and len(cli_lines) == 4 and cli_lines[3].startswith(
+                      'Explore candidate: explore-a:high (pool=explore-pool, n=0, +0.033 ec) — aw explore-a '))
+            no_explore_projection = copy.deepcopy(clean_projection)
+            no_explore_sel = no_explore_projection['roles']['scout']
+            no_explore_sel['candidates'] = [no_explore_sel['winner']]
+            with patch(__name__ + '.evaluate_routing', return_value=no_explore_projection), \
+                    patch('sys.argv', ['agent-routing.py', 'plan', '--role', 'scout']), redirect_stdout(io.StringIO()) as out:
+                cli_code = main()
+            check('plan CLI omits the explore line when no candidate qualifies',
+                  cli_code == 0 and len(out.getvalue().splitlines()) == 3
+                  and 'Explore candidate:' not in out.getvalue())
+            for flags in (['--role', 'missing-role'], ['--role', 'scout', '--specialty', 'missing-spec']):
+                with patch('sys.argv', ['agent-routing.py', 'plan', '--json'] + flags), redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                    cli_code = main()
+                check('plan CLI returns JSON error and exit 2 for ' + ' '.join(flags), cli_code == 2 and json.loads(out.getvalue())['ok'] is False)
+
+        expected_specialties = {
+            'backend-systems': ('Backend / Systems / Concurrency / DB', [],
+                                {'carbon', 'sol', 'astra', 'sol2', 'omp-sol', 'pi-k3-2-flash'}),
+            'frontend-ux': ('Frontend / WebUI Engineering', [],
+                            {'sonnet', 'agy-sonnet', 'neon', 'kcode', 'wonder', 'pi-k3-2-flash'}),
+            'long-context-synthesis': ('1M Long-Context Synthesis', ['long_ctx_1m'],
+                                       {'carbon', 'neon', 'hydrogen', 'k3', 'k3.1', 'k3.1-hs'}),
+            'ui-design': ('UI Design / Interaction & Visual QA', [], {'opus', 'agy-opus', 'neon'}),
+            'audit-fix': ('Bounded Post-Review Fix', ['write'], {'sonnet', 'agy-sonnet', 'sol', 'omp-sol', 'kcode', 'wonder'}),
+            'test-suite': ('Unit & Regression Test Suite', ['write'], {'spark', 'sonnet', 'kcode', 'sol', 'wonder'}),
+            'reverify': ('Round-2 Targeted Re-Verify', ['readonly_verified'], {'astra', 'opus', 'sonnet', 'k3.1'}),
+        }
+        taxonomy_defaults = _defaults()
+        check('Flash Lite has its explicit lightweight profile without inherited authorities',
+              taxonomy_defaults['agent_profiles']['pi-gemini-3-5-flash-lite'] == {
+                  'specialty_authorities': [], 'family': 'google', 'qw': 0.25,
+                  'roles': {'scout': 2, 'fast-task': 2, 'project-coding': 2},
+                  'capabilities': {'write': True, 'no_tools_ok': True,
+                                   'long_ctx_1m': False, 'web_search': True},
+                  'prior_dur_s': {'default': 28, 'scout': 18, 'fast-task': 26},
+                  'prior_api_eq_usd': 0.05, 'escalate_to': 'pi-hydrogen'})
+        for _new_aid, _new_family, _new_auth in (('agy-gemini-helium', 'google', []),
+                                                 ('pi-k3-2-flash', 'kimi', ['backend-systems', 'frontend-ux'])):
+            _new_prof = taxonomy_defaults['agent_profiles'][_new_aid]
+            check('explicit Tier-3 long-context profile for ' + _new_aid,
+                  _new_prof['specialty_authorities'] == _new_auth and _new_prof['family'] == _new_family
+                  and _new_prof['qw'] == 0.6 and _new_prof['roles'].get('project-coding') == 3
+                  and _new_prof['roles'].get('review') == 3
+                  and _new_prof['capabilities']['long_ctx_1m'] is True)
+        check('built-in catalog contains exactly seven atomic specialties',
+              set(taxonomy_defaults['specialty_catalog']) == set(expected_specialties))
+        for sid, (label, requires, authority_ids) in expected_specialties.items():
+            check('built-in specialty spec and exact authorities: ' + sid,
+                  taxonomy_defaults['specialty_catalog'][sid] == dict(label=label, requires=requires)
+                  and {aid for aid, profile in taxonomy_defaults['agent_profiles'].items()
+                       if sid in profile['specialty_authorities']} == authority_ids)
+
+        prop_path = _proposals_path()
+        prop_empty = dict(version=1, proposals=[], dismissed=[])
+        before_props = tree_fingerprint()
+        check('missing proposal store reads empty without creating directories',
+              load_taxonomy_proposals() == prop_empty and tree_fingerprint() == before_props)
+        with patch.dict(os.environ, {'AGY_TAXONOMY_PROPOSALS': ''}):
+            check('proposal path honors budget directory and empty override fallback',
+                  _proposals_path(td) == os.path.join(td, 'taxonomy-proposals.json')
+                  and _proposals_path() == os.path.join(os.environ['AGY_BUDGET_DIR'], 'taxonomy-proposals.json'))
+        pspec = dict(label='ETL Pipeline', requires=[], authority_agents=['sol'])
+        first_prop = propose_taxonomy_item('specialty', 'data-pipeline', pspec, reason='Recurring SQL work',
+                                          now=now, reg_mod=reg)
+        updated_prop = propose_taxonomy_item('specialty', 'data-pipeline', dict(pspec, label='Data / ETL'),
+                                            source='dispatch', reason='Repeated migrations', sample_count=6,
+                                            now=now + 10, reg_mod=reg)
+        check('proposal upsert preserves creation time and replaces normalized evidence',
+              first_prop['created_at'] == updated_prop['created_at'] == now
+              and updated_prop['updated_at'] == now + 10 and updated_prop['sample_count'] == 6
+              and updated_prop['reason'] == 'Repeated migrations' and updated_prop['source'] == 'dispatch'
+              and updated_prop['label'] == updated_prop['spec']['label'] == 'Data / ETL'
+              and load_taxonomy_proposals()['proposals'] == [updated_prop])
+        check('proposal file and lock are private',
+              os.stat(prop_path).st_mode & 0o777 == 0o600
+              and os.stat(prop_path + '.lock').st_mode & 0o777 == 0o600)
+
+        def proposal_rejected(action):
+            try:
+                action()
+            except ValueError:
+                return True
+            return False
+
+        proposal_invalid = [
+            ('kind', dict(kind='unknown')), ('slug', dict(item_id='BAD')),
+            ('role collision', dict(kind='role', item_id='review')),
+            ('specialty collision', dict(item_id='ui-design')),
+            ('unknown authority', dict(spec=dict(pspec, authority_agents=['missing']))),
+            ('duplicate capability', dict(spec=dict(pspec, requires=['write', 'write']))),
+            ('empty label', dict(spec=dict(pspec, label=''))),
+            ('reason length', dict(reason='a' * 201)), ('reason type', dict(reason=None)),
+            ('ASCII control', dict(reason='bad\nreason')), ('DEL', dict(reason='bad\x7f')),
+            ('C1 control', dict(reason='bad\u0085')), ('source', dict(source='user')),
+            ('zero samples', dict(sample_count=0)), ('too many samples', dict(sample_count=100001)),
+            ('bool samples', dict(sample_count=True)), ('float samples', dict(sample_count=1.5)),
+            ('bad timestamp', dict(now=float('nan'))),
+        ]
+        before_invalid = tree_fingerprint()
+        for label, changes in proposal_invalid:
+            kwargs = dict(kind='specialty', item_id='new-proposal', spec=pspec, reg_mod=reg, now=now)
+            kwargs.update(changes)
+            check('proposal rejects invalid ' + label, proposal_rejected(lambda: propose_taxonomy_item(**kwargs)))
+        check('invalid proposals leave all files untouched', tree_fingerprint() == before_invalid)
+        role_prop = propose_taxonomy_item('role', 'data-review', dict(
+            label='Data Review', description='Inspect migration safety', mode='read-only', min_tier=3,
+            deadline_s=150, inherit_from='review'), reg_mod=reg, now=now)
+        saved_prop, approved_prop = approve_taxonomy_proposal('specialty', 'data-pipeline', reg_mod=reg, now=now + 20)
+        saved_role_prop, approved_role_prop = approve_taxonomy_proposal('role', 'data-review', reg_mod=reg, now=now + 20)
+        check('approval solidifies specialties and roles, preserves descriptions and clears pending',
+              saved_prop['custom_specialties']['data-pipeline'] == updated_prop['spec']
+              and saved_role_prop['custom_roles']['data-review'] == role_prop['spec']
+              and approved_prop['spec'] == updated_prop['spec']
+              and approved_role_prop['description'] == 'Inspect migration safety'
+              and load_taxonomy_proposals()['proposals'] == [] and load_policy(reg) == saved_role_prop)
+        for kind, item_id, spec in (('specialty', 'data-pipeline', pspec), ('role', 'data-review', role_prop['spec'])):
+            check('proposal rejects existing custom ' + kind,
+                  proposal_rejected(lambda: propose_taxonomy_item(kind, item_id, spec, reg_mod=reg)))
+        try:
+            approve_taxonomy_proposal('specialty', 'absent-proposal', reg_mod=reg)
+            missing_prop = False
+        except PolicyNotFound as exc:
+            missing_prop = str(exc) == 'taxonomy proposal specialty:absent-proposal not found'
+        check('missing approval returns PolicyNotFound', missing_prop)
+
+        # Interleave a direct catalog writer after approval's preflight but
+        # before it acquires routing.json.lock; no timing or threads involved.
+        real_flock, real_replace = fcntl.flock, os.replace
+        for kind, incoming in (('role', role_prop['spec']), ('specialty', pspec)):
+            item_id = 'race-' + kind
+            collection = 'custom_roles' if kind == 'role' else 'custom_specialties'
+            saver = save_custom_role if kind == 'role' else save_custom_specialty
+            deleter = delete_custom_role if kind == 'role' else delete_custom_specialty
+            normalizer = normalize_custom_role if kind == 'role' else normalize_custom_specialty
+            pending_race = propose_taxonomy_item(kind, item_id, incoming, reg_mod=reg)
+            competing_spec = dict(incoming, label='Concurrent direct catalog write')
+            interleaved = []
+
+            def interleave_catalog_write(fd, operation):
+                if (operation == fcntl.LOCK_EX and not interleaved
+                        and os.fstat(fd).st_ino == os.stat(os.environ['AGY_ROUTING_CONFIG'] + '.lock').st_ino):
+                    interleaved.append(True)
+                    saver(item_id, competing_spec, reg_mod=reg)
+                return real_flock(fd, operation)
+
+            with patch.object(fcntl, 'flock', side_effect=interleave_catalog_write):
+                race_rejected = proposal_rejected(lambda: approve_taxonomy_proposal(kind, item_id, reg_mod=reg))
+            check('approval refuses concurrent direct catalog collision under lock: ' + kind,
+                  race_rejected and interleaved == [True]
+                  and load_policy(reg)[collection][item_id] == normalizer(competing_spec)
+                  and pending_race in load_taxonomy_proposals()['proposals'])
+            check('create-only refuses even identical existing specs unless explicitly allowed: ' + kind,
+                  proposal_rejected(lambda: saver(item_id, competing_spec, create_only=True, reg_mod=reg)))
+            identical_policy = saver(item_id, competing_spec, create_only=True, allow_identical=True, reg_mod=reg)
+            check('create-only explicitly allows normalized identical specs without replacing them: ' + kind,
+                  identical_policy[collection][item_id] == normalizer(competing_spec))
+            deleter(item_id, reg_mod=reg)
+
+            def fail_proposal_cleanup(src, dst):
+                if os.path.abspath(dst) == os.path.abspath(prop_path):
+                    raise OSError('simulated proposal cleanup failure after policy commit')
+                return real_replace(src, dst)
+
+            with patch.object(os, 'replace', side_effect=fail_proposal_cleanup):
+                try:
+                    approve_taxonomy_proposal(kind, item_id, reg_mod=reg)
+                    cleanup_failed = False
+                except OSError:
+                    cleanup_failed = True
+            check('failed proposal cleanup retains committed policy and pending retry evidence: ' + kind,
+                  cleanup_failed and load_policy(reg)[collection][item_id] == normalizer(incoming)
+                  and pending_race in load_taxonomy_proposals()['proposals'])
+            retry_policy, retry_record = approve_taxonomy_proposal(kind, item_id, reg_mod=reg)
+            check('approval retry after post-commit cleanup failure is idempotent: ' + kind,
+                  retry_policy[collection][item_id] == retry_record['spec'] == normalizer(incoming)
+                  and pending_race not in load_taxonomy_proposals()['proposals'])
+            deleter(item_id, reg_mod=reg)
+
+        legacy_policy = dict(load_policy(reg), custom_specialties={
+            **load_policy(reg)['custom_specialties'],
+            'ui-design': dict(label='Legacy Design'),
+            'test-suite': dict(label='Legacy Tests'),
+            'legacy-kept': dict(label='Legacy Kept', authority_agents=['sol'])})
+        with open(os.environ['AGY_ROUTING_CONFIG'], 'w') as stream:
+            json.dump(legacy_policy, stream)
+        before_legacy_read = tree_fingerprint()
+        migrated = load_policy(reg)
+        migrated_view = evaluate_routing(budget, reg, now=now, only_roles=['review'])
+        migrated_preview = evaluate_routing(budget, reg, now=now, only_roles=['review'],
+                                            policy=_merge(migrated, {'mode': 'manual'}))
+        check('legacy built-in specialty collisions migrate in memory without modifying disk',
+              not ({'ui-design', 'test-suite'} & set(migrated['custom_specialties']))
+              and 'legacy-kept' in migrated['custom_specialties']
+              and migrated_view['specialty_catalog']['ui-design']['is_custom'] is False
+              and migrated_preview['mode'] == 'manual' and tree_fingerprint() == before_legacy_read)
+        for sid in ('ui-design', 'test-suite'):
+            check('legacy migration still rejects explicit new built-in collisions: ' + sid,
+                  proposal_rejected(lambda: save_custom_specialty(sid, dict(label='New Collision'), reg_mod=reg))
+                  and proposal_rejected(lambda: propose_taxonomy_item(
+                      'specialty', sid, dict(label='New Collision'), reg_mod=reg))
+                  and proposal_rejected(lambda: save_policy(
+                      {'custom_specialties': {sid: dict(label='New Collision')}}, reg_mod=reg)))
+        check('rejected migration-era writes leave legacy disk contents untouched',
+              tree_fingerprint() == before_legacy_read)
+        migrated_save = save_policy({'mode': 'manual'}, reg_mod=reg)
+        check('unrelated policy saves succeed and persist migrated specialty catalog',
+              migrated_save == load_policy(reg) and migrated_save['mode'] == 'manual'
+              and not ({'ui-design', 'test-suite'} & set(migrated_save['custom_specialties']))
+              and migrated_save['custom_specialties']['legacy-kept']['label'] == 'Legacy Kept')
+        delete_custom_specialty('legacy-kept', reg_mod=reg)
+        save_policy(base, now=now, reg_mod=reg)
+
+        legacy_override_path = os.path.join(td, 'legacy-overrides', 'routing.json')
+        os.makedirs(os.path.dirname(legacy_override_path))
+        with patch.dict(os.environ, {'AGY_ROUTING_CONFIG': legacy_override_path}):
+            with open(legacy_override_path, 'w') as stream:
+                json.dump({'role_overrides': {'review': {'specialty': 'ui-qa'}}}, stream)
+            before_override_read = tree_fingerprint()
+            legacy_override = load_policy(reg)
+            legacy_override_view = evaluate_routing(budget, reg, now=now, only_roles=['review'])
+            check('exact legacy ui-qa override loads and evaluates without writing policy or creating a lock',
+                  legacy_override['role_overrides']['review']['specialty'] == 'ui-design'
+                  and legacy_override_view['roles']['review']['selected_specialty'] == 'ui-design'
+                  and tree_fingerprint() == before_override_read
+                  and not os.path.exists(legacy_override_path + '.lock'))
+            saved_override = save_policy({'mode': 'manual'}, now=now, reg_mod=reg)
+            check('unrelated save persists the migrated legacy override',
+                  saved_override['mode'] == 'manual'
+                  and _read_json(legacy_override_path, {}) == saved_override
+                  and saved_override['role_overrides']['review']['specialty'] == 'ui-design')
+            before_new_legacy_reference = tree_fingerprint()
+            check('new ui-qa override patches remain invalid after legacy migration',
+                  proposal_rejected(lambda: save_policy(
+                      {'role_overrides': {'advisor': {'specialty': 'ui-qa'}}}, reg_mod=reg))
+                  and proposal_rejected(lambda: save_policy(
+                      {'role_overrides': {'review': {'specialty': 'ui-qa'}}}, reg_mod=reg))
+                  and tree_fingerprint() == before_new_legacy_reference)
+
+            multi_legacy = {
+                'custom_roles': {'visual-review': role_prop['spec']},
+                'custom_specialties': {'other-visual': dict(label='Other Visual')},
+                'role_overrides': {
+                    'review': dict(specialty='ui-qa', deadline_s=180),
+                    'advisor': dict(specialty='ui-qa'),
+                    'visual-review': dict(specialty='ui-qa', timeout_s=240),
+                    'scout': dict(specialty='backend-systems'),
+                    'fast-task': dict(specialty='other-visual')}}
+            with open(legacy_override_path, 'w') as stream:
+                json.dump(multi_legacy, stream)
+            before_multi_read = tree_fingerprint()
+            multi_loaded = load_policy(reg)
+            multi_view = evaluate_routing(budget, reg, now=now,
+                                         only_roles=['review', 'advisor', 'visual-review'])
+            check('all built-in and custom role legacy overrides migrate while other specialties and fields survive',
+                  all(multi_loaded['role_overrides'][rid]['specialty'] == 'ui-design'
+                      and multi_view['roles'][rid]['selected_specialty'] == 'ui-design'
+                      for rid in ('review', 'advisor', 'visual-review'))
+                  and multi_loaded['role_overrides']['review']['deadline_s'] == 180
+                  and multi_loaded['role_overrides']['visual-review']['timeout_s'] == 240
+                  and multi_loaded['role_overrides']['scout']['specialty'] == 'backend-systems'
+                  and multi_loaded['role_overrides']['fast-task']['specialty'] == 'other-visual'
+                  and multi_loaded['custom_specialties'] == multi_legacy['custom_specialties']
+                  and tree_fingerprint() == before_multi_read)
+            locked_override = save_custom_role('extra-review', role_prop['spec'], now=now, reg_mod=reg)
+            check('unrelated locked catalog update persists every migrated override',
+                  _read_json(legacy_override_path, {}) == locked_override
+                  and 'extra-review' in locked_override['custom_roles']
+                  and all(locked_override['role_overrides'][rid]['specialty'] == 'ui-design'
+                          for rid in ('review', 'advisor', 'visual-review')))
+
+            explicit_ui_qa = copy.deepcopy(multi_legacy)
+            explicit_ui_qa['custom_specialties']['ui-qa'] = dict(
+                label='Custom UI QA', requires=['readonly_verified'], authority_agents=['sol'])
+            with open(legacy_override_path, 'w') as stream:
+                json.dump(explicit_ui_qa, stream)
+            before_custom_ui_qa = tree_fingerprint()
+            custom_ui_qa = load_policy(reg)
+            custom_ui_qa_view = evaluate_routing(budget, reg, now=now, only_roles=['review'])
+            check('explicit custom ui-qa definitions and every selecting override remain unchanged on read',
+                  custom_ui_qa['custom_specialties'] == explicit_ui_qa['custom_specialties']
+                  and all(custom_ui_qa['role_overrides'][rid]['specialty'] == 'ui-qa'
+                          for rid in ('review', 'advisor', 'visual-review'))
+                  and custom_ui_qa_view['roles']['review']['selected_specialty'] == 'ui-qa'
+                  and custom_ui_qa_view['specialty_catalog']['ui-qa']['is_custom'] is True
+                  and tree_fingerprint() == before_custom_ui_qa)
+            saved_custom_ui_qa = save_policy(
+                {'mode': 'manual', 'role_overrides': {'scout': {'specialty': 'ui-qa'}}},
+                now=now, reg_mod=reg)
+            check('explicit custom ui-qa survives save and authorizes new selecting overrides',
+                  _read_json(legacy_override_path, {}) == saved_custom_ui_qa
+                  and saved_custom_ui_qa['custom_specialties'] == explicit_ui_qa['custom_specialties']
+                  and all(saved_custom_ui_qa['role_overrides'][rid]['specialty'] == 'ui-qa'
+                          for rid in ('review', 'advisor', 'visual-review', 'scout')))
+
+            malformed_legacy = [
+                [], None,
+                {'custom_specialties': [], 'role_overrides': {'review': {'specialty': 'ui-qa'}}},
+                {'custom_specialties': None, 'role_overrides': {'review': {'specialty': 'ui-qa'}}},
+                {'custom_specialties': {'ui-qa': None},
+                 'role_overrides': {'review': {'specialty': 'ui-qa'}}},
+                {'role_overrides': []}, {'role_overrides': None},
+                {'role_overrides': {'review': []}},
+                {'role_overrides': {'review': None}},
+                {'role_overrides': {'review': {'specialty': 'ui-qa'}, 'advisor': []}},
+            ]
+            for index, malformed in enumerate(malformed_legacy):
+                with open(legacy_override_path, 'w') as stream:
+                    json.dump(malformed, stream)
+                recovered_policy = load_policy(reg)
+                quarantined = [name for name in os.listdir(os.path.dirname(legacy_override_path))
+                               if name.startswith('routing.json.corrupt-')]
+                repaired_policy = save_policy({'mode': 'manual'}, reg_mod=reg)
+                check('malformed routing containers are quarantined and permit subsequent saves: ' + str(index),
+                      recovered_policy['role_overrides'] == _default_policy(_defaults())['role_overrides']
+                      and len(quarantined) == index + 1 and repaired_policy['mode'] == 'manual')
+
+            with open(legacy_override_path, 'wb') as stream:
+                stream.write(b'{broken-json')
+            syntax_recovered = load_policy(reg)
+            syntax_quarantine = [os.path.join(os.path.dirname(legacy_override_path), name)
+                                 for name in os.listdir(os.path.dirname(legacy_override_path))
+                                 if name.startswith('routing.json.corrupt-')]
+            quarantined_bytes = []
+            for quarantine_path in syntax_quarantine:
+                with open(quarantine_path, 'rb') as stream:
+                    quarantined_bytes.append(stream.read())
+            check('corrupt routing JSON is retained verbatim under a timestamped quarantine and defaults load',
+                  b'{broken-json' in quarantined_bytes and not os.path.exists(legacy_override_path)
+                  and syntax_recovered['role_overrides'] == _default_policy(_defaults())['role_overrides'])
+
+        invalid_text = [chr(cp) for cp in (*range(32), *range(127, 160), 0xd800, 0xdfff)]
+        check('text validator rejects every C0/DEL/C1 character and lone surrogate',
+              all(not _text('bad' + value, 64) for value in invalid_text)
+              and not _text('\ud800\udc00', 64))
+        check('text validator retains UTF-8 multilingual labels and empty optional strings',
+              _text('设计 / café / 🚀', 64) and _text('', 64, allow_empty=True) and not _text('', 64))
+        before_text_rejections = tree_fingerprint()
+        for value in ('\ud800', '\udfff', '\ud800\udc00', '\x00', '\x1f', '\x7f', '\x80', '\x9f'):
+            text_spec = dict(role_prop['spec'], description='Bad' + value)
+            check('proposal and catalog validation reject unsafe text U+' + f'{ord(value[0]):04X}',
+                  proposal_rejected(lambda: propose_taxonomy_item(
+                      'specialty', 'unsafe-text', dict(label='Bad' + value), reg_mod=reg))
+                  and proposal_rejected(lambda: propose_taxonomy_item(
+                      'specialty', 'unsafe-text', pspec, reason='Bad' + value, reg_mod=reg))
+                  and proposal_rejected(lambda: propose_taxonomy_item(
+                      'role', 'unsafe-role', text_spec, reg_mod=reg))
+                  and proposal_rejected(lambda: save_custom_role('unsafe-role', text_spec, reg_mod=reg))
+                  and proposal_rejected(lambda: save_custom_specialty(
+                      'unsafe-text', dict(label='Bad' + value), reg_mod=reg)))
+        for field in ('mode', 'inherit_from'):
+            for value in ([], {}):
+                malformed_role = dict(role_prop['spec'], **{field: value})
+                check('non-string custom role field raises ValueError: ' + field + '/' + type(value).__name__,
+                      proposal_rejected(lambda: save_custom_role('bad-role-type', malformed_role, reg_mod=reg))
+                      and proposal_rejected(lambda: propose_taxonomy_item(
+                          'role', 'bad-role-type', malformed_role, reg_mod=reg))
+                      and proposal_rejected(lambda: approve_taxonomy_proposal(
+                          'role', 'bad-role-type', spec_override=malformed_role, reg_mod=reg)))
+        check('unsafe text and role field rejections leave persisted files untouched',
+              tree_fingerprint() == before_text_rejections)
+
+        discovery_rows = ([dict(specialty='elastic-work', label='docker')] * 3
+                          + [dict(specialty='too-rare')] * 2
+                          + [dict(specialty='INVALID')] * 4
+                          + [dict(label='docker deploy')] * 5
+                          + [dict(task='csrf auth security')] * 6
+                          + [dict(label='README guide')] * 7
+                          + [dict(label='latency throughput')] * 4
+                          + [dict(specialty='ui-design', label='csv dataset')] * 10)
+        before_discovery = tree_fingerprint()
+        suggestions = discover_taxonomy_suggestions(discovery_rows, base, registry, prop_empty)
+        check('discovery sorts and caps deterministic keyword suggestions at three',
+              [(p['id'], p['sample_count']) for p in suggestions] ==
+              [('docs-authoring', 7), ('security-audit', 6), ('infra-ops', 5)]
+              and suggestions[1]['spec']['requires'] == ['readonly_verified']
+              and suggestions[2]['spec']['authority_agents'] is None)
+        explicit_suggestions = discover_taxonomy_suggestions(discovery_rows[:9], base, registry, prop_empty)
+        check('explicit unregistered specialty requires three valid slug runs and wins over labeled keywords',
+              len(explicit_suggestions) == 1 and explicit_suggestions[0]['id'] == 'elastic-work'
+              and explicit_suggestions[0]['sample_count'] == 3
+              and explicit_suggestions[0]['spec']['label'] == 'Elastic Work'
+              and explicit_suggestions[0]['reason'] == 'Observed 3 runs using unregistered specialty "elastic-work"')
+        check('discovery is read-only and ignores below-threshold or already-labeled clusters',
+              tree_fingerprint() == before_discovery
+              and not discover_taxonomy_suggestions([dict(label='docker')] * 4, base, registry, prop_empty)
+              and not discover_taxonomy_suggestions([dict(specialty='ui-design', task='docker')] * 5,
+                                                    base, registry, prop_empty))
+        for sid, text in (('perf-profiling', 'benchmark memory'), ('data-pipeline', 'sqlite migration')):
+            check('curated keyword cluster: ' + sid,
+                  discover_taxonomy_suggestions([dict(task=text)] * 5, base, registry, prop_empty)[0]['id'] == sid)
+        dismiss_taxonomy_proposal('specialty', 'infra-ops', now=now)
+        suppressed = load_taxonomy_proposals()
+        check('dismissing a read-only cluster suppresses rediscovery',
+              all(p['id'] != 'infra-ops' for p in discover_taxonomy_suggestions(
+                  discovery_rows, base, registry, suppressed))
+              and suppressed['dismissed'] == [dict(kind='specialty', id='infra-ops', dismissed_at=now)])
+        explicit_prop = propose_taxonomy_item('specialty', 'infra-ops', dict(label='Infra'),
+                                              source='agent', reg_mod=reg)
+        check('explicit proposal revives dismissed cluster and pending suppresses discovery',
+              load_taxonomy_proposals()['dismissed'] == []
+              and all(p['id'] != 'infra-ops' for p in discover_taxonomy_suggestions(
+                  discovery_rows, base, registry, load_taxonomy_proposals())))
+        dismiss_taxonomy_proposal('specialty', 'infra-ops')
+        dismiss_taxonomy_proposal('specialty', 'infra-ops', now=now + 1)
+        check('dismissal removes pending and deduplicates its suppression timestamp',
+              load_taxonomy_proposals()['proposals'] == []
+              and load_taxonomy_proposals()['dismissed'] ==
+              [dict(kind='specialty', id='infra-ops', dismissed_at=now + 1)])
+        propose_taxonomy_item('specialty', 'infra-ops', dict(label='Infra'), source='cluster', reg_mod=reg)
+        check('cluster-source proposal updates retain the explicit dismissal marker',
+              load_taxonomy_proposals()['dismissed'] ==
+              [dict(kind='specialty', id='infra-ops', dismissed_at=now + 1)])
+        dismiss_taxonomy_proposal('specialty', 'infra-ops')
+        direct_saved, direct_approved = approve_taxonomy_proposal(
+            'specialty', 'infra-ops', spec_override=dict(label='Infra / Deployment Ops'), reg_mod=reg)
+        check('direct cluster approval accepts spec_override and clears dismissal',
+              direct_saved['custom_specialties']['infra-ops'] == direct_approved['spec']
+              and load_taxonomy_proposals() == prop_empty)
+        check('solidified custom specialties and roles are excluded from discovery',
+              not discover_taxonomy_suggestions([dict(specialty='data-pipeline')] * 5,
+                                                load_policy(reg), registry, prop_empty))
+        # A separately solidified pending record is hidden, not repaired during GET.
+        propose_taxonomy_item('specialty', 'already-saved', dict(label='Already Saved'), reg_mod=reg)
+        save_custom_specialty('already-saved', dict(label='Already Saved'), reg_mod=reg)
+        before_get = tree_fingerprint()
+        taxonomy_view = evaluate_routing(budget, reg, now=now)['taxonomy_proposals']
+        check('routing evaluation filters already-solidified pending records without disk writes',
+              taxonomy_view == dict(pending=[], suggested=[])
+              and tree_fingerprint() == before_get)
+        for corrupt in ('{broken', '[]', '{"version":1,"proposals":null,"dismissed":[]}',
+                        '{"version":1,"proposals":[null,{}],"dismissed":[null,{}]}'):
+            with open(prop_path, 'w') as stream:
+                stream.write(corrupt)
+            before_corrupt_read = tree_fingerprint()
+            check('corrupt proposal store reads safely without repair: ' + corrupt[:25],
+                  load_taxonomy_proposals() == prop_empty and tree_fingerprint() == before_corrupt_read)
+        valid_cache_record = dict(first_prop, id='valid-cache')
+        bad_cache_records = [
+            dict(first_prop, id='bad-cache', spec=dict(pspec, label='Bad\ud800')),
+            dict(first_prop, id='bad-cache', reason='Bad\udfff'),
+            dict(first_prop, id='bad-cache', metadata={'surrogate': '\ud800'}),
+            dict(first_prop, id='bad-cache', spec=dict(pspec, label='Bad\x9f')),
+            dict(role_prop, id='bad-cache', spec=dict(role_prop['spec'], description='Bad\x80')),
+            dict(role_prop, id='bad-cache', spec=dict(role_prop['spec'], mode=[])),
+            dict(role_prop, id='bad-cache', spec=dict(role_prop['spec'], inherit_from={})),
+        ]
+        for index, bad_record in enumerate(bad_cache_records):
+            with open(prop_path, 'w') as stream:
+                json.dump(dict(version=1, proposals=[valid_cache_record, bad_record],
+                               dismissed=[dict(kind='specialty', id='bad-dismissal', dismissed_at=now,
+                                               metadata='\ud800')]), stream)
+            before_cached_get = tree_fingerprint()
+            cache_state = load_taxonomy_proposals()
+            cache_view = evaluate_routing(budget, reg, now=now, only_roles=['review'])
+            check('malformed cached entry is skipped without breaking routing GET or writing: ' + str(index),
+                  cache_state == dict(version=1, proposals=[valid_cache_record], dismissed=[])
+                  and cache_view['taxonomy_proposals']['pending'] == [valid_cache_record]
+                  and tree_fingerprint() == before_cached_get)
+        with open(prop_path, 'wb') as stream:
+            stream.write(b'\xff')
+        before_invalid_utf8_read = tree_fingerprint()
+        check('non-UTF-8 proposal cache reads empty without repairing disk',
+              load_taxonomy_proposals() == prop_empty
+              and evaluate_routing(budget, reg, now=now, only_roles=['review'])['taxonomy_proposals']['pending'] == []
+              and tree_fingerprint() == before_invalid_utf8_read)
+        with open(prop_path, 'w') as stream:
+            json.dump(dict(version=1, proposals=[dict(first_prop, id=f'pending-{i}') for i in range(50)],
+                           dismissed=[dict(kind='specialty', id=f'ignored-{i}', dismissed_at=now) for i in range(100)]), stream)
+        propose_taxonomy_item('specialty', 'last-proposal', pspec, reg_mod=reg)
+        dismiss_taxonomy_proposal('specialty', 'last-dismissal')
+        cap_state = load_taxonomy_proposals()
+        check('proposal and dismissal histories retain their newest 50 and 100 entries',
+              len(cap_state['proposals']) == 50 and cap_state['proposals'][0]['id'] == 'pending-1'
+              and cap_state['proposals'][-1]['id'] == 'last-proposal'
+              and len(cap_state['dismissed']) == 100 and cap_state['dismissed'][0]['id'] == 'ignored-1'
+              and cap_state['dismissed'][-1]['id'] == 'last-dismissal')
+        with open(prop_path, 'w') as stream:
+            json.dump(prop_empty, stream)
+        for sid in ('data-pipeline', 'infra-ops', 'already-saved'):
+            delete_custom_specialty(sid, reg_mod=reg)
+        delete_custom_role('data-review', reg_mod=reg)
+        save_policy(base, now=now, reg_mod=reg)
+        with patch(__name__ + '._sibling', side_effect=lambda filename: budget if filename == 'agent-budget.py' else reg):
+            def proposal_cli(*flags):
+                with patch('sys.argv', ['agent-routing.py', 'propose', '--json', *flags]), redirect_stdout(io.StringIO()) as out:
+                    code = main()
+                return code, json.loads(out.getvalue())
+
+            c_create, cli_created = proposal_cli('--kind', 'specialty', '--id', 'cli-spec', '--label',
+                                                'CLI Spec', '--requires', 'write', '--authority', 'sol',
+                                                '--reason', 'Repeated work', '--sample-count', '3')
+            c_list, cli_listed = proposal_cli('--list')
+            c_approve, cli_approved = proposal_cli('--approve', 'specialty:cli-spec')
+            c_dismiss, cli_dismissed = proposal_cli('--dismiss', 'specialty:cli-spec')
+            check('propose CLI JSON create/list/approve/dismiss round-trip uses isolated persistent store',
+                  c_create == c_list == c_approve == c_dismiss == 0
+                  and cli_listed['pending'] == [cli_created['proposal']]
+                  and cli_approved['policy']['custom_specialties']['cli-spec'] ==
+                  dict(label='CLI Spec', requires=['write'], authority_agents=['sol'])
+                  and cli_dismissed['dismissed']['id'] == 'cli-spec')
+            c_role, cli_role = proposal_cli('--kind', 'role', '--id', 'cli-role', '--label', 'CLI Role',
+                                            '--mode', 'read-only', '--min-tier', '3', '--deadline', '120',
+                                            '--inherit-from', 'review', '--description', 'Targeted review')
+            c_role_ok, cli_role_ok = proposal_cli('--approve', 'role:cli-role')
+            check('propose CLI role fields solidify with normalized description',
+                  c_role == c_role_ok == 0 and cli_role_ok['policy']['custom_roles']['cli-role'] ==
+                  cli_role['proposal']['spec'])
+            for flags in (('--approve', 'missing-colon'), ('--approve', 'specialty:no-such'),
+                          ('--kind', 'specialty'), ('--dismiss', 'unknown:id')):
+                code, error = proposal_cli(*flags)
+                check('propose CLI returns JSON validation error: ' + ' '.join(flags),
+                      code == 2 and error['ok'] is False)
+            rows.extend(run(label='docker deploy') for _ in range(5))
+            c_suggest, cli_suggest = proposal_cli('--list')
+            c_cluster, cli_cluster = proposal_cli('--approve', 'specialty:infra-ops')
+            check('propose CLI lists and directly approves auto-discovered cluster',
+                  c_suggest == c_cluster == 0 and cli_suggest['suggested'][0]['id'] == 'infra-ops'
+                  and 'infra-ops' in cli_cluster['policy']['custom_specialties'])
+            rows.clear()
+        for sid in ('cli-spec', 'infra-ops'):
+            delete_custom_specialty(sid, reg_mod=reg)
+        delete_custom_role('cli-role', reg_mod=reg)
+        with open(prop_path, 'w') as stream:
+            json.dump(prop_empty, stream)
+        save_policy(base, now=now, reg_mod=reg)
+
+        _cli_gate_mod = _sibling('fleet-gate.py')
+        _cli_gate_cfg = {
+            'only_agents': {'agents': ['claude'], 'expires_at': None, 'mode': 'only'},
+            'session_only': {'conv-test': {'agents': ['kimi'], 'expires_at': now + 3600, 'mode': 'only'}},
+        }
+
+        def _cli_eval_budget(snapshot, **kw):
+            rule = _cli_gate_mod.active_gate_rule(_cli_gate_cfg, conv_id=kw.get('conv_id'))
+            return dict(pools=snapshot['pools'], gate_rule=rule, gate_pool=rule, stale=False)
+
+        _cli_session_budget = SimpleNamespace(
+            get_snapshot=get_snapshot, evaluate_budget=_cli_eval_budget,
+            load_runs=load_runs, load_outcomes=lambda: outcomes, load_prices=lambda: prices)
+        with patch(__name__ + '._sibling', side_effect=lambda filename: _cli_session_budget if filename == 'agent-budget.py' else reg), \
+                patch.dict(os.environ):
+            os.environ.pop('ANTIGRAVITY_CONVERSATION_ID', None)
+
+            def _run_cli(argv):
+                with patch('sys.argv', ['agent-routing.py'] + argv), redirect_stdout(io.StringIO()) as _out:
+                    _rc = main()
+                return _rc, json.loads(_out.getvalue())
+
+            _p_base_rc, _p_base = _run_cli(['plan', '--role', 'scout', '--json'])
+            _p_root_rc, _p_root = _run_cli(['--conv-id', 'conv-test', 'plan', '--role', 'scout', '--json'])
+            _p_sub_rc, _p_sub = _run_cli(['plan', '--role', 'scout', '--conv-id', 'conv-test', '--json'])
+            _f_base_rc, _f_base = _run_cli(['fallback', '--failed-pool', 'gpt-pi', '--mode', 'write', '--role', 'project-coding', '--json'])
+            _f_root_rc, _f_root = _run_cli(['--conv-id', 'conv-test', 'fallback', '--failed-pool', 'gpt-pi', '--mode', 'write', '--role', 'project-coding', '--json'])
+            _f_sub_rc, _f_sub = _run_cli(['fallback', '--failed-pool', 'gpt-pi', '--mode', 'write', '--role', 'project-coding', '--conv-id', 'conv-test', '--json'])
+            os.environ['ANTIGRAVITY_CONVERSATION_ID'] = 'other-conv'
+            _p_ovr_rc, _p_ovr = _run_cli(['--conv-id', 'conv-test', 'plan', '--role', 'scout', '--json'])
+            _f_ovr_rc, _f_ovr = _run_cli(['--conv-id', 'conv-test', 'fallback', '--failed-pool', 'gpt-pi', '--mode', 'write', '--role', 'project-coding', '--json'])
+            check('audit P2: root and subcommand --conv-id both apply session-scoped rules to plan and fallback',
+                  _p_base_rc == _p_root_rc == _p_sub_rc == _p_ovr_rc == 0
+                  and _f_base_rc == _f_root_rc == _f_sub_rc == _f_ovr_rc == 0
+                  and _p_base.get('pool') == 'claude'
+                  and _p_root.get('pool') == 'kimi' and _p_sub.get('pool') == 'kimi' and _p_ovr.get('pool') == 'kimi'
+                  and _f_base.get('pool') == 'claude'
+                  and _f_root.get('pool') == 'kimi' and _f_sub.get('pool') == 'kimi' and _f_ovr.get('pool') == 'kimi')
+
+        saved = save_policy({'mode': 'auto', 'role_overrides': {'scout': {'pin': 'k3:high'}}}, now=now, reg_mod=reg)
+        check('nested policy merge preserves defaults and stamps changed pin', saved['mode'] == 'auto' and saved['role_overrides']['scout']['pin_set_at'] == now and saved['role_overrides']['review'] == base['role_overrides']['review'] and saved == load_policy(reg))
+        check('atomic policy save uses private file, lockfile and parent permissions', os.stat(path).st_mode & 0o777 == 0o600 and os.stat(path + '.lock').st_mode & 0o777 == 0o600 and os.stat(os.path.dirname(path)).st_mode & 0o777 == 0o700 and set(os.listdir(os.path.dirname(path))) == {'routing.json', 'routing.json.lock'})
+        # Stale persisted references after registry churn must still load and be repairable via save_policy.
+        with open(path, 'w', encoding='utf-8') as stream:
+            json.dump(_merge(base, {'role_overrides': {'scout': {'pin': 'retired:high'}}, 'auto_trial': {'exclude_agents': ['retired', 'grok']}, 'deny_agents': ['retired', 'haiku']}), stream)
+        stale_loaded = load_policy(reg)
+        repaired = save_policy({'role_overrides': {'scout': {'pin': None}}}, now=now + 30, reg_mod=reg)
+        check('stale persisted references load cleanly and are repairable via save_policy', stale_loaded['role_overrides']['scout']['pin'] == 'retired:high' and 'retired' not in stale_loaded['auto_trial']['exclude_agents'] and stale_loaded['deny_agents'] == ['haiku'] and repaired['role_overrides']['scout']['pin'] is None)
+        denied_saved = save_policy({'deny_agents': ['haiku', 'sol']}, now=now, reg_mod=reg)
+        check('deny_agents round-trips through atomic nested policy updates',
+              denied_saved['deny_agents'] == ['haiku', 'sol'] and load_policy(reg) == denied_saved)
+        save_policy({'deny_agents': []}, now=now, reg_mod=reg)
+        save_policy({'mode': 'auto', 'role_overrides': {'scout': {'pin': 'k3:high'}}}, now=now, reg_mod=reg)
+        unchanged = save_policy({'role_overrides': {'scout': {'pin': 'k3:high', 'pin_set_at': 0}}}, now=now + 60, reg_mod=reg)
+        changed = save_policy({'role_overrides': {'scout': {'pin': 'haiku:high'}}}, now=now + 120, reg_mod=reg)
+        cleared = save_policy({'role_overrides': {'scout': {'pin': None}}}, now=now + 180, reg_mod=reg)
+        check('pin age changes only on a new pin; unpin clears it', unchanged['role_overrides']['scout']['pin_set_at'] == now and changed['role_overrides']['scout']['pin_set_at'] == now + 120 and cleared['role_overrides']['scout']['pin_set_at'] is None)
+        invalid = [[], {'unknown': 1}, {'version': True}, {'mode': 'bogus'}, {'live_engine': 'ec'},
+                   {'blind_spot_review': 1}, {'agent_profiles': {'omp-sol': {'readonly_verified': True}}},
+                   {'auto_trial': {'enabled': 1}}, {'auto_trial': {'max_n': True}}, {'auto_trial': {'max_n': -1}},
+                   {'auto_trial': {'bonus_usd': float('nan')}}, {'auto_trial': {'bonus_loss': float('inf')}},
+                   {'auto_trial': {'roles': ['unknown']}}, {'auto_trial': {'roles': ['scout', 'scout']}},
+                   {'auto_trial': {'exclude_agents': ['missing']}}, {'auto_trial': {'other': True}},
+                   {'role_overrides': {'missing': {}}}, {'role_overrides': {'review': []}},
+                   {'role_overrides': {'review': {'pin': 'haiku:ultra'}}},
+                   {'role_overrides': {'review': {'pin': 'missing:high'}}},
+                   {'role_overrides': {'review': {'cooldown_fallback': 'k3'}}},
+                   {'role_overrides': {'review': {'escalate_to': 'missing'}}},
+                   {'role_overrides': {'review': {'pin_set_at': float('nan')}}}]
+        before = open(path, 'rb').read()
+        rejected = 0
+        for patch_value in invalid:
+            try:
+                save_policy(patch_value, now=now, reg_mod=reg)
+            except ValueError:
+                rejected += 1
+        check('strict policy validation rejects all 23 malformed patches without writes', rejected == len(invalid) == 23 and open(path, 'rb').read() == before)
+        denied_invalid = [{'deny_agents': value} for value in
+                          (None, 'sol', {}, [None], [True], [[]], [''], [' \t '], ['sol', 'sol'], ['missing'])]
+        rejected = 0
+        for value in denied_invalid:
+            try:
+                save_policy(value, now=now, reg_mod=reg)
+            except ValueError:
+                rejected += 1
+        _validate_patch({'deny_agents': ['retired']})  # Loading stale IDs is structurally valid.
+        check('deny_agents strictly rejects malformed, duplicate, empty and unknown IDs without writes',
+              rejected == len(denied_invalid) and open(path, 'rb').read() == before)
+        specialty_invalid = [{'role_overrides': {'review': {field: value}}}
+                             for field in ('deadline_s', 'timeout_s')
+                             for value in (0, 9.99, 3601, True, '60', float('nan'), float('inf'))]
+        specialty_invalid += [{'role_overrides': {'review': {'specialty': value}}}
+                              for value in ('missing', [], {}, True)]
+        specialty_invalid += [{key: _defaults()[key]} for key in ('timeout_model', 'specialty_catalog', 'specialty_policy')]
+        rejected = 0
+        for value in specialty_invalid:
+            try:
+                save_policy(value, now=now, reg_mod=reg)
+            except ValueError:
+                rejected += 1
+        check('specialty names, bounded finite timeout fields and server-owned model config are validated without writes',
+              rejected == len(specialty_invalid) and open(path, 'rb').read() == before)
+        specialty_saved = save_policy({'role_overrides': {'review': {'specialty': 'frontend-ux', 'deadline_s': 10.0, 'timeout_s': 3600}}}, now=now, reg_mod=reg)
+        check('specialty and boundary timeout values round-trip in nested policy patches',
+              load_policy(reg) == specialty_saved and specialty_saved['role_overrides']['review']['specialty'] == 'frontend-ux'
+              and specialty_saved['role_overrides']['review']['deadline_s'] == 10.0
+              and specialty_saved['role_overrides']['review']['timeout_s'] == 3600)
+        reset = save_policy({'role_overrides': {'review': {'specialty': None, 'deadline_s': None, 'timeout_s': None}}}, now=now, reg_mod=reg)
+        check('null specialty and timeout overrides restore general routing defaults',
+              all(reset['role_overrides']['review'][key] is None for key in ('specialty', 'deadline_s', 'timeout_s')))
+        valid_economics = ([{'usd_cny_rate': rate} for rate in (None, 1, 6.72, 50.0)]
+                           + [{'pool_economics': {}}, {'pool_economics': {'new-pool': {}}}]
+                           + [{'pool_economics': {'claude': {field: value}}}
+                              for field, values in (
+                                  ('billing_mode', (None, 'subscription', 'api_key')),
+                                  ('billing_parent', (None, '', 'gpt-pi', '订阅账户', 'a' * 64)),
+                                  ('monthly_usd', (None, 0, 20.5, 1e100)),
+                                  ('monthly_cap_api_usd', (None, 0.01, 200, 1e100)),
+                                  ('resets_per_month', (None, 0.5, 4.33, 60.0))) for value in values])
+        check('economics validation accepts optional/null fields, finite money and inclusive numeric bounds',
+              all(_validate_patch(value, registry) is None for value in valid_economics))
+
+        def rejects_value_error(action):
+            try:
+                action()
+            except ValueError:
+                return True
+            return False
+
+        with open(path, 'rb') as stream:
+            before_economics = (os.stat(path).st_mtime_ns, stream.read())
+        invalid_economics = {
+            'exchange rates': [{'usd_cny_rate': value} for value in
+                               (True, False, 0.99, 50.01, '7.2', [], {}, float('nan'), float('inf'), -float('inf'), 10 ** 1000)],
+            'pool/plan objects and unknown fields': [{'pool_economics': value} for value in
+                               (None, [], True, 'pool', {'': {}}, {' \t': {}}, {1: {}}, {'claude': None},
+                                {'claude': []}, {'claude': True}, {'claude': 20}, {'claude': {'unknown': 1}})],
+            'billing modes': [{'pool_economics': {'claude': {'billing_mode': value}}}
+                              for value in ('unknown', '', 1, True, [], {})],
+            'billing parents': [{'pool_economics': {'claude': {'billing_parent': value}}}
+                                for value in (True, False, 1, [], {}, 'claude', ' ', ' gpt-pi', 'gpt-pi ',
+                                              'a' * 65, 'gpt\npi', 'gpt\tpi', 'gpt\x00pi', 'gpt\x7fpi', '\ud800')],
+            'monthly prices': [{'pool_economics': {'claude': {'monthly_usd': value}}}
+                               for value in (-0.01, True, False, '20', [], {}, float('nan'), float('inf'), -float('inf'), 10 ** 1000)],
+            'monthly capacities': [{'pool_economics': {'claude': {'monthly_cap_api_usd': value}}}
+                                  for value in (0, -1, True, False, '200', [], {}, float('nan'), float('inf'), -float('inf'), 10 ** 1000)],
+            'monthly reset bounds': [{'pool_economics': {'claude': {'resets_per_month': value}}}
+                                    for value in (0.49, 60.01, True, False, '4.33', [], {}, float('nan'), float('inf'), -float('inf'))],
+        }
+        for category, invalid_values in invalid_economics.items():
+            check(f'economics validation rejects invalid {category} on save and evaluation',
+                  all(rejects_value_error(lambda value=value: save_policy(value, now=now, reg_mod=reg))
+                      and rejects_value_error(lambda value=value: evaluate(value)) for value in invalid_values))
+        with open(path, 'rb') as stream:
+            check('invalid economics patches never change persisted policy bytes or modification time',
+                  before_economics == (os.stat(path).st_mtime_ns, stream.read()))
+        check('unrepresentable rounded capacities or ratios fail with ValueError instead of non-finite JSON',
+              all(rejects_value_error(lambda fields=fields: evaluate(_merge(plan_policy, {
+                  'pool_economics': {'claude': fields}}))) for fields in (
+                      {'monthly_cap_api_usd': 0.000001},
+                      {'monthly_cap_api_usd': 1e308, 'resets_per_month': 60},
+                      {'monthly_usd': 5e-324},
+                      {'monthly_usd': 1e308, 'monthly_cap_api_usd': 0.01})))
+        invalid_billing_graphs = {
+            'cycle': {'codex': {'billing_parent': 'gpt-pi'}, 'gpt-pi': {'billing_parent': 'codex'}},
+            'long cycle': {pool: {'billing_parent': parent} for pool, parent in
+                           (('codex', 'gpt-pi'), ('gpt-pi', 'kimi'), ('kimi', 'codex'))},
+            '2-hop chain': {'codex': {'billing_parent': 'agy-3p'}},
+            'default child chain': {'agy': {'billing_parent': 'claude'}},
+            'explicit pi-ultra chain': {'agy': {'billing_parent': 'claude'}, 'agy-3p': {'billing_parent': ''},
+                                        'pi-ultra': {'billing_parent': 'agy'}},
+            'explicit google-ai-ultra chain': {'agy': {'billing_parent': 'claude'}, 'agy-3p': {'billing_parent': ''},
+                                               'google-ai-ultra': {'billing_parent': 'agy'}},
+        }
+        for graph_name, graph in invalid_billing_graphs.items():
+            try:
+                _validate_patch({'pool_economics': graph})
+                message = ''
+            except ValueError as exc:
+                message = str(exc)
+            check(f'validation rejects {graph_name} with a clear billing graph error',
+                  'billing_parent' in message and ('cycle' if 'cycle' in graph_name else '2-hop chain') in message
+                  and rejects_value_error(lambda: save_policy({'pool_economics': graph}, now=now, reg_mod=reg)))
+        visible_detached = {'agy-3p': {'billing_parent': ''}}
+        reparent_econ = dict(visible_detached, agy={'billing_parent': 'claude'})
+        billing_registry = dict(registry, agents=dict(registry['agents'], **{
+            pool: {'pool': pool} for pool in ('agy', 'agy-3p', 'pi-ultra')}))
+        legacy_registry = dict(billing_registry, agents=dict(billing_registry['agents'], **{
+            'legacy-ultra': {'pool': 'google-ai-ultra'}}))
+        check('detaching only visible agy children permits reparenting when the legacy alias is absent',
+              'google-ai-ultra' not in reparent_econ
+              and _validate_patch({'pool_economics': reparent_econ}) is None
+              and _validate_patch({'pool_economics': reparent_econ}, billing_registry) is None
+              and _validate_patch({'pool_economics': {'codex': {'billing_parent': 'pi-ultra'}}}, {'agents': {}}) is None
+              and rejects_value_error(lambda: _validate_patch({'pool_economics': {'agy': {'billing_parent': 'claude'}}}, {'agents': {}})))
+        check('an explicitly bundled legacy google-ai-ultra child blocks reparenting until explicitly detached',
+              _validate_patch({'pool_economics': reparent_econ}, legacy_registry) is None
+              and rejects_value_error(lambda: _validate_patch(
+                  {'pool_economics': dict(reparent_econ, **{
+                      'google-ai-ultra': {'billing_parent': 'agy'}})}, legacy_registry))
+              and _validate_patch({'pool_economics': dict(reparent_econ, **{
+                  'google-ai-ultra': {'billing_parent': ''}})}, legacy_registry) is None)
+        check('an explicit legacy google-ai-ultra parent is honored even without a registered legacy agent',
+              all(_validate_patch({'pool_economics': reparent_econ}, reg_value,
+                                  context={'pool_economics': {'google-ai-ultra': {}}}) is None
+                  and rejects_value_error(lambda reg_value=reg_value: _validate_patch(
+                      {'pool_economics': reparent_econ}, reg_value,
+                      context={'pool_economics': {'google-ai-ultra': {'billing_parent': 'agy'}}}))
+                  and _validate_patch({'pool_economics': dict(reparent_econ, **{
+                      'google-ai-ultra': {'billing_parent': ''}})}, reg_value,
+                      context={'pool_economics': {'google-ai-ultra': {'billing_parent': 'agy'}}}) is None
+                  for reg_value in (None, billing_registry)))
+        with patch.dict(os.environ, {'AGY_ROUTING_CONFIG': os.path.join(td, 'billing-activation-routing.json')}), \
+                patch.object(reg, 'load_registry', return_value=billing_registry):
+            save_policy({'pool_economics': visible_detached}, now=now, reg_mod=reg)
+            saved_reparent = save_policy({'pool_economics': {'agy': {'billing_parent': 'claude'}}}, now=now, reg_mod=reg)
+            check('saved visible-child unbundling permits agy reparenting without an invisible alias plan',
+                  saved_reparent['pool_economics'] == reparent_econ
+                  and load_policy(reg) == saved_reparent)
+            with patch.object(reg, 'load_registry', return_value=legacy_registry):
+                save_policy({'pool_economics': {'agy': {'billing_parent': None}}}, now=now, reg_mod=reg)
+                check('explicitly bundled legacy aliases block saved parent graphs until the legacy child is detached',
+                      save_policy({'pool_economics': {'google-ai-ultra': {'billing_parent': 'agy'}}},
+                                  now=now, reg_mod=reg)['pool_economics']['google-ai-ultra']['billing_parent'] == 'agy'
+                      and rejects_value_error(lambda: save_policy({'pool_economics': {'agy': {'billing_parent': 'claude'}}},
+                                                                now=now, reg_mod=reg))
+                      and save_policy({'pool_economics': {'google-ai-ultra': {'billing_parent': ''},
+                                                         'agy': {'billing_parent': 'claude'}}},
+                                      now=now, reg_mod=reg)['pool_economics']['agy']['billing_parent'] == 'claude')
+        for standalone in ({'monthly_usd': 20}, {'billing_mode': 'api_key'}):
+            check(f'explicit parents conflict with standalone pricing across partial merges: {next(iter(standalone))}',
+                  rejects_value_error(lambda: _validate_patch({'pool_economics': {'codex': dict(
+                      standalone, billing_parent='gpt-pi')}}))
+                  and rejects_value_error(lambda: _validate_patch(
+                      {'pool_economics': {'codex': {'billing_parent': 'gpt-pi'}}},
+                      context={'pool_economics': {'codex': standalone}}))
+                  and rejects_value_error(lambda: _validate_patch({'pool_economics': {'codex': standalone}},
+                      context={'pool_economics': {'codex': {'billing_parent': 'gpt-pi'}}})))
+        check('billing graph validation uses saved parents and permits clearing a fee while bundling',
+              rejects_value_error(lambda: _validate_patch({'pool_economics': {'gpt-pi': {'billing_parent': 'kimi'}}},
+                  context={'pool_economics': {'codex': {'billing_parent': 'gpt-pi'}}}))
+              and _validate_patch({'pool_economics': {'codex': {'billing_parent': 'gpt-pi', 'monthly_usd': None}}},
+                  context={'pool_economics': {'codex': {'monthly_usd': 20}}}) is None)
+        original_plan = copy.deepcopy(plan_policy)
+        merged_plan = _merge(plan_policy, {'pool_economics': {'claude': {'monthly_usd': 25, 'billing_mode': None}}})
+        check('economics deep merge preserves other pools/fields, accepts null resets and never mutates inputs',
+              merged_plan['pool_economics']['future-plan'] == plan_policy['pool_economics']['future-plan']
+              and merged_plan['pool_economics']['claude'] == dict(plan_policy['pool_economics']['claude'], monthly_usd=25, billing_mode=None)
+              and plan_policy == original_plan)
+        saved_economics = save_policy(economics_patch, now=now, reg_mod=reg)
+        check('economics and exchange rate persist and reload with the rest of the policy',
+              saved_economics == load_policy(reg) and saved_economics['usd_cny_rate'] == 7.8
+              and saved_economics['pool_economics'] == economics_patch['pool_economics'])
+        partial_economics = save_policy({'pool_economics': {'claude': {'monthly_usd': 25}}}, now=now, reg_mod=reg)
+        check('saved per-pool patches retain sibling pools and omitted capacity fields',
+              load_policy(reg) == partial_economics and partial_economics['usd_cny_rate'] == 7.8
+              and partial_economics['pool_economics']['claude'] == {'monthly_usd': 25, 'monthly_cap_api_usd': 200}
+              and partial_economics['pool_economics']['future-plan'] == saved_economics['pool_economics']['future-plan'])
+        cleared_fields = dict.fromkeys(('billing_mode', 'monthly_usd', 'monthly_cap_api_usd', 'resets_per_month'))
+        reset_economics = save_policy({'pool_economics': {'claude': cleared_fields}}, now=now, reg_mod=reg)
+        loaded_economics = evaluate_routing(budget, reg, now=now)
+        check('individual null economics resets persist, inherit billing/default resets and restore quota fallback',
+              load_policy(reg) == reset_economics and reset_economics['pool_economics']['claude'] == cleared_fields
+              and reset_economics['pool_economics']['future-plan'] == saved_economics['pool_economics']['future-plan']
+              and loaded_economics['economics']['pools']['claude']['billing_mode'] == 'subscription'
+              and loaded_economics['economics']['pools']['claude']['resets_per_month'] == 4.33
+              and not loaded_economics['economics']['pools']['claude']['priced']
+              and candidate(loaded_economics, 'scout', 'haiku:high')['pricing_source'] == 'quota_fallback')
+        # Verify the actual legacy budget integration with stale/missing cache and
+        # expired overrides/focus. All cleanup/collectors must remain uncalled.
+        os.makedirs(os.environ['AGY_BUDGET_DIR'])
+        for filename, value in (('snapshot.json', {'collected_at': now - 1200, 'pools': {}}),
+                                ('overrides.json', {'kimi': {'cooldown_until': now - 1}})):
+            with open(os.path.join(os.environ['AGY_BUDGET_DIR'], filename), 'w') as stream:
+                json.dump(value, stream)
+        with open(os.environ['AGY_FLEET_CONFIG'], 'w') as stream:
+            json.dump({'only_agents': {'agents': ['kimi'], 'expires_at': now - 1}}, stream)
+        tracked = [os.path.join(os.environ['AGY_BUDGET_DIR'], name) for name in ('snapshot.json', 'overrides.json')] + [os.environ['AGY_FLEET_CONFIG']]
+        fingerprints = [(os.stat(p).st_mtime_ns, open(p, 'rb').read()) for p in tracked]
+        with patch.object(real_budget, 'collect_live_snapshot', side_effect=AssertionError('collector forbidden')) as collect, \
+                patch.object(real_budget, 'get_snapshot', side_effect=AssertionError('legacy refresh API forbidden')):
+            legacy = evaluate_routing(real_budget, reg, policy=base, now=now)
+            os.unlink(tracked[0])
+            missing = evaluate_routing(real_budget, reg, policy=base, now=now)
+        check('legacy stale/missing caches never collect or invent a collection timestamp', not collect.called and legacy['budget']['stale'] and missing['budget']['collected_at'] is None and not os.path.exists(tracked[0]))
+        check('read-only legacy evaluation leaves expired focus/overrides untouched', fingerprints[1:] == [(os.stat(p).st_mtime_ns, open(p, 'rb').read()) for p in tracked[1:]] and legacy['budget']['focus_pool'] is None)
+        with open(os.environ['AGY_FLEET_CONFIG'], 'w') as stream:
+            json.dump({
+                'only_agents': {'agents': ['claude'], 'expires_at': now + 3600, 'mode': 'exclude'},
+                'session_only': {'legacy-exclude': {
+                    'agents': ['kimi'], 'expires_at': now + 3600, 'mode': 'exclude'}},
+            }, stream)
+        _readonly_gate_before = open(os.environ['AGY_FLEET_CONFIG'], 'rb').read()
+        with patch.object(real_budget, 'collect_live_snapshot', side_effect=AssertionError('collector forbidden')), \
+                patch.object(real_budget, 'get_snapshot', side_effect=AssertionError('legacy refresh API forbidden')):
+            _legacy_global_exclude = evaluate_routing(real_budget, reg, policy=base, now=now)
+            _legacy_session_exclude = evaluate_routing(
+                real_budget, reg, policy=base, now=now, conv_id='legacy-exclude')
+        check('legacy read-only budget sanitizes active global/session exclude rules without writing config',
+              _legacy_global_exclude['budget']['focus_rule']['scope'] == 'global'
+              and _legacy_global_exclude['budget']['focus_rule']['mode'] == 'exclude'
+              and _legacy_global_exclude['budget']['focus_pool'] is None
+              and _legacy_session_exclude['budget']['focus_rule']['scope'] == 'session'
+              and _legacy_session_exclude['budget']['focus_rule']['agents'] == ['kimi']
+              and open(os.environ['AGY_FLEET_CONFIG'], 'rb').read() == _readonly_gate_before)
+        with open(os.environ['AGY_FLEET_CONFIG'], 'w') as stream:
+            json.dump({'only_agents': {'agents': ['kimi'], 'expires_at': now - 1}}, stream)
+        before_real_plan = tree_fingerprint()
+        with patch.object(real_budget, 'collect_live_snapshot', side_effect=AssertionError('plan collector forbidden')), \
+                patch.object(real_budget, 'get_snapshot', side_effect=AssertionError('plan refresh forbidden')):
+            real_plan = plan_for_role(real_budget, reg, 'research', now=now)
+        check('real legacy budget planning with missing cache leaves ledger, policy, focus and snapshots byte/mtime-identical',
+              real_plan['role'] == 'scout' and tree_fingerprint() == before_real_plan)
+        # T128 P1 #3: the legacy adapter must retain elapsed raw cooldown evidence.
+        p1_raw = {'kimi': {'cooldown_until': now - 1}}
+        p1_snap = {'collected_at': now, 'pools': {'kimi': {
+            'pool': 'kimi', 'conf': 'high', 'fetched_at': now - 30,
+            'weekly_rem_pct': 80.0, 'weekly_resets_at': now + 24 * 3600,
+            'window_5h_rem_pct': 90.0, 'window_5h_resets_at': now + 3600}}}
+        real_budget._atomic_write_json(real_budget._snapshot_path(), p1_snap)
+        real_budget._atomic_write_json(real_budget._overrides_path(), p1_raw)
+        p1_before = tree_fingerprint()
+        with patch.object(real_budget, 'collect_live_snapshot', side_effect=AssertionError('P1 collector forbidden')) as collect, \
+                patch.object(real_budget, 'get_snapshot', side_effect=AssertionError('P1 legacy refresh forbidden')) as refresh:
+            p1_pending = evaluate_routing(real_budget, reg, policy=base, now=now)
+            p1_kimi_gated = [c for c in p1_pending['roles']['scout']['gated_out'] if c['pool'] == 'kimi']
+            check('T128 P1 #3: legacy routing gates elapsed unconfirmed cooldown instead of recommending pending pool',
+                  real_budget.pool_refresh_pending('kimi', p1_snap['pools']['kimi'], p1_raw, now=now)
+                  and any(c['pair_id'] == 'k3:high' and c['reason'] == 'cooldown' for c in p1_kimi_gated)
+                  and all(c['pool'] != 'kimi' for role in p1_pending['roles'].values() for c in role['candidates'])
+                  and all(role['winner'].get('pool') != 'kimi' for role in p1_pending['roles'].values())
+                  and not collect.called and not refresh.called and tree_fingerprint() == p1_before)
+            # Equality at the cooldown deadline confirms recovery, even with raw override retained.
+            p1_snap['pools']['kimi']['fetched_at'] = now - 1
+            real_budget._atomic_write_json(real_budget._snapshot_path(), p1_snap)
+            p1_before = tree_fingerprint()
+            p1_recovered = evaluate_routing(real_budget, reg, policy=base, now=now)
+            check('T128 P1 #3: legacy routing admits pool after snapshot confirms cooldown recovery',
+                  candidate(p1_recovered, 'scout', 'k3:high')['pool_state'] == 'EXPIRING_SURPLUS'
+                  and not any(c['reason'] == 'cooldown' for c in p1_recovered['roles']['scout']['gated_out'] if c['pool'] == 'kimi')
+                  and not collect.called and not refresh.called and tree_fingerprint() == p1_before)
+        # --- agent_profiles: user-editable baselines, previews, earned authority, explore non-starvation ---
+        _ap_cfg = os.environ['AGY_ROUTING_CONFIG']
+        _ap_saved = open(_ap_cfg, 'rb').read() if os.path.exists(_ap_cfg) else None
+        _ap_registry_file = os.environ['AGY_AGENTS_REGISTRY']
+        _ap_registry_saved = open(_ap_registry_file, 'rb').read()
+        _ap_defaults_before = copy.deepcopy(_defaults()['agent_profiles'])
+        _ap_outcome_ids = []
+
+        def _ap_rejects(patch):
+            try:
+                save_policy(patch, now=now, reg_mod=reg)
+            except ValueError:
+                return True
+            return False
+
+        try:
+            check('agent_profiles is a policy key and the default policy has no user overrides',
+                  'agent_profiles' in POLICY_KEYS and base['agent_profiles'] == {}
+                  and _default_policy(_defaults())['agent_profiles'] == {})
+            check('BASELINE_PRESETS matches the 4 role-first tiles and legacy _preset_roles stays 3/3/5 roles',
+                  BASELINE_PRESETS == {
+                      'light': {'preset_tier': 1, 'roles': {'scout': 1, 'fast-task': 1}},
+                      'worker': {'preset_tier': 2, 'roles': {'scout': 2, 'fast-task': 2, 'project-coding': 2}},
+                      'senior': {'preset_tier': 3, 'roles': {'scout': 3, 'fast-task': 3, 'project-coding': 3,
+                                                            'review': 3, 'advisor': 3}},
+                      'reviewer': {'preset_tier': 4, 'roles': {'review': 4, 'advisor': 4}},
+                  }
+                  and _preset_roles(1) == {'scout': 1, 'fast-task': 1, 'project-coding': 1}
+                  and set(_preset_roles(4)) == {'scout', 'fast-task', 'project-coding', 'review', 'advisor'}
+                  and BASELINE_PRESETS['reviewer']['roles'] != _preset_roles(4)
+                  and BASELINE_PRESETS['light']['roles'] != _preset_roles(1))
+            saved_ap = save_policy({'agent_profiles': {
+                'newcomer': {}, 'tier-three': {'baseline_mode': 'preset', 'preset_tier': 3},
+                'hand-tuned': {'baseline_mode': 'custom', 'roles': {'scout': 1, 'project-coding': 4},
+                               'specialty_authorities': ['backend-systems', 'backend-systems']}}},
+                now=now, reg_mod=reg)['agent_profiles']
+            check('agent_profiles save normalizes auto/preset/custom entries',
+                  saved_ap == {'newcomer': {'baseline_mode': 'auto', 'preset_tier': None},
+                               'tier-three': {'baseline_mode': 'preset', 'preset_tier': 3},
+                               'hand-tuned': {'baseline_mode': 'custom', 'preset_tier': None,
+                                              'roles': {'project-coding': 4, 'scout': 1},
+                                              'specialty_authorities': ['backend-systems']}}
+                  and load_policy(reg)['agent_profiles'] == saved_ap)
+            replaced = save_policy({'agent_profiles': {'hand-tuned': {'baseline_mode': 'custom',
+                                                                      'roles': {'scout': 2}}}},
+                                   now=now, reg_mod=reg)['agent_profiles']
+            check('agent_profiles entries replace per agent instead of deep-merging',
+                  replaced['hand-tuned'] == {'baseline_mode': 'custom', 'preset_tier': None, 'roles': {'scout': 2}}
+                  and set(replaced) == {'newcomer', 'tier-three', 'hand-tuned'})
+            before_bad = load_policy(reg)
+            check('agent_profiles rejects bad modes, tiers, roles, specialties, ids and shapes',
+                  all(_ap_rejects({'agent_profiles': bad}) for bad in (
+                      [], {'x': 'auto'}, {'x': {'baseline_mode': 'turbo'}}, {'x': {'extra': 1}},
+                      {'x': {'baseline_mode': 'preset'}}, {'x': {'baseline_mode': 'preset', 'preset_tier': 5}},
+                      {'x': {'baseline_mode': 'preset', 'preset_tier': 0}},
+                      {'x': {'baseline_mode': 'preset', 'preset_tier': True}},
+                      {'x': {'baseline_mode': 'preset', 'preset_tier': 2.0}},
+                      {'x': {'roles': {'no-such-role': 2}}}, {'x': {'roles': {'scout': 5}}},
+                      {'x': {'roles': {'scout': True}}}, {'x': {'roles': {'scout': 2.5}}},
+                      {'x': {'roles': ['scout']}}, {'x': {'specialty_authorities': ['no-such-specialty']}},
+                      {'x': {'specialty_authorities': 'backend-systems'}},
+                      {'../x': {}}, {'': {}}, {'a' * 65: {}}, {'bad id': {}}, {1: {}}))
+                  and load_policy(reg) == before_bad)
+            check('agent_profiles accepts custom roles and specialties once they exist',
+                  _ap_rejects({'agent_profiles': {'x': {'roles': {'ap-role': 3}}}})
+                  and not save_custom_role('ap-role', dict(label='AP', mode='write', min_tier=2, deadline_s=120,
+                                                           inherit_from='project-coding'), now=now, reg_mod=reg) is None
+                  and not _ap_rejects({'agent_profiles': {'x': {'roles': {'ap-role': 3}}}}))
+            check('deleting a custom role prunes it from agent_profiles',
+                  delete_custom_role('ap-role', now=now, reg_mod=reg)['agent_profiles']['x']['roles'] == {})
+            cleared = save_policy({'agent_profiles': {'x': None, 'tier-three': None, 'ghost': None}},
+                                  now=now, reg_mod=reg)['agent_profiles']
+            check('agent_profiles null entry deletes only that override',
+                  set(cleared) == {'newcomer', 'hand-tuned'} and set(load_policy(reg)['agent_profiles']) == set(cleared))
+            save_policy({'agent_profiles': {aid: None for aid in cleared}}, now=now, reg_mod=reg)
+            check('agent_profiles can be fully cleared and curated defaults are never mutated',
+                  load_policy(reg)['agent_profiles'] == {} and _defaults()['agent_profiles'] == _ap_defaults_before)
+
+            check('incoming agent_profiles rejects empty custom roles and explicit empty roles maps',
+                  all(_ap_rejects({'agent_profiles': {'empty-rej': spec}}) for spec in (
+                      {'baseline_mode': 'custom'},
+                      {'baseline_mode': 'custom', 'roles': {}},
+                      {'baseline_mode': 'custom', 'roles': None},
+                      {'baseline_mode': 'preset', 'preset_tier': 4, 'roles': {}},
+                      {'baseline_mode': 'auto', 'roles': {}},
+                  )) and load_policy(reg)['agent_profiles'] == {})
+            for _norm_bad in ({'baseline_mode': 'custom'}, {'baseline_mode': 'custom', 'roles': {}},
+                              {'baseline_mode': 'preset', 'preset_tier': 4, 'roles': {}}):
+                try:
+                    normalize_agent_profile(_norm_bad)
+                    _norm_raised = False
+                except ValueError:
+                    _norm_raised = True
+                check('normalize_agent_profile rejects empty roles: ' + str(_norm_bad), _norm_raised)
+            save_custom_role('sole-prune-role', dict(label='Sole', mode='write', min_tier=2,
+                                                     deadline_s=120, inherit_from='project-coding'),
+                             now=now, reg_mod=reg)
+            save_policy({'agent_profiles': {
+                'haiku': {'baseline_mode': 'preset', 'preset_tier': 4, 'roles': {'sole-prune-role': 4}},
+                'newcomer': {'baseline_mode': 'custom', 'roles': {'sole-prune-role': 3}},
+            }}, now=now, reg_mod=reg)
+            pruned_policy = delete_custom_role('sole-prune-role', now=now, reg_mod=reg)
+            loaded_pruned = load_policy(reg)['agent_profiles']
+            haiku_empty = {'baseline_mode': 'preset', 'preset_tier': 4, 'roles': {}}
+            custom_empty = {'baseline_mode': 'custom', 'roles': {}}
+            pv_pruned = agent_baseline_preview('haiku', reg_mod=reg, registry=registry,
+                                               policy={'agent_profiles': {'haiku': haiku_empty}})
+            check('post-prune empty roles {} survive storage and grant zero review/advisor/T2 roles',
+                  pruned_policy['agent_profiles']['haiku']['roles'] == {}
+                  and loaded_pruned.get('haiku', {}).get('roles') == {}
+                  and loaded_pruned.get('newcomer', {}).get('roles') == {}
+                  and _apply_agent_profile_override(None, haiku_empty)['roles'] == {}
+                  and _apply_agent_profile_override(None, custom_empty)['roles'] == {}
+                  and pv_pruned['roles'] == {} and pv_pruned['prior_s0_by_role'] == {}
+                  and 'review' not in pv_pruned['roles'] and 'advisor' not in pv_pruned['roles'])
+            save_policy({'agent_profiles': {'haiku': None, 'newcomer': None}}, now=now, reg_mod=reg)
+            check('empty-role prune cleanup leaves stored overrides empty', load_policy(reg)['agent_profiles'] == {})
+
+            fx = dict(registry)
+            fx['agents'] = dict(registry['agents'], **{
+                'haiku-copy': dict(registry['agents']['haiku'], model=registry['agents']['haiku']['model']),
+                'sol-copy': dict(registry['agents']['sol'], model=registry['agents']['sol']['model']),
+                'newcomer': dict(route='pi', pool='gpt-pi', thinking_levels=['low', 'high'],
+                                 default_thinking='high', model='mystery-x1')})
+            _preview = lambda aid, ap=None: agent_baseline_preview(  # noqa: E731
+                aid, reg_mod=reg, registry=fx, policy={'agent_profiles': ap or {}})
+            tier_preview = {t: _preview('newcomer', {'newcomer': {'baseline_mode': 'preset', 'preset_tier': t}})
+                            for t in (1, 2, 3, 4)}
+            check('preview: user preset tiers give exact Prior S0 72/82/90/95',
+                  all(pv['source'] == 'user' and pv['baseline_mode'] == 'preset' and pv['preset_tier'] == t
+                      and pv['has_user_override'] for t, pv in tier_preview.items())
+                  and [tier_preview[t]['prior_s0_by_role']['project-coding'] for t in (1, 2, 3, 4)]
+                  == [72.0, 82.0, 90.0, 95.0]
+                  and set(tier_preview[1]['roles']) == set(tier_preview[2]['roles']) == {'scout', 'fast-task', 'project-coding'}
+                  and set(tier_preview[3]['roles']) == set(tier_preview[4]['roles']) == {
+                      'scout', 'fast-task', 'project-coding', 'review', 'advisor'}
+                  and tier_preview[4]['prior_s0_by_role']['review'] == 95.0)
+            explicit_preview = _preview('newcomer', {'newcomer': {'baseline_mode': 'preset', 'preset_tier': 4,
+                                                                  'roles': {'review': 3}}})
+            custom_preview = _preview('newcomer', {'newcomer': {'baseline_mode': 'custom', 'roles': {'scout': 1, 'review': 4},
+                                                                'specialty_authorities': ['frontend-ux']}})
+            check('preview: explicit roles are honored for preset and custom baselines',
+                  explicit_preview['roles'] == {'review': 3} and explicit_preview['prior_s0_by_role'] == {'review': 90.0}
+                  and custom_preview['source'] == 'user' and custom_preview['baseline_mode'] == 'custom'
+                  and custom_preview['roles'] == {'scout': 1, 'review': 4}
+                  and custom_preview['prior_s0_by_role'] == {'scout': 72.0, 'review': 95.0}
+                  and custom_preview['specialty_authorities'] == ['frontend-ux'])
+            auto_preview = _preview('newcomer', {'newcomer': {}})
+            check('preview: user_auto is the neutral T2 82% baseline',
+                  auto_preview['source'] == 'user_auto' and auto_preview['baseline_mode'] == 'auto'
+                  and auto_preview['preset_tier'] is None and auto_preview['has_user_override']
+                  and auto_preview['roles'] == AUTO_BASELINE_ROLES
+                  and set(auto_preview['prior_s0_by_role'].values()) == {82.0}
+                  and auto_preview['specialty_authorities'] == []
+                  and auto_preview['base_source'] == 'fallback'
+                  and auto_preview['base_roles'] == AUTO_BASELINE_ROLES)
+            donor_auto = _preview('sol-copy', {'sol-copy': {'baseline_mode': 'auto'}})
+            curated_auto = _preview('haiku', {'haiku': {'baseline_mode': 'auto'}})
+            donor_auto_roles = dict(_ap_defaults_before['sol']['roles'])
+            check('preview: auto preserves curated/donor roles while fallback auto keeps neutral T2',
+                  donor_auto['roles'] == donor_auto_roles == {'project-coding': 4, 'review': 3, 'advisor': 4}
+                  and donor_auto['source'] == 'user_auto' and donor_auto['has_user_override']
+                  and donor_auto['base_source'] == 'donor' and donor_auto['base_roles'] == donor_auto_roles
+                  and donor_auto['prior_s0_by_role'] == {'project-coding': 95.0, 'review': 90.0, 'advisor': 95.0}
+                  and curated_auto['roles'] == _ap_defaults_before['haiku']['roles']
+                  and curated_auto['base_source'] == 'curated'
+                  and curated_auto['base_roles'] == _ap_defaults_before['haiku']['roles']
+                  and effective_agent_profiles(reg, registry=fx, policy={'agent_profiles': {
+                      'sol-copy': {'baseline_mode': 'auto'}}})['sol-copy']['_baseline_source'] == 'user_auto')
+            check('_apply_agent_profile_override base_source controls auto role inheritance and never mutates base',
+                  _apply_agent_profile_override({'roles': {'review': 4}}, {'baseline_mode': 'auto'},
+                                                base_source='donor')['roles'] == {'review': 4}
+                  and _apply_agent_profile_override({'roles': {'review': 4}}, {'baseline_mode': 'auto'},
+                                                    base_source='fallback')['roles'] == AUTO_BASELINE_ROLES
+                  and _apply_agent_profile_override({'roles': {}}, {'baseline_mode': 'auto'},
+                                                    base_source='curated')['roles'] == AUTO_BASELINE_ROLES
+                  and _apply_agent_profile_override({'roles': {'advisor': 3}}, {'baseline_mode': 'auto'})['roles'] == {'advisor': 3}
+                  and _resolve_agent_profile('unknown-x', {'model': 'nobody/unknown-x'}, {}, {}, 'pi', {})['roles'] == AUTO_BASELINE_ROLES)
+            curated_preview, donor_preview = _preview('haiku'), _preview('haiku-copy')
+            fallback_preview, unregistered_preview = _preview('newcomer'), _preview('not-registered')
+            check('preview: curated, donor and fallback sources report honest baselines',
+                  curated_preview['source'] == 'curated' and curated_preview['baseline_mode'] == 'curated'
+                  and not curated_preview['has_user_override']
+                  and curated_preview['base_source'] == 'curated'
+                  and curated_preview['base_roles'] == _ap_defaults_before['haiku']['roles']
+                  and curated_preview['roles'] == _ap_defaults_before['haiku']['roles']
+                  and curated_preview['prior_s0_by_role'] == {
+                      rid: round(TIER_PRIORS[t] * 100.0, 1) for rid, t in _ap_defaults_before['haiku']['roles'].items()}
+                  and donor_preview['source'] == 'donor' and donor_preview['roles'] == curated_preview['roles']
+                  and donor_preview['base_source'] == 'donor' and donor_preview['base_roles'] == curated_preview['roles']
+                  and donor_preview['specialty_authorities'] == []
+                  and fallback_preview['source'] == unregistered_preview['source'] == 'fallback'
+                  and fallback_preview['base_source'] == 'fallback'
+                  and fallback_preview['roles'] == fallback_preview['base_roles'] == AUTO_BASELINE_ROLES
+                  and fallback_preview['baseline_mode'] == 'auto' and not fallback_preview['has_user_override']
+                  and set(fallback_preview['prior_s0_by_role'].values()) == {82.0})
+            user_over_curated = _preview('haiku', {'haiku': {'baseline_mode': 'preset', 'preset_tier': 1}})
+            bulk = all_agent_baselines(reg, registry=fx, policy={'agent_profiles': {
+                'newcomer': {}, 'proposed-only': {'baseline_mode': 'preset', 'preset_tier': 4}}})
+            check('preview: overrides replace curated roles; bulk preview matches single previews and is JSON-safe',
+                  user_over_curated['source'] == 'user' and set(user_over_curated['prior_s0_by_role'].values()) == {72.0}
+                  and bulk['newcomer'] == auto_preview and bulk['haiku'] == curated_preview
+                  and bulk['proposed-only']['source'] == 'user' and set(fx['agents']) <= set(bulk)
+                  and json.loads(json.dumps(bulk, allow_nan=False)) == bulk
+                  and _defaults()['agent_profiles'] == _ap_defaults_before)
+            check('effective_agent_profiles layers overrides without touching curated defaults',
+                  effective_agent_profiles(reg, registry=fx, policy={'agent_profiles': {
+                      'haiku': {'baseline_mode': 'preset', 'preset_tier': 4}}})['haiku']['_profile_source'] == 'user'
+                  and '_profile_source' not in effective_agent_profiles(reg, registry=fx, policy={})['haiku']
+                  and _defaults()['agent_profiles'] == _ap_defaults_before)
+
+            with open(_ap_registry_file, 'w') as stream:
+                json.dump(fx, stream)
+            ap_policy = _merge(base, {'agent_profiles': {
+                'newcomer': {}, 'haiku': {'baseline_mode': 'preset', 'preset_tier': 4}}})
+            ap_result = evaluate(ap_policy, only_roles=['scout', 'advisor'])
+            ap_newcomer, ap_haiku = candidate(ap_result, 'scout', 'newcomer:high'), candidate(ap_result, 'scout', 'haiku:high')
+            check('routing resolves user baselines: auto is neutral T2, preset overrides curated tier',
+                  ap_newcomer['tier'] == 2 and ap_newcomer['baseline_source'] == 'user_auto'
+                  and ap_haiku['tier'] == 4 and ap_haiku['baseline_source'] == 'user'
+                  and candidate(evaluate(only_roles=['scout']), 'scout', 'haiku:high')['baseline_source'] is None
+                  and candidate(evaluate(only_roles=['scout']), 'scout', 'newcomer:high')['tier'] == 2)
+
+            # Earned specialty promotion on an agent with no static authority.
+            def sol_rows(n, clean):
+                made = []
+                for i in range(n):
+                    made.append(run('sol', 'high', role='advisor', exit_class='ok'))
+                    outcomes[made[-1]['run_id']] = {'label': 'clean' if i < clean else 'rework', 'source': 'user'}
+                    _ap_outcome_ids.append(made[-1]['run_id'])
+                return made
+            spec_policy = _merge(base, {'role_overrides': {'advisor': {'specialty': 'ui-design'}}})
+            no_evidence = candidate(evaluate(spec_policy, only_roles=['advisor']), 'advisor', 'sol:high')
+            rows_before = len(rows)
+            rows.extend(sol_rows(12, 12))
+            earned = evaluate(spec_policy, only_roles=['advisor'])
+            earned_sol, earned_opus = candidate(earned, 'advisor', 'sol:high'), candidate(earned, 'advisor', 'opus:high')
+            general = candidate(evaluate(only_roles=['advisor']), 'advisor', 'sol:high')
+            check('earned authority: n>=10, rated_n>=5, p_clean>=0.88 promotes a non-authority agent under --specialty',
+                  not no_evidence['authority_match'] and no_evidence['authority_source'] is None
+                  and earned_sol['n'] >= 10 and earned_sol['rated_n'] >= 5 and earned_sol['p_clean'] >= 0.88
+                  and earned_sol['authority_match'] and earned_sol['authority_source'] == 'earned'
+                  and earned_opus['authority_match'] and earned_opus['authority_source'] == 'static'
+                  and not general['authority_match'] and general['authority_source'] is None)
+            del rows[rows_before:]
+            for weak_rows, why in ((sol_rows(12, 12)[:4], 'too few rows'), (sol_rows(12, 6), 'low p_clean')):
+                rows[rows_before:] = weak_rows
+                weak = candidate(evaluate(spec_policy, only_roles=['advisor']), 'advisor', 'sol:high')
+                check(f'earned authority: {why} stays unpromoted', not weak['authority_match']
+                      and weak['authority_source'] is None)
+            degraded_rows = sol_rows(12, 12)
+            for bad_run in degraded_rows[:2]:  # newest rows (ts = now - seq)
+                bad_run['exit_class'], bad_run['exit_code'] = 'error', 1
+                outcomes[bad_run['run_id']] = {'label': 'fail', 'source': 'user'}
+            rows[rows_before:] = degraded_rows
+            degraded_sol = candidate(evaluate(spec_policy, only_roles=['advisor']), 'advisor', 'sol:high')
+            check('earned authority: degraded agents are never promoted',
+                  degraded_sol['degraded'] and not degraded_sol['authority_match'])
+            del rows[rows_before:]
+
+            # Explore non-starvation: the hint reaches an unknown auto_trial agent under --specialty.
+            def explore_selected(authority_available, cand_overrides):
+                winner = dict(pair_id='w:high', agent_id='w', pool='pool-a', ec=dict(rank_total=1.0, total=1.0))
+                cand = dict(pair_id='u:high', agent_id='u', thinking='high', pool='pool-a', family='x', n=0,
+                            authority_match=False, is_trial=True, baseline_source='user_auto',
+                            ec=dict(rank_total=1.4, total=1.4))
+                cand.update(cand_overrides)
+                return dict(selected_specialty='backend-systems' if authority_available else None,
+                            authority_available=authority_available, candidates=[winner, cand]), winner
+            hint_args = dict(role='scout', hard_timeout=180, mode='write')
+            sel, win = explore_selected(True, {})
+            check('explore hint reaches a same-pool user_auto/auto_trial newcomer when authority is preferred',
+                  (_pick_explore_candidate(sel, win, **hint_args) or {}).get('agent_id') == 'u')
+            sel, win = explore_selected(False, {})
+            check('explore hint keeps legacy cross-pool and EC-band rules without a specialty preference',
+                  _pick_explore_candidate(sel, win, **hint_args) is None)
+            check('explore hint still rejects degraded, high-n, far-EC and non-trial candidates under authority',
+                  all(_pick_explore_candidate(*explore_selected(True, ovr), **hint_args) is None for ovr in (
+                      {'degraded': True}, {'n': 5}, {'ec': dict(rank_total=2.0, total=2.0)},
+                      {'is_trial': False, 'baseline_source': None})))
+            sel, win = explore_selected(True, {'n': 4, 'is_trial': True, 'baseline_source': None})
+            check('explore hint admits auto_trial candidates with n<5 under authority preference',
+                  (_pick_explore_candidate(sel, win, **hint_args) or {}).get('n') == 4)
+
+            # End to end: a user-declared authority on one agent must not starve the unknown newcomer.
+            ap_profiles = {'newcomer': {}, 'haiku': {'baseline_mode': 'preset', 'preset_tier': 3,
+                                                       'specialty_authorities': ['backend-systems']}}
+            ap_scout_policy = _merge(base, {'agent_profiles': ap_profiles})
+            save_policy({'agent_profiles': ap_profiles}, now=now, reg_mod=reg)
+            plan_specialty = plan_for_role(budget, reg, 'scout', specialty='backend-systems', now=now)
+            spec_scout = evaluate(ap_scout_policy, only_roles=['scout'],
+                                  role_overrides={'scout': {'specialty': 'backend-systems'}})['roles']['scout']
+            newcomer_c = next(c for c in spec_scout['candidates'] if c['agent_id'] == 'newcomer')
+            narrowed = dict(spec_scout, candidates=[c for c in spec_scout['candidates']
+                                                    if c['agent_id'] in ('newcomer', spec_scout['winner']['agent_id'])])
+            newcomer_hint = _pick_explore_candidate(narrowed, spec_scout['winner'], role='scout', hard_timeout=180,
+                                                    mode='read-only')
+            check('plan --specialty: user-declared authority wins, newcomer stays trial-eligible and is hinted',
+                  spec_scout['authority_available'] and spec_scout['winner']['agent_id'] == 'haiku'
+                  and spec_scout['winner']['authority_match'] and spec_scout['winner']['authority_source'] == 'static'
+                  and not newcomer_c['authority_match'] and newcomer_c['is_trial'] and newcomer_c['n'] == 0
+                  and newcomer_c['baseline_source'] == 'user_auto'
+                  and plan_specialty['agent_id'] == 'haiku' and plan_specialty['explore_candidate'] is not None
+                  and plan_specialty['explore_candidate']['n'] < EXPLORE_TRIAL_MAX_N
+                  and (newcomer_hint or {}).get('agent_id') == 'newcomer'
+                  and bool(json.dumps(plan_specialty, allow_nan=False)))
+        finally:
+            for _rid in _ap_outcome_ids:
+                outcomes.pop(_rid, None)
+            with open(_ap_registry_file, 'wb') as stream:
+                stream.write(_ap_registry_saved)
+            if _ap_saved is None:
+                if os.path.exists(_ap_cfg):
+                    os.unlink(_ap_cfg)
+            else:
+                with open(_ap_cfg, 'wb') as stream:
+                    stream.write(_ap_saved)
+        check('agent_profiles self-tests restored registry and policy state',
+              open(_ap_registry_file, 'rb').read() == _ap_registry_saved
+              and load_policy(reg)['agent_profiles'] == {})
+
+        _obs_before = evaluate()
+        _obs_rows_len, _obs_outcomes = len(rows), copy.deepcopy(outcomes)
+        _native_specs = [
+            dict(role='scout', adapter='agy-native', exit_class='ok', exit_code=0, duration_s=5, cost_api_eq=0.01),
+            dict(role='scout', adapter='agy-native', exit_class='error', exit_code=1, duration_s=5, cost_api_eq=0.01),
+            dict(role='scout', adapter='agy-native', exit_class='cancelled', exit_code=130, duration_s=5),
+            dict(role='project-coding', mode='write', telemetry_only=True, adapter='pi', exit_class='error', exit_code=1, duration_s=5),
+            dict(role='scout', adapter='agy-native', exit_class='ok', exit_code=0, specialty='native-only-spec', label='security token audit'),
+        ]
+        for _spec in _native_specs:
+            _nr = run('haiku', 'high', **_spec)
+            rows.append(_nr)
+            outcomes[_nr['run_id']] = {'label': 'fail', 'source': 'user'}
+        _obs_after = evaluate()
+        check('routing output identical after injecting native success/failure/cancelled rows',
+              _obs_before == _obs_after
+              and json.dumps(_obs_before, sort_keys=True, allow_nan=False) == json.dumps(_obs_after, sort_keys=True, allow_nan=False))
+        check('taxonomy discovery ignores observation-only rows',
+              discover_taxonomy_suggestions(rows, base, registry, {'proposals': [], 'dismissed': []})
+              == discover_taxonomy_suggestions(rows[:_obs_rows_len], base, registry, {'proposals': [], 'dismissed': []}))
+        del rows[_obs_rows_len:]
+        outcomes.clear()
+        outcomes.update(_obs_outcomes)
+        check('all routing self-tests make zero network/subprocess calls', all(not guard.called for guard in guards))
+    for name, ok in tests:
+        print(f"[{'PASS' if ok else 'FAIL'}] {name}")
+    passed = sum(ok for _, ok in tests)
+    print(f'Summary: {passed}/{len(tests)} passed')
+    return int(passed != len(tests))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--self-test', action='store_true')
+    parser.add_argument('--simulate-no-burn', action='store_true')
+    parser.add_argument('--conv-id', dest='root_conv_id', default=None,
+                        help='Conversation id for session-scoped gate rules (default: $ANTIGRAVITY_CONVERSATION_ID)')
+    sub = parser.add_subparsers(dest='cmd')
+    propose = sub.add_parser('propose', help='Propose, list, approve or dismiss elastic task types')
+    actions = propose.add_mutually_exclusive_group()
+    actions.add_argument('--list', action='store_true')
+    actions.add_argument('--approve', metavar='KIND:ID')
+    actions.add_argument('--dismiss', metavar='KIND:ID')
+    propose.add_argument('--kind', choices=('role', 'specialty'))
+    propose.add_argument('--id')
+    propose.add_argument('--label')
+    propose.add_argument('--description')
+    propose.add_argument('--mode', choices=tuple(ROLE_MODES))
+    propose.add_argument('--min-tier', type=int, choices=range(1, 5))
+    propose.add_argument('--deadline', type=float)
+    propose.add_argument('--inherit-from', choices=tuple(ROLES))
+    propose.add_argument('--requires')
+    propose.add_argument('--authority')
+    propose.add_argument('--reason', default='')
+    propose.add_argument('--sample-count', type=int, default=1)
+    propose.add_argument('--json', action='store_true')
+    plan = sub.add_parser('plan', help='Read-only execution plan for one action role')
+    plan.add_argument('--role', required=True)
+    plan.add_argument('--specialty')
+    plan.add_argument('--no-burn', action='store_true')
+    plan.add_argument('--conv-id')
+    plan.add_argument('--json', action='store_true')
+    fb = sub.add_parser('fallback', help='Pick quota fallback agent excluding failed pool')
+    fb.add_argument('--failed-agent', default='')
+    fb.add_argument('--failed-pool', default='')
+    fb.add_argument('--mode', default='read-only', choices=('read-only', 'write'))
+    fb.add_argument('--role', default='')
+    fb.add_argument('--specialty', default=None)
+    fb.add_argument('--conv-id', default=None)
+    fb.add_argument('--allow-unverified-readonly', action='store_true')
+    fb.add_argument('--stateful', action='store_true')
+    fb.add_argument('--exclude-pool', action='append', default=[])
+    fb.add_argument('--json', action='store_true')
+    args = parser.parse_args()
+    if args.self_test:
+        return run_self_tests()
+    if args.cmd == 'propose':
+        reg_mod = _sibling('agent-registry.py')
+        try:
+            if args.list:
+                result = dict(ok=True, **evaluate_routing(
+                    _sibling('agent-budget.py'), reg_mod)['taxonomy_proposals'])
+            elif args.approve or args.dismiss:
+                target = args.approve or args.dismiss
+                if target.count(':') != 1:
+                    raise ValueError('proposal target must be kind:id')
+                kind, item_id = target.split(':')
+                _validate_proposal_key(kind, item_id)
+                if args.dismiss:
+                    result = dict(ok=True, dismissed=dismiss_taxonomy_proposal(kind, item_id))
+                else:
+                    override = None
+                    state = load_taxonomy_proposals()
+                    if not any((p['kind'], p['id']) == (kind, item_id) for p in state['proposals']):
+                        suggestions = evaluate_routing(_sibling('agent-budget.py'), reg_mod)['taxonomy_proposals']['suggested']
+                        override = next((p['spec'] for p in suggestions
+                                         if (p['kind'], p['id']) == (kind, item_id)), None)
+                    saved, approved = approve_taxonomy_proposal(kind, item_id, spec_override=override, reg_mod=reg_mod)
+                    result = dict(ok=True, approved=approved, policy=saved)
+            else:
+                if not args.kind or not args.id or not args.label:
+                    raise ValueError('creating a proposal requires --kind, --id and --label')
+                spec = dict(label=args.label)
+                if args.requires is not None:
+                    spec['requires'] = [s.strip() for s in args.requires.split(',') if s.strip()]
+                if args.kind == 'role':
+                    spec.update({key: value for key, value in dict(
+                        description=args.description, mode=args.mode, min_tier=args.min_tier,
+                        deadline_s=args.deadline, inherit_from=args.inherit_from).items() if value is not None})
+                    if args.authority is not None:
+                        raise ValueError('--authority is only valid for specialty proposals')
+                else:
+                    if any(value is not None for value in
+                           (args.description, args.mode, args.min_tier, args.deadline, args.inherit_from)):
+                        raise ValueError('description, mode, min-tier, deadline and inherit-from are role fields')
+                    if args.authority is not None:
+                        spec['authority_agents'] = [s.strip() for s in args.authority.split(',') if s.strip()]
+                result = dict(ok=True, proposal=propose_taxonomy_item(
+                    args.kind, args.id, spec, reason=args.reason, sample_count=args.sample_count, reg_mod=reg_mod))
+        except (ValueError, PolicyNotFound) as exc:
+            if args.json:
+                print(json.dumps(dict(ok=False, error=str(exc)), allow_nan=False))
+            else:
+                print(f'Proposal error: {exc}', file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(result, allow_nan=False))
+        elif args.list:
+            for group in ('pending', 'suggested'):
+                print(group.title() + ':')
+                for record in result[group]:
+                    print(f"  {record['kind']}:{record['id']} — {record['label']} ({record['sample_count']} samples)")
+        else:
+            action = 'approved' if args.approve else 'dismissed' if args.dismiss else 'proposal'
+            record = result[action]
+            print(f"{action.title()}: {record['kind']}:{record['id']}")
+        return 0
+    if args.cmd == 'fallback':
+        result = pick_quota_fallback(
+            _sibling('agent-budget.py'), _sibling('agent-registry.py'),
+            failed_agent=args.failed_agent or '', failed_pool=args.failed_pool or '',
+            mode=args.mode, role=args.role or '', specialty=args.specialty,
+            conv_id=args.conv_id or args.root_conv_id or os.environ.get('ANTIGRAVITY_CONVERSATION_ID') or None,
+            allow_unverified_readonly=bool(args.allow_unverified_readonly),
+            stateful=bool(args.stateful), exclude_pools=list(args.exclude_pool or []))
+        print(json.dumps(result, allow_nan=False))
+        return 0 if result.get('ok') else 3
+    if args.cmd == 'plan':
+        try:
+            result = plan_for_role(
+                _sibling('agent-budget.py'), _sibling('agent-registry.py'), args.role,
+                specialty=args.specialty, simulate_no_burn=args.no_burn,
+                conv_id=args.conv_id or args.root_conv_id or os.environ.get('ANTIGRAVITY_CONVERSATION_ID') or None)
+        except ValueError as exc:
+            if args.json:
+                print(json.dumps({'ok': False, 'error': str(exc)}, allow_nan=False))
+            else:
+                print(f'Plan error: {exc}', file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(result, allow_nan=False))
+        else:
+            print(f"{result['role']}: {result['status']} — {result['executor'] or 'no executor'} ({result['mode']})")
+            print(f"Check in: {result['recommended_checkin_s']}s; hard timeout: {result['hard_timeout_s']}s; "
+                  f"inspection: {'required' if result['inspection_required'] else 'optional'}")
+            print(result['suggested_cmd'] or 'Blocked: ' + ', '.join(result['reasons']))
+            ec_cand = result.get('explore_candidate')
+            if ec_cand:
+                print(f"Explore candidate: {ec_cand['pair_id']} (pool={ec_cand['pool']}, "
+                      f"n={ec_cand['n']}, {ec_cand['ec_delta']:+.3f} ec) — {ec_cand['suggested_cmd']}")
+        return 0
+    result = evaluate_routing(_sibling('agent-budget.py'), _sibling('agent-registry.py'),
+                              simulate_no_burn=args.simulate_no_burn,
+                              conv_id=args.root_conv_id or os.environ.get('ANTIGRAVITY_CONVERSATION_ID') or None)
+    print(json.dumps(result, indent=2, allow_nan=False))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

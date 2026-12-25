@@ -1,0 +1,460 @@
+#!/usr/bin/env bash
+# yf / aw - portable YieldFleet launcher that keeps /tasks rows clean.
+# Reads agents, aliases, pools, and thinking defaults via agent-registry.py.
+#
+# Usage:
+#   aw <agent-or-alias> ["short label"] [--quick|--ephemeral|--eng] [agent-delegate options...] -- "<prompt>"
+#   yf --version | -V
+#   yf gate <on|off|ask|auto|deny> | fleet <subcommand...>
+#   aw list [--json]
+#   aw discover [--json] [--all]
+#   aw budget [--brief|--refresh|--markdown|--json|pick|set ...]
+#   aw plan --role <role> [--specialty <spec>] [--json]
+#   aw propose [--list|--approve kind:id|--dismiss kind:id|--kind role|specialty --id slug --label label] [--json]
+#   aw run --role <role> [--specialty <spec>] [--owns PATH ...] -- "<prompt>"
+#   aw inspect <executor_run_id> [--json]
+#   aw panel [ensure|serve|pair|revoke|stop|--lan|--open|--port N]
+#   aw rate <run_id> <clean|rework|takeover|fail|unrated> [--note TEXT] [--user]
+#   aw workflow <new | done [verdict] [opts] | status [--workspace DIR] [--workflow ID] | verdict <wf_id> <verdict> [opts] | close <wf_id> <closure> [opts]>
+#   aw main-rate [<conversation_id>|current] <clean|drifted|stalled|unrated> [--rated-through TS] [--note TEXT]
+#
+# Examples:
+#   aw sol "audit reserve.py lock" -- "Inspect reserve.py..."
+#   aw astra "deep backend review" -s /tmp/agy-del-rev -- "Review..."
+#   aw k3 "quick check" --quick -- "Read first 20 lines..."
+#   aw k3.1 "refactor engine" --eng -s /tmp/agy-del-k3 -- "Refactor..."
+#   aw spark "add unit tests" --write --contributor off -- "Write..."
+#   aw opus "review UX flow" --ephemeral -- "Critique..."
+set -uo pipefail
+
+INVOKED_CLI_NAME="$(basename "$0")"
+if [[ -n "$INVOKED_CLI_NAME" ]]; then
+  export AGY_FLEET_CLI_NAME="${AGY_FLEET_CLI_NAME:-$INVOKED_CLI_NAME}"
+fi
+
+PYTHON_BIN="${AGY_FLEET_PYTHON:-$(command -v python3 || echo /usr/bin/python3)}"
+FLEET_ROOT="$("$PYTHON_BIN" -c 'import os,sys; print(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))))' "${BASH_SOURCE[0]}")"
+DELEGATE="$FLEET_ROOT/scripts/agent-delegate.sh"
+if [[ -z "${AGY_FLEET_DATA+x}" && -f "$FLEET_ROOT/.agy-fleet-install.json" ]]; then
+  INSTALL_CONFIG="$("$PYTHON_BIN" - "$FLEET_ROOT/.agy-fleet-install.json" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        config_dir = json.load(stream).get("config_dir")
+    if isinstance(config_dir, str) and config_dir:
+        print(config_dir)
+except (OSError, ValueError, AttributeError):
+    pass
+PY
+)"
+  if [[ -n "$INSTALL_CONFIG" ]]; then
+    export AGY_FLEET_DATA="$INSTALL_CONFIG"
+  fi
+fi
+[[ $# -ge 1 ]] || set -- --help
+case "$1" in
+  -h|--help)
+    sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    echo ""
+    exec "$DELEGATE" --help
+    ;;
+  -V|--version)
+    exec "$PYTHON_BIN" -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$FLEET_ROOT/plugin.json"
+    ;;
+  gate|fleet)
+    exec "$PYTHON_BIN" "$FLEET_ROOT/scripts/fleet-gate.py" --cmd "${*:2}"
+    ;;
+  list)
+    exec "$PYTHON_BIN" "$FLEET_ROOT/scripts/agent-registry.py" list "${@:2}"
+    ;;
+  discover)
+    exec "$PYTHON_BIN" "$FLEET_ROOT/scripts/agent-discover.py" "${@:2}"
+    ;;
+  plan)
+    exec "$PYTHON_BIN" "$FLEET_ROOT/scripts/agent-routing.py" plan "${@:2}"
+    ;;
+  propose)
+    exec "$PYTHON_BIN" "$FLEET_ROOT/scripts/agent-routing.py" propose "${@:2}"
+    ;;
+  run)
+    exec "$PYTHON_BIN" "$FLEET_ROOT/scripts/agent-runtime.py" run "${@:2}"
+    ;;
+  inspect)
+    exec "$PYTHON_BIN" "$FLEET_ROOT/scripts/agent-runtime.py" inspect "${@:2}"
+    ;;
+  budget|quota)
+    case "${2:-}" in
+      status|pick|set|record|--self-test|-h|--help)
+        exec "$PYTHON_BIN" "$FLEET_ROOT/scripts/agent-budget.py" "${@:2}"
+        ;;
+      *)
+        exec "$PYTHON_BIN" "$FLEET_ROOT/scripts/agent-budget.py" status "${@:2}"
+        ;;
+    esac
+    ;;
+  panel|ui|web)
+    case "${2:-}" in
+      ensure|serve|pair|revoke|stop|--self-test|-h|--help)
+        exec "$PYTHON_BIN" "$FLEET_ROOT/scripts/fleet-panel.py" "${@:2}"
+        ;;
+      *)
+        exec "$PYTHON_BIN" "$FLEET_ROOT/scripts/fleet-panel.py" ensure --open "${@:2}"
+        ;;
+    esac
+    ;;
+  rate|outcome)
+    RUN_ID=""
+    LABEL=""
+    SOURCE="orchestrator"
+    EXTRA=()
+    shift
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --run-id)
+          [[ $# -ge 2 ]] || { echo "aw rate: missing value for $1" >&2; exit 2; }
+          RUN_ID="${2:-}"; shift 2 ;;
+        --run-id=*) RUN_ID="${1#*=}"; shift ;;
+        --label)
+          [[ $# -ge 2 ]] || { echo "aw rate: missing value for $1" >&2; exit 2; }
+          LABEL="${2:-}"; shift 2 ;;
+        --label=*) LABEL="${1#*=}"; shift ;;
+        --user) SOURCE="user"; shift ;;
+        --source)
+          [[ $# -ge 2 ]] || { echo "aw rate: missing value for $1" >&2; exit 2; }
+          SOURCE="${2:-}"; shift 2 ;;
+        --source=*) SOURCE="${1#*=}"; shift ;;
+        --note|--task-id)
+          [[ $# -ge 2 ]] || { echo "aw rate: missing value for $1" >&2; exit 2; }
+          EXTRA+=("$1" "$2"); shift 2 ;;
+        --note=*) EXTRA+=("--note" "${1#*=}"); shift ;;
+        --task-id=*) EXTRA+=("--task-id" "${1#*=}"); shift ;;
+        --json) shift ;; # record-outcome already emits JSON on stdout
+        -h|--help)
+          echo "Usage: aw rate <run_id> <clean|rework|takeover|fail|unrated> [--note TEXT] [--task-id ID] [--user] [--json]"
+          echo "       aw rate --run-id <id> --label <label> [--note TEXT] [--user] [--json]"
+          echo "Defaults --source orchestrator; pass --user for a direct user rating."
+          exit 0 ;;
+        -*)
+          echo "aw rate: unknown option '$1'" >&2; exit 2 ;;
+        *)
+          if [[ -z "$RUN_ID" ]]; then RUN_ID="$1"
+          elif [[ -z "$LABEL" ]]; then LABEL="$1"
+          else echo "aw rate: unexpected argument '$1'" >&2; exit 2; fi
+          shift ;;
+      esac
+    done
+    if [[ -z "$RUN_ID" || -z "$LABEL" ]]; then
+      echo "Usage: aw rate <run_id> <clean|rework|takeover|fail|unrated> [--note TEXT] [--user] [--json]" >&2
+      exit 2
+    fi
+    exec "$PYTHON_BIN" "$FLEET_ROOT/scripts/agent-budget.py" record-outcome \
+      --run-id "$RUN_ID" --label "$LABEL" --source "$SOURCE" ${EXTRA[@]+"${EXTRA[@]}"}
+    ;;
+  workflow)
+    WF_SUB="${2:-}"
+    case "$WF_SUB" in
+      done|status)
+        ACTION="accepted"
+        ACTION_SET=0
+        WORKSPACE=""
+        WORKSPACE_EXPLICIT=0
+        EXTRA=()
+        shift 2
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            --workspace)
+              [[ $# -ge 2 ]] || { echo "aw workflow $WF_SUB: missing value for $1" >&2; exit 2; }
+              [[ -n "$2" ]] || { echo "aw workflow $WF_SUB: empty value for $1" >&2; exit 2; }
+              WORKSPACE="$2"; WORKSPACE_EXPLICIT=1; shift 2 ;;
+            --workspace=*)
+              [[ -n "${1#*=}" ]] || { echo "aw workflow $WF_SUB: empty value for --workspace" >&2; exit 2; }
+              WORKSPACE="${1#*=}"; WORKSPACE_EXPLICIT=1; shift ;;
+            --workflow|--workflow-id)
+              [[ $# -ge 2 ]] || { echo "aw workflow $WF_SUB: missing value for $1" >&2; exit 2; }
+              [[ -n "$2" ]] || { echo "aw workflow $WF_SUB: empty value for $1" >&2; exit 2; }
+              EXTRA+=(--workflow-id="$2"); shift 2 ;;
+            --workflow=*|--workflow-id=*)
+              [[ -n "${1#*=}" ]] || { echo "aw workflow $WF_SUB: empty value for ${1%%=*}" >&2; exit 2; }
+              EXTRA+=(--workflow-id="${1#*=}"); shift ;;
+            -h|--help)
+              if [[ "$WF_SUB" == "status" ]]; then
+                echo "Usage: aw workflow status [--workspace DIR] [--workflow ID]"
+              else
+                echo "Usage: aw workflow done [accepted|changes_required|rejected|inconclusive|abandoned] [--workflow ID] [--closure C] [--round N] [--review-run ID] [--artifacts ID[,ID...]] [--workspace DIR] [--source inspector|orchestrator|user] [--user] [--note TEXT]"
+                echo "Defaults to accepted; discovers the workflow by cwd or the conversation's single open workflow."
+              fi
+              exit 0 ;;
+            *)
+              [[ "$WF_SUB" == "done" ]] || { echo "aw workflow status: unexpected argument '$1'" >&2; exit 2; }
+              case "$1" in
+                --closure|--round|--round-num|--review-run|--review-run-id|--source|--note|--artifacts|--artifact-run-ids)
+                  [[ $# -ge 2 ]] || { echo "aw workflow done: missing value for $1" >&2; exit 2; }
+                  KEY="$1"; VALUE="$2"; shift 2 ;;
+                --closure=*|--round=*|--round-num=*|--review-run=*|--review-run-id=*|--source=*|--note=*|--artifacts=*|--artifact-run-ids=*)
+                  KEY="${1%%=*}"; VALUE="${1#*=}"; shift ;;
+                --user) EXTRA+=(--source=user); shift; continue ;;
+                accepted|changes_required|rejected|inconclusive|abandoned)
+                  [[ "$ACTION_SET" == 0 ]] || { echo "aw workflow done: unexpected argument '$1'" >&2; exit 2; }
+                  ACTION="$1"; ACTION_SET=1; shift; continue ;;
+                *) echo "aw workflow done: unexpected argument '$1'" >&2; exit 2 ;;
+              esac
+              case "$KEY" in
+                --round|--round-num) EXTRA+=(--round-num="$VALUE") ;;
+                --review-run|--review-run-id) EXTRA+=(--review-run-id="$VALUE") ;;
+                --artifacts|--artifact-run-ids)
+                  if [[ -z "$VALUE" || "$VALUE" == ,* || "$VALUE" == *, || "$VALUE" == *,,* || "$VALUE" == *$'\n'* ]]; then
+                    echo "aw workflow done: invalid --artifacts value '$VALUE'" >&2; exit 2
+                  fi
+                  ARTIFACTS=()
+                  IFS=',' read -r -a ARTIFACTS <<< "$VALUE"
+                  for ITEM in "${ARTIFACTS[@]}"; do
+                    if [[ "$ITEM" == "." || "$ITEM" == ".." || "$ITEM" == -* || ${#ITEM} -gt 128 || ! "$ITEM" =~ ^[A-Za-z0-9._-]+$ ]]; then
+                      echo "aw workflow done: invalid artifact run_id '$ITEM'" >&2; exit 2
+                    fi
+                  done
+                  EXTRA+=(--artifact-run-ids "${ARTIFACTS[@]}") ;;
+                *) EXTRA+=("$KEY=$VALUE") ;;
+              esac ;;
+          esac
+        done
+        if [[ "$WF_SUB" == "done" ]]; then
+          EXTRA+=(--action="$ACTION")
+        fi
+        [[ "$WORKSPACE_EXPLICIT" == 1 ]] && EXTRA+=(--workspace="$WORKSPACE")
+        exec "$PYTHON_BIN" "$FLEET_ROOT/scripts/agent-budget.py" "workflow-$WF_SUB" \
+          --parent-conv-id="${ANTIGRAVITY_CONVERSATION_ID:-}" --cwd="$PWD" ${EXTRA[@]+"${EXTRA[@]}"}
+        ;;
+      new)
+        shift 2
+        if [[ $# -gt 0 ]]; then
+          case "$1" in
+            -h|--help)
+              echo "Usage: aw workflow new"
+              echo "Print a fresh workflow id (wf_<32-hex-chars>) to stdout."
+              exit 0 ;;
+            *)
+              echo "aw workflow new: unexpected argument '$1'" >&2
+              exit 2 ;;
+          esac
+        fi
+        exec "$PYTHON_BIN" -c 'import secrets; print("wf_" + secrets.token_hex(16))'
+        ;;
+      verdict)
+        WF_ID=""
+        VERDICT=""
+        EXTRA=()
+        ARTIFACTS=()
+        shift 2
+        _aw_add_artifacts() {
+          local raw="$1"
+          [[ -n "$raw" ]] || { echo "aw workflow verdict: empty artifact run_id" >&2; exit 2; }
+          if [[ "$raw" == *$'\n'* || "$raw" == ,* || "$raw" == *, || "$raw" == *,,* ]]; then
+            echo "aw workflow verdict: invalid --artifacts value '$raw'" >&2; exit 2
+          fi
+          local old_ifs="$IFS"
+          local -a parts=()
+          IFS=',' read -r -a parts <<< "$raw"
+          IFS="$old_ifs"
+          local item=""
+          for item in "${parts[@]}"; do
+            item="${item#"${item%%[![:space:]]*}"}"
+            item="${item%"${item##*[![:space:]]}"}"
+            if [[ -z "$item" || "$item" == "." || "$item" == ".." || "$item" == -* || ${#item} -gt 128 || ! "$item" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "aw workflow verdict: invalid artifact run_id '$item'" >&2; exit 2
+            fi
+            ARTIFACTS+=("$item")
+          done
+        }
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            --workflow|--workflow-id)
+              [[ $# -ge 2 ]] || { echo "aw workflow verdict: missing value for $1" >&2; exit 2; }
+              WF_ID="$2"; shift 2 ;;
+            --workflow=*|--workflow-id=*) WF_ID="${1#*=}"; shift ;;
+            --verdict)
+              [[ $# -ge 2 ]] || { echo "aw workflow verdict: missing value for $1" >&2; exit 2; }
+              VERDICT="$2"; shift 2 ;;
+            --verdict=*) VERDICT="${1#*=}"; shift ;;
+            --round|--round-num)
+              [[ $# -ge 2 ]] || { echo "aw workflow verdict: missing value for $1" >&2; exit 2; }
+              EXTRA+=(--round-num="$2"); shift 2 ;;
+            --round=*|--round-num=*) EXTRA+=(--round-num="${1#*=}"); shift ;;
+            --review-run|--review-run-id)
+              [[ $# -ge 2 ]] || { echo "aw workflow verdict: missing value for $1" >&2; exit 2; }
+              EXTRA+=(--review-run-id="$2"); shift 2 ;;
+            --review-run=*|--review-run-id=*) EXTRA+=(--review-run-id="${1#*=}"); shift ;;
+            --artifacts|--artifact-run-ids)
+              [[ $# -ge 2 ]] || { echo "aw workflow verdict: missing value for $1" >&2; exit 2; }
+              _aw_add_artifacts "$2"; shift 2
+              while [[ -n "$WF_ID" && -n "$VERDICT" && $# -gt 0 && "$1" != -* ]]; do
+                _aw_add_artifacts "$1"; shift
+              done ;;
+            --artifacts=*|--artifact-run-ids=*) _aw_add_artifacts "${1#*=}"; shift ;;
+            --user) EXTRA+=(--source=user); shift ;;
+            --source)
+              [[ $# -ge 2 ]] || { echo "aw workflow verdict: missing value for $1" >&2; exit 2; }
+              EXTRA+=(--source="$2"); shift 2 ;;
+            --source=*) EXTRA+=(--source="${1#*=}"); shift ;;
+            --note)
+              [[ $# -ge 2 ]] || { echo "aw workflow verdict: missing value for $1" >&2; exit 2; }
+              EXTRA+=(--note="$2"); shift 2 ;;
+            --note=*) EXTRA+=(--note="${1#*=}"); shift ;;
+            --json) shift ;;
+            -h|--help)
+              echo "Usage: aw workflow verdict <workflow_id> <accepted|changes_required|rejected|inconclusive> [--round N] [--review-run RUN_ID] [--artifacts RUN_ID[,RUN_ID...]] [--source inspector|orchestrator|user] [--note TEXT]"
+              exit 0 ;;
+            -*)
+              echo "aw workflow verdict: unknown option '$1'" >&2; exit 2 ;;
+            *)
+              if [[ -z "$WF_ID" ]]; then WF_ID="$1"
+              elif [[ -z "$VERDICT" ]]; then VERDICT="$1"
+              else echo "aw workflow verdict: unexpected argument '$1'" >&2; exit 2; fi
+              shift ;;
+          esac
+        done
+        if [[ -z "$WF_ID" || -z "$VERDICT" ]]; then
+          echo "Usage: aw workflow verdict <workflow_id> <accepted|changes_required|rejected|inconclusive> [--round N] [--review-run RUN_ID] [--artifacts RUN_ID[,RUN_ID...]] [--source inspector|orchestrator|user] [--note TEXT]" >&2
+          exit 2
+        fi
+        if [[ ${#ARTIFACTS[@]} -gt 0 ]]; then
+          EXTRA+=(--artifact-run-ids "${ARTIFACTS[@]}")
+        fi
+        exec "$PYTHON_BIN" "$FLEET_ROOT/scripts/agent-budget.py" record-workflow-verdict \
+          --workflow-id="$WF_ID" --verdict="$VERDICT" ${EXTRA[@]+"${EXTRA[@]}"}
+        ;;
+      close)
+        WF_ID=""
+        CLOSURE=""
+        EXTRA=()
+        shift 2
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            --workflow|--workflow-id)
+              [[ $# -ge 2 ]] || { echo "aw workflow close: missing value for $1" >&2; exit 2; }
+              WF_ID="$2"; shift 2 ;;
+            --workflow=*|--workflow-id=*) WF_ID="${1#*=}"; shift ;;
+            --closure)
+              [[ $# -ge 2 ]] || { echo "aw workflow close: missing value for $1" >&2; exit 2; }
+              CLOSURE="$2"; shift 2 ;;
+            --closure=*) CLOSURE="${1#*=}"; shift ;;
+            --user) EXTRA+=(--source=user); shift ;;
+            --source)
+              [[ $# -ge 2 ]] || { echo "aw workflow close: missing value for $1" >&2; exit 2; }
+              EXTRA+=(--source="$2"); shift 2 ;;
+            --source=*) EXTRA+=(--source="${1#*=}"); shift ;;
+            --note)
+              [[ $# -ge 2 ]] || { echo "aw workflow close: missing value for $1" >&2; exit 2; }
+              EXTRA+=(--note="$2"); shift 2 ;;
+            --note=*) EXTRA+=(--note="${1#*=}"); shift ;;
+            --json) shift ;;
+            -h|--help)
+              echo "Usage: aw workflow close <workflow_id> <accepted|abandoned|execution_failed|cancelled> [--source orchestrator|inspector|user] [--note TEXT]"
+              exit 0 ;;
+            -*)
+              echo "aw workflow close: unknown option '$1'" >&2; exit 2 ;;
+            *)
+              if [[ -z "$WF_ID" ]]; then WF_ID="$1"
+              elif [[ -z "$CLOSURE" ]]; then CLOSURE="$1"
+              else echo "aw workflow close: unexpected argument '$1'" >&2; exit 2; fi
+              shift ;;
+          esac
+        done
+        if [[ -z "$WF_ID" || -z "$CLOSURE" ]]; then
+          echo "Usage: aw workflow close <workflow_id> <accepted|abandoned|execution_failed|cancelled> [--source orchestrator|inspector|user] [--note TEXT]" >&2
+          exit 2
+        fi
+        exec "$PYTHON_BIN" "$FLEET_ROOT/scripts/agent-budget.py" record-workflow-close \
+          --workflow-id="$WF_ID" --closure="$CLOSURE" ${EXTRA[@]+"${EXTRA[@]}"}
+        ;;
+      -h|--help)
+        echo "Usage: aw workflow done [accepted|changes_required|rejected|inconclusive|abandoned] [--workflow ID] [--closure C] [--round N] [--review-run ID] [--artifacts IDS] [--workspace DIR] [--source SRC] [--user] [--note TEXT]"
+        echo "       aw workflow status [--workspace DIR]"
+        echo "       aw workflow new"
+        echo "       aw workflow verdict <workflow_id> <verdict> [--round N] [--review-run RUN_ID] [--artifacts IDS] [--source SRC] [--note TEXT]"
+        echo "       aw workflow close <workflow_id> <closure> [--source SRC] [--note TEXT]"
+        exit 0
+        ;;
+      *)
+        echo "Usage: aw workflow <done [verdict] [opts] | status [--workspace DIR] | new | verdict <workflow_id> <verdict> [opts] | close <workflow_id> <closure> [opts]>" >&2
+        exit 2
+        ;;
+    esac
+    ;;
+  main-rate)
+    CONV_ID=""
+    LABEL=""
+    EXTRA=()
+    shift
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --conversation-id|--conv-id)
+          [[ $# -ge 2 ]] || { echo "aw main-rate: missing value for $1" >&2; exit 2; }
+          CONV_ID="$2"; shift 2 ;;
+        --conversation-id=*|--conv-id=*) CONV_ID="${1#*=}"; shift ;;
+        --label)
+          [[ $# -ge 2 ]] || { echo "aw main-rate: missing value for $1" >&2; exit 2; }
+          LABEL="$2"; shift 2 ;;
+        --label=*) LABEL="${1#*=}"; shift ;;
+        --rated-through|--rated-through-updated-at)
+          [[ $# -ge 2 ]] || { echo "aw main-rate: missing value for $1" >&2; exit 2; }
+          EXTRA+=(--rated-through-updated-at="$2"); shift 2 ;;
+        --rated-through=*|--rated-through-updated-at=*) EXTRA+=(--rated-through-updated-at="${1#*=}"); shift ;;
+        --source)
+          [[ $# -ge 2 ]] || { echo "aw main-rate: missing value for $1" >&2; exit 2; }
+          EXTRA+=(--source="$2"); shift 2 ;;
+        --source=*) EXTRA+=(--source="${1#*=}"); shift ;;
+        --note)
+          [[ $# -ge 2 ]] || { echo "aw main-rate: missing value for $1" >&2; exit 2; }
+          EXTRA+=(--note="$2"); shift 2 ;;
+        --note=*) EXTRA+=(--note="${1#*=}"); shift ;;
+        --json) shift ;;
+        -h|--help)
+          echo "Usage: aw main-rate [<conversation_id>|current] <clean|drifted|stalled|unrated> [--rated-through TS] [--note TEXT]"
+          echo "Omitted/current conversation id uses ANTIGRAVITY_CONVERSATION_ID."
+          exit 0 ;;
+        -*)
+          echo "aw main-rate: unknown option '$1'" >&2; exit 2 ;;
+        *)
+          if [[ -z "$CONV_ID" ]]; then CONV_ID="$1"
+          elif [[ -z "$LABEL" ]]; then LABEL="$1"
+          else echo "aw main-rate: unexpected argument '$1'" >&2; exit 2; fi
+          shift ;;
+      esac
+    done
+    if [[ -z "$LABEL" ]]; then
+      case "$CONV_ID" in
+        clean|drifted|stalled|unrated) LABEL="$CONV_ID"; CONV_ID="" ;;
+      esac
+    fi
+    if [[ -z "$LABEL" ]]; then
+      echo "Usage: aw main-rate [<conversation_id>|current] <clean|drifted|stalled|unrated> [--rated-through TS] [--note TEXT]" >&2
+      exit 2
+    fi
+    if [[ -z "$CONV_ID" || "$CONV_ID" == "current" ]]; then
+      CONV_ID="${ANTIGRAVITY_CONVERSATION_ID:-}"
+      if [[ -z "$CONV_ID" ]]; then
+        echo "aw main-rate: ANTIGRAVITY_CONVERSATION_ID is unset or empty; pass an explicit conversation_id." >&2
+        exit 2
+      fi
+    fi
+    exec "$PYTHON_BIN" "$FLEET_ROOT/scripts/agent-budget.py" record-main-outcome \
+      --conversation-id="$CONV_ID" --label="$LABEL" ${EXTRA[@]+"${EXTRA[@]}"}
+    ;;
+  -*)
+    echo "aw: first argument must be an agent id or alias (got '$1'); put preset flags after the agent name, e.g.: aw k3 --quick -- \"...\"" >&2
+    exit 2
+    ;;
+esac
+
+SPEC="$1"; shift
+EXTRA_ARGS=()
+
+# Treat the first positional argument as a short label when followed by an option or `--`
+# (handles both `aw k3 "lbl" -- "prompt"` and `aw k3 "lbl" -s DIR --write <<EOF`,
+# while never mistaking single-arg `aw k3 "prompt"` under non-TTY stdin for a label).
+if [[ $# -ge 2 && "$1" != -* && "$2" == -* ]]; then
+  EXTRA_ARGS+=(-L "$1")
+  shift
+fi
+
+exec "$DELEGATE" "$SPEC" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} "$@"

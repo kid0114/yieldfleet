@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.DS_Store
+*.bak
+*.orig
+*.tmp
+*.swp
+*.swo
+*.rej
+*~
+.agy-scratch/

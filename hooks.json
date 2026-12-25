@@ -1,0 +1,47 @@
+{
+  "agy-fleet": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 scripts/fleet-gate.py --mode slash",
+        "timeout": 20
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|mcp_agy-fast_fast_apply_edits|call_mcp_tool|invoke_subagent|send_message|define_subagent|swarm|run_workflow|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 scripts/fleet-gate.py --mode hook",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "invoke_subagent|swarm",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 scripts/fleet_native.py --mode post-tool",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 scripts/fleet_native.py --mode stop",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

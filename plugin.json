@@ -1,0 +1,8 @@
+{
+  "name": "agy-fleet",
+  "displayName": "YieldFleet (agy-fleet)",
+  "version": "1.0.0",
+  "description": "Delegate Antigravity tasks to Claude Code, OpenAI Codex CLI, Kimi, Pi, and other local coding CLIs. Dynamically routes models and multi-agent workflows by measured performance and subscription usage limits.",
+  "license": "MIT",
+  "keywords": ["yieldfleet", "agy-fleet", "claude-code", "codex", "codex-cli", "kimi", "pi-coding-agent", "coding-agents", "multi-agent", "agent-orchestration", "delegation", "llm-router", "model-routing", "ai-code-review", "usage-limits", "quota-management"]
+}

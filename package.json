@@ -1,0 +1,37 @@
+{
+  "name": "yieldfleet",
+  "version": "1.0.0",
+  "private": false,
+  "license": "MIT",
+  "homepage": "https://github.com/kid0114/yieldfleet#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kid0114/yieldfleet.git"
+  },
+  "bugs": {
+    "url": "https://github.com/kid0114/yieldfleet/issues"
+  },
+  "description": "Local coding agent router and Pi package for Claude Code, OpenAI Codex CLI, Kimi, and Google Antigravity. Dynamic multi-agent orchestration and subscription usage-limit scheduling — stdlib Python, no proxy.",
+  "keywords": [
+    "pi-package",
+    "pi-coding-agent",
+    "yieldfleet",
+    "claude-code",
+    "codex",
+    "codex-cli",
+    "kimi",
+    "antigravity",
+    "coding-agents",
+    "multi-agent",
+    "agent-orchestration",
+    "llm-router",
+    "model-routing",
+    "ai-code-review",
+    "usage-limits",
+    "quota-management"
+  ],
+  "pi": {
+    "extensions": ["adapters/pi/yieldfleet.ts"],
+    "skills": ["adapters/pi/skills/fleet"]
+  }
+}

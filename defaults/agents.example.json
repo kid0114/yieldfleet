@@ -1,0 +1,281 @@
+{
+  "version": 1,
+  "routes": {
+    "pi": {
+      "adapter": "pi",
+      "command": ["pi"]
+    },
+    "omp": {
+      "adapter": "omp",
+      "command": ["omp"]
+    },
+    "claude": {
+      "adapter": "claude",
+      "command": ["claude"]
+    },
+    "muse": {
+      "adapter": "muse",
+      "command": ["muse"]
+    },
+    "codex": {
+      "adapter": "codex",
+      "command": ["codex"]
+    },
+    "grok": {
+      "adapter": "grok",
+      "command": ["grok"]
+    },
+    "kimi-cli": {
+      "adapter": "kimi-cli",
+      "command": ["kimi"]
+    },
+    "agy": {
+      "adapter": "agy",
+      "command": ["agy"]
+    }
+  },
+  "agents": {
+    "sol": {
+      "route": "pi",
+      "model": "openai-codex/gpt-6.1-sol",
+      "pool": "gpt-pi",
+      "thinking_levels": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+      "default_thinking": "xhigh",
+      "fast_thinking": "low",
+      "burn_weight": 1.5,
+      "description": "Strong starting point for backend logic, state machines, concurrency, scheduling, and SQLite/migrations."
+    },
+    "astra": {
+      "route": "pi",
+      "model": "openai-codex/gpt-6-astra",
+      "pool": "gpt-pi",
+      "thinking_levels": ["low", "medium", "high"],
+      "default_thinking": "high",
+      "fast_thinking": "low",
+      "burn_weight": 3.0,
+      "description": "Deep multi-layer backend review, architecture critique, and stubborn root-cause analysis (keep at high, not xhigh)."
+    },
+    "sol2": {
+      "route": "pi",
+      "model": "openai-codex/gpt-6.2-sol",
+      "pool": "gpt-pi",
+      "thinking_levels": ["low", "medium", "high", "xhigh", "max"],
+      "default_thinking": "xhigh",
+      "fast_thinking": "low",
+      "burn_weight": 2.5,
+      "description": "Reserve fallback when astra stalls or times out (otherwise requires explicit user approval)."
+    },
+    "luna": {
+      "route": "pi",
+      "model": "openai-codex/gpt-5.6-luna",
+      "pool": "gpt-pi",
+      "thinking_levels": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+      "default_thinking": "high",
+      "fast_thinking": "low",
+      "burn_weight": 0.6,
+      "description": "Lightweight GPT option suited for web-search roles and low-cost quick checks."
+    },
+    "luna6": {
+      "route": "pi",
+      "model": "openai-codex/gpt-6-luna",
+      "pool": "gpt-pi",
+      "thinking_levels": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+      "default_thinking": "high",
+      "fast_thinking": "low",
+      "burn_weight": 0.8,
+      "description": "Newer lightweight GPT option suited for web-search roles and quick lookups."
+    },
+    "omp-sol": {
+      "route": "omp",
+      "model": "openai-codex/gpt-6.1-sol",
+      "pool": "gpt-omp",
+      "thinking_levels": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+      "default_thinking": "xhigh",
+      "fast_thinking": "low",
+      "burn_weight": 1.5,
+      "description": "Secondary GPT account via omp for 5h failover (verified read-only sandbox)."
+    },
+    "k3": {
+      "route": "pi",
+      "model": "kimi-coding/k3",
+      "pool": "kimi",
+      "thinking_levels": ["low", "medium", "high", "xhigh"],
+      "default_thinking": "xhigh",
+      "fast_thinking": "low",
+      "burn_weight": 1.0,
+      "description": "Default Kimi worker (smarter than spark, 1M context); solid for mid-to-high coding and multi-file analysis."
+    },
+    "k3-256k": {
+      "route": "pi",
+      "model": "kimi-coding/k3-256k",
+      "pool": "kimi",
+      "thinking_levels": ["low", "medium", "high", "xhigh"],
+      "default_thinking": "xhigh",
+      "fast_thinking": "low",
+      "burn_weight": 0.9,
+      "description": "256K-context Kimi K3 variant for standard-length coding and analysis."
+    },
+    "k3.1": {
+      "route": "pi",
+      "model": "kimi-coding/k3.1-pro",
+      "pool": "kimi",
+      "thinking_levels": ["low", "medium", "high", "xhigh"],
+      "default_thinking": "xhigh",
+      "fast_thinking": "low",
+      "burn_weight": 1.8,
+      "description": "Higher-reasoning Kimi Pro escalation (1M context) for harder multi-file engineering and synthesis."
+    },
+    "k3.1-hs": {
+      "route": "pi",
+      "model": "kimi-coding/k3.1-pro-highspeed",
+      "pool": "kimi",
+      "thinking_levels": ["low", "medium", "high", "xhigh"],
+      "default_thinking": "xhigh",
+      "fast_thinking": "low",
+      "burn_weight": 1.6,
+      "description": "Faster Kimi K3.1 Pro variant when lower latency matters."
+    },
+    "kcode": {
+      "route": "pi",
+      "model": "kimi-coding/kcode",
+      "pool": "kimi",
+      "thinking_levels": ["low", "medium", "high", "xhigh"],
+      "default_thinking": "xhigh",
+      "fast_thinking": "low",
+      "burn_weight": 1.0,
+      "description": "Kimi For Coding (1M context); fast, capable engineering worker across backend features, UI tweaks, and multi-file refactors."
+    },
+    "spark": {
+      "route": "muse",
+      "model": "muse-spark-1.3",
+      "pool": "muse",
+      "thinking_levels": ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"],
+      "default_thinking": "max",
+      "fast_thinking": "low",
+      "burn_weight": 0.5,
+      "description": "Fast, economical worker for plain unit tests, utility scripts, boilerplate, and mechanical edits (top verified effort is max, not ultra)."
+    },
+    "wonder": {
+      "route": "muse",
+      "model": "muse-wonder-1.0",
+      "pool": "muse",
+      "thinking_levels": ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"],
+      "default_thinking": "max",
+      "fast_thinking": "low",
+      "burn_weight": 0.9,
+      "description": "Capable Muse engineering worker for feature edits, backend/CLI slices, refactors, and tests; also the escalation when spark quality falls short (top verified effort is max, not ultra)."
+    },
+    "ember": {
+      "route": "muse",
+      "model": "muse-ember-1.0",
+      "pool": "muse",
+      "thinking_levels": ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"],
+      "default_thinking": "max",
+      "fast_thinking": "low",
+      "burn_weight": 0.4,
+      "description": "Lightweight Muse model for trivial mechanical checks."
+    },
+    "sonnet": {
+      "route": "claude",
+      "model": "sonnet",
+      "pool": "claude",
+      "thinking_levels": ["low", "medium", "high", "xhigh"],
+      "default_thinking": "xhigh",
+      "fast_thinking": "low",
+      "burn_weight": 1.0,
+      "description": "Capable general engineering worker for backend/CLI, multi-file feature and refactor slices, tests, and UI/frontend work; pair with exact owned files and a crisp DONE WHEN check."
+    },
+    "opus": {
+      "route": "claude",
+      "model": "opus",
+      "pool": "claude",
+      "thinking_levels": ["low", "medium", "high", "xhigh"],
+      "default_thinking": "xhigh",
+      "fast_thinking": "low",
+      "burn_weight": 3.5,
+      "description": "High-reasoning engineering worker for hard backend and multi-file changes, architecture and code review, plus UX, CLI/TUI ergonomics, and visual critique; a first-class pick whenever its pool is healthy or expiring."
+    },
+    "haiku": {
+      "route": "claude",
+      "model": "haiku",
+      "pool": "claude",
+      "thinking_levels": ["low", "medium", "high"],
+      "default_thinking": "low",
+      "fast_thinking": "low",
+      "burn_weight": 0.25,
+      "description": "Ultra-cheap Claude option for smoke tests and lightweight read-only checks."
+    },
+    "codex": {
+      "route": "codex",
+      "model": "",
+      "pool": "codex",
+      "thinking_levels": ["low", "medium", "high", "xhigh"],
+      "default_thinking": "high",
+      "fast_thinking": "low",
+      "burn_weight": 1.5,
+      "description": "Direct OpenAI Codex CLI (native read-only/workspace-write sandbox with reasoning effort control)."
+    },
+    "grok": {
+      "route": "grok",
+      "model": "",
+      "pool": "grok",
+      "thinking_levels": [],
+      "default_thinking": "",
+      "fast_thinking": "",
+      "burn_weight": 0.8,
+      "description": "Local Grok CLI for web-backed secondary checks when requested."
+    }
+  },
+  "aliases": {
+    "gpt": "sol",
+    "pi": "sol",
+    "pi:sol": "sol",
+    "gpt:sol": "sol",
+    "pi:astra": "astra",
+    "gpt:astra": "astra",
+    "pi:sol2": "sol2",
+    "pi:6.2": "sol2",
+    "gpt:sol2": "sol2",
+    "pi:luna": "luna",
+    "gpt:luna": "luna",
+    "pi:luna6": "luna6",
+    "gpt:luna6": "luna6",
+    "omp": "omp-sol",
+    "omp:sol": "omp-sol",
+    "kimi": "k3",
+    "kimi:k3": "k3",
+    "pi:k3": "k3",
+    "kimi:k3-256k": "k3-256k",
+    "pi:k3-256k": "k3-256k",
+    "kimi:kcode": "kcode",
+    "kimi:k3.1": "k3.1",
+    "kimi:k3.1-pro": "k3.1",
+    "kimi:pro": "k3.1",
+    "pi:k3.1": "k3.1",
+    "pi:k3.1-pro": "k3.1",
+    "kimi:k3.1-hs": "k3.1-hs",
+    "kimi:fast": "k3.1-hs",
+    "pi:k3.1-hs": "k3.1-hs",
+    "muse": "spark",
+    "muse:spark": "spark",
+    "muse:wonder": "wonder",
+    "muse:ember": "ember",
+    "claude": "sonnet",
+    "claude:sonnet": "sonnet",
+    "claude:opus": "opus",
+    "claude:haiku": "haiku"
+  },
+  "roster_order": [
+    "sol",
+    "astra",
+    "k3",
+    "k3.1",
+    "kcode",
+    "spark",
+    "wonder",
+    "sonnet",
+    "opus",
+    "omp-sol",
+    "luna"
+  ]
+}

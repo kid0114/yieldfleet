@@ -1,0 +1,1090 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0d13">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="agy-fleet">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpath d='M18 5L8 18h7l-1 9 10-13h-7z' fill='white'/%3E%3C/svg%3E">
+  <title data-i18n="agy-fleet · Local control panel">agy-fleet · Local control panel</title>
+  <link rel="stylesheet" href="/static/panel.css">
+  <script>
+    try {
+      var t = localStorage.getItem("agy-fleet-theme");
+      if (t !== "light" && t !== "dark") {
+        t = (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) ? "light" : "dark";
+      }
+      document.documentElement.dataset.theme = t;
+    } catch (e) {}
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5L13 2z"/></svg>
+        </span>
+        <span class="brand-name">agy-fleet</span>
+        <span id="topMeta" class="brand-meta tabular" data-i18n="Local control panel">Local control panel</span>
+      </div>
+      <nav class="nav-tabs" role="tablist" aria-label="Fleet sections" data-i18n-aria="Fleet sections">
+        <button class="nav-tab" id="tab-budget" data-tab="budget" role="tab" aria-controls="view-budget" aria-selected="true" type="button" data-i18n="Budget">Budget</button>
+        <button class="nav-tab" id="tab-control" data-tab="control" role="tab" aria-controls="view-control" aria-selected="false" type="button" data-i18n="Control">Control</button>
+        <button class="nav-tab" id="tab-insights" data-tab="insights" role="tab" aria-controls="view-insights" aria-selected="false" type="button" data-i18n="Insights">Insights</button>
+        <button class="nav-tab" id="tab-agents" data-tab="agents" role="tab" aria-controls="view-agents" aria-selected="false" type="button" data-i18n="Agents">Agents</button>
+        <button class="nav-tab" id="tab-workers" data-tab="workers" role="tab" aria-controls="view-workers" aria-selected="false" type="button" data-i18n="Runs">Runs</button>
+      </nav>
+      <div class="top-right">
+        <span id="freshnessText" class="freshness tabular" data-i18n="Loading...">Loading...</span>
+        <button id="phoneBtn" class="btn ghost sm" type="button" hidden title="Pair a phone or manage paired devices" data-i18n-title="Pair a phone or manage paired devices" data-i18n="Phone">Phone</button>
+        <button id="themeToggleBtn" class="btn ghost sm" type="button" title="Toggle light/dark theme" data-i18n-title="Toggle light/dark theme" data-i18n="Light">Light</button>
+        <button id="langToggleBtn" class="btn ghost sm" type="button" aria-label="Switch to Chinese" data-i18n-aria="Switch to Chinese">中文</button>
+        <button id="guideBtn" class="btn ghost sm" type="button" data-i18n="Guide" data-i18n-title="Open in-UI guide" data-i18n-aria="Open in-UI guide">Guide</button>
+        <button id="refreshBtn" class="btn primary" type="button" title="Refresh quota" data-i18n-title="Refresh quota" data-i18n="Refresh quota">Refresh quota</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="app">
+    <div class="banner error" id="errBanner" role="alert"><span id="errBannerText"></span></div>
+
+    <section class="view active" id="view-budget" role="tabpanel" aria-labelledby="tab-budget">
+      <div class="kpis">
+        <div class="kpi" id="kpiBurn">
+          <div class="kpi-label" data-i18n="Burn now">Burn now</div>
+          <div class="kpi-val" id="kpiBurnVal">—</div>
+          <div class="kpi-sub" id="kpiBurnSub" data-i18n="Checking pools...">Checking pools...</div>
+          <button class="btn sm primary" id="kpiBurnBtn" type="button" hidden data-i18n="Burn 48h">Burn 48h</button>
+        </div>
+        <div class="kpi" id="kpiFocus">
+          <div class="kpi-label" data-i18n="Focus pool">Focus pool</div>
+          <div class="kpi-val" id="kpiFocusVal" data-i18n="All pools">All pools</div>
+          <div class="kpi-sub" id="kpiFocusSub" data-i18n="No restriction active">No restriction active</div>
+          <button class="btn sm" id="kpiClearFocusBtn" type="button" hidden data-i18n="Allow all">Allow all</button>
+        </div>
+        <div class="kpi clickable" id="kpiWorkers" tabindex="0" role="button">
+          <div class="kpi-head-row">
+            <div class="kpi-label" data-i18n="Active workers">Active workers</div>
+            <div class="seg xs kpi-scope-seg" role="group" aria-label="Workers scope">
+              <button type="button" data-runs-scope="all" aria-pressed="true">All</button>
+              <button type="button" data-runs-scope="fleet" aria-pressed="false">Fleet</button>
+            </div>
+          </div>
+          <div class="kpi-val" id="kpiWorkersVal" data-i18n="0 running">0 running</div>
+          <div class="kpi-sub" id="kpiWorkersSub" data-i18n="View live steps &amp; ledger">View live steps &amp; ledger</div>
+        </div>
+      </div>
+
+      <div class="card" id="budgetPoolsCard" data-guide-topic="budget-pools">
+        <div class="card-head">
+          <div>
+            <h2 data-i18n="Multi-pool quota">Multi-pool quota</h2>
+            <p class="subcopy" id="budgetSubtitle" data-i18n="Weekly and 5h quota windows across configured pools.">Weekly and 5h quota windows across configured pools.</p>
+          </div>
+          <div class="budget-head-actions">
+            <button type="button" class="btn ghost sm" id="extraResetBtn" aria-haspopup="dialog" aria-expanded="false" aria-controls="extraResetPop" data-i18n="Extra reset">Extra reset</button>
+            <button type="button" class="btn ghost sm help-dot-btn" data-guide-topic="budget-pools" data-i18n-title="Guide: Multi-pool quota" data-i18n-aria="Guide: Multi-pool quota" aria-label="Guide: Multi-pool quota">?</button>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="table-wrap">
+            <table class="budget-table">
+              <thead>
+                <tr>
+                  <th data-i18n="Pool">Pool</th>
+                  <th data-i18n="Status">Status</th>
+                  <th data-i18n="Weekly window">Weekly window</th>
+                  <th data-i18n="5h window">5h window</th>
+                  <th data-i18n="Suggested / credits">Suggested / credits</th>
+                  <th data-i18n="Action">Action</th>
+                </tr>
+              </thead>
+              <tbody id="budgetRows"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="card pr-card" id="budgetPricingCard" hidden>
+        <div class="card-head">
+          <div>
+            <div class="pr-title-row">
+              <h2 data-i18n="Subscription pricing &amp; economics">Subscription pricing &amp; economics</h2>
+              <span class="pill rt-pricing-count" id="rtPricingCount" hidden></span>
+            </div>
+            <p class="subcopy" data-i18n="Shared accounts (agy + agy-3p + pi-ultra, gpt-pi + gpt-omp) share one monthly bill. Use Billing to bundle any pool into an existing subscription, or click × to price separately. Leave API-eq cap blank to auto-estimate from 30d spend (5× floor).">Shared accounts (agy + agy-3p + pi-ultra, gpt-pi + gpt-omp) share one monthly bill. Use Billing to bundle any pool into an existing subscription, or click × to price separately. Leave API-eq cap blank to auto-estimate from 30d spend (5× floor).</p>
+          </div>
+          <div class="pr-head-actions">
+            <span class="unsaved-tag" id="prUnsaved" data-i18n="Unsaved">Unsaved</span>
+            <button type="button" class="btn ghost sm" id="prResetBtn" hidden data-i18n="Discard">Discard</button>
+            <button type="button" class="btn primary sm" id="prSaveBtn" disabled data-i18n="Save pricing">Save pricing</button>
+            <button type="button" class="btn ghost sm" id="prCollapseBtn" aria-expanded="true" aria-controls="budgetPricingBody"></button>
+          </div>
+        </div>
+        <div class="card-body" id="budgetPricingBody">
+          <div class="rt-pricing-top">
+            <div class="rt-fx">
+              <span class="rt-fx-pair">
+                <label class="rt-group-label" for="rtFxRate" data-i18n="CNY override">CNY override</label>
+                <input class="field rt-fx-input" type="number" id="rtFxRate" min="1" max="50" step="0.01" inputmode="decimal" placeholder="6.78" aria-label="USD to CNY exchange rate" data-i18n-aria="USD to CNY exchange rate">
+              </span>
+              <span class="rt-fx-pair">
+                <label class="rt-group-label" for="rtFxFee" data-i18n="Fee %">Fee %</label>
+                <input class="field rt-fx-fee-input" type="number" id="rtFxFee" min="0" max="15" step="0.1" inputmode="decimal" placeholder="1.5" aria-label="FX and card fee percentage" data-i18n-aria="FX and card fee percentage">
+              </span>
+              <button type="button" class="btn ghost sm" id="rtFxLiveBtn" title="Fetch live multi-currency exchange rates (clears manual override)" data-i18n-title="Fetch live multi-currency exchange rates (clears manual override)" data-i18n="Live FX">Live FX</button>
+              <span class="subline muted tabular" id="rtFxTag"></span>
+            </div>
+          </div>
+          <div class="rt-pr-wrap">
+            <div class="rt-pr-grid" id="rtPricingBody"></div>
+          </div>
+          <details class="rt-disclosure rt-pr-unused-details" id="rtPricingUnusedDetails" hidden>
+            <summary><span data-i18n="Other / unused pools">Other / unused pools</span> <span class="muted" id="rtPricingUnusedCount"></span></summary>
+            <div class="rt-pr-wrap">
+              <div class="rt-pr-grid" id="rtPricingUnusedBody"></div>
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <div class="card hm-card" id="usageCard" data-metric="tokens" data-guide-topic="budget-heatmap">
+        <div class="card-head">
+          <div class="hm-head-left">
+            <div class="hm-title-bar">
+              <h2 data-i18n="Usage heatmap">Usage heatmap</h2>
+              <div class="hm-tabs" id="hmViewTabs" role="tablist" aria-label="Heatmap view" data-i18n-aria="Heatmap view">
+                <button type="button" role="tab" aria-selected="true" data-hm-view="daily" class="on" data-i18n="Daily">Daily</button>
+                <button type="button" role="tab" aria-selected="false" data-hm-view="matrix" data-i18n="Matrix">Matrix</button>
+              </div>
+            </div>
+            <p class="subcopy" id="hmSub" data-i18n="Loading multi-CLI history...">Loading multi-CLI history...</p>
+          </div>
+          <button type="button" class="btn ghost sm help-dot-btn" data-guide-topic="budget-heatmap" data-i18n-title="Guide: Usage heatmap" data-i18n-aria="Guide: Usage heatmap" aria-label="Guide: Usage heatmap">?</button>
+          <div class="hm-controls" id="hmDailyControls">
+            <div class="hm-seg" id="hmScopeSeg" role="group" aria-label="History scope" data-i18n-aria="History scope">
+              <button type="button" data-val="all" class="on" aria-pressed="true" data-i18n="All CLIs" title="Include all local CLI histories (claude, omp, pi, codex, kimi-code) plus agy-fleet dispatches" data-i18n-title="Include all local CLI histories (claude, omp, pi, codex, kimi-code) plus agy-fleet dispatches">All CLIs</button>
+              <button type="button" data-val="fleet" aria-pressed="false" data-i18n="Fleet only" title="Show only tasks dispatched by agy-fleet (ledger.jsonl), excluding standalone interactive CLI sessions" data-i18n-title="Show only tasks dispatched by agy-fleet (ledger.jsonl), excluding standalone interactive CLI sessions">Fleet only</button>
+            </div>
+            <div class="hm-seg" id="hmAgySeg" role="group" aria-label="Antigravity usage filter" data-i18n-aria="Antigravity usage filter">
+              <button type="button" data-val="none" class="on" aria-pressed="true" title="Exclude Antigravity (agy / agy-3p) so totals stay separate from agy-check" data-i18n-title="Exclude Antigravity (agy / agy-3p) so totals stay separate from agy-check" data-i18n="No AGY">No AGY</button>
+              <button type="button" data-val="delegated" aria-pressed="false" title="Include agy-fleet dispatched agy &amp; agy-3p ledger runs (excludes main interactive sessions)" data-i18n-title="Include agy-fleet dispatched agy &amp; agy-3p ledger runs (excludes main interactive sessions)" data-i18n="+ Delegated AGY">+ Delegated AGY</button>
+              <button type="button" data-val="all" aria-pressed="false" title="Include delegated agy-fleet runs and main-agent Antigravity turns (deduplicated by conversation ID; input and output tokens bucketed by each transcript turn's local date, matching agy-check; see /check for turn-level detail)" data-i18n-title="Include delegated agy-fleet runs and main-agent Antigravity turns (deduplicated by conversation ID; input and output tokens bucketed by each transcript turn's local date, matching agy-check; see /check for turn-level detail)" data-i18n="+ Main AGY">+ Main AGY</button>
+            </div>
+            <div class="hm-seg" id="hmMetricSeg" role="group" aria-label="Daily heatmap metric" data-i18n-aria="Daily heatmap metric">
+              <button type="button" data-val="tokens" class="on" aria-pressed="true" data-i18n="Tokens">Tokens</button>
+              <button type="button" data-val="cost" aria-pressed="false" data-i18n="Cost">Cost</button>
+              <button type="button" data-val="turns" aria-pressed="false" data-i18n="Turns">Turns</button>
+            </div>
+          </div>
+        </div>
+        <div class="card-body usage-body">
+          <div id="hmDailyPanel">
+            <div class="hm-filters">
+              <div class="hm-filter-left">
+                <select class="field hm-select" id="hmProviderFilter" aria-label="Provider filter" data-i18n-aria="Provider filter">
+                  <option value="" data-i18n="All providers">All providers</option>
+                </select>
+                <select class="field hm-select" id="hmModelFilter" aria-label="Model filter" data-i18n-aria="Model filter">
+                  <option value="" data-i18n="All models">All models</option>
+                </select>
+                <select class="field hm-select" id="hmSourceFilter" aria-label="Source CLI filter" data-i18n-aria="Source CLI filter">
+                  <option value="" data-i18n="All sources">All sources</option>
+                </select>
+                <button type="button" class="hm-reset-btn" id="hmResetBtn" hidden data-i18n="Reset">Reset</button>
+              </div>
+            </div>
+            <div class="hm-totals-strip" id="hmTotalsStrip"></div>
+            <div class="hm-daily-grid">
+              <div class="hm-cal-col">
+                <div class="hm-cal-scroll" id="hmCalScroll">
+                  <div class="empty-state" data-i18n="Scanning local CLI history…">Scanning local CLI history…</div>
+                </div>
+                <div class="hm-cal-foot">
+                  <div class="hm-cal-foot-left">
+                    <div class="hm-seg hm-win-seg" id="hmWindowSeg" role="group" aria-label="Heatmap window" data-i18n-aria="Heatmap window">
+                      <button type="button" data-val="5" class="on" aria-pressed="true" data-i18n="5w">5w</button>
+                      <button type="button" data-val="16" aria-pressed="false" data-i18n="16w">16w</button>
+                    </div>
+                    <span class="subline muted tabular" id="hmRangeLabel"></span>
+                  </div>
+                  <div class="hm-cal-legend subline muted" aria-hidden="true">
+                    <span data-i18n="Less">Less</span><span class="hm-cal-sw"></span><span class="hm-cal-sw lv1"></span><span class="hm-cal-sw lv2"></span><span class="hm-cal-sw lv3"></span><span class="hm-cal-sw lv4"></span><span data-i18n="More">More</span>
+                  </div>
+                </div>
+              </div>
+              <div class="hm-inspector" id="hmInspector">
+                <div class="empty-state" data-i18n="Select a day or wait for history to load.">Select a day or wait for history to load.</div>
+              </div>
+            </div>
+          </div>
+
+          <div id="hmMatrixPanel" hidden>
+            <div class="hm-filters">
+              <div class="hm-filter-left">
+                <div class="hm-seg" id="mxDaysSeg" role="group" aria-label="Matrix range" data-i18n-aria="Matrix range">
+                  <button type="button" data-val="7" aria-pressed="false" data-i18n="7d">7d</button>
+                  <button type="button" data-val="30" aria-pressed="false" data-i18n="30d">30d</button>
+                  <button type="button" data-val="112" class="on" aria-pressed="true" data-i18n="16w">16w</button>
+                  <button type="button" data-val="0" aria-pressed="false" data-i18n="All">All</button>
+                </div>
+                <select class="field hm-select" id="mxProviderFilter" aria-label="Matrix provider filter" data-i18n-aria="Matrix provider filter">
+                  <option value="" data-i18n="All providers">All providers</option>
+                </select>
+                <button type="button" class="hm-reset-btn" id="mxResetBtn" hidden data-i18n="Reset">Reset</button>
+              </div>
+              <div class="hm-cal-legend subline muted" aria-hidden="true">
+                <span data-i18n="Less">Less</span><span class="hm-cal-sw"></span><span class="hm-cal-sw lv1"></span><span class="hm-cal-sw lv2"></span><span class="hm-cal-sw lv3"></span><span class="hm-cal-sw lv4"></span><span data-i18n="More">More</span>
+              </div>
+            </div>
+            <div class="mx-wrap" id="mxTableWrap">
+              <div class="empty-state" data-i18n="Loading Model × CLI matrix…">Loading Model × CLI matrix…</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="view-control" role="tabpanel" aria-labelledby="tab-control">
+      <div class="control-grid">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="Burn-pool focus">Burn-pool focus</h2>
+              <p class="subcopy" data-i18n="Restrict new dispatch to selected pools, or exclude unwanted pools for a limited window.">Restrict new dispatch to selected pools, or exclude unwanted pools for a limited window.</p>
+            </div>
+            <span class="unsaved-tag" id="poolsUnsaved" data-i18n="Unsaved">Unsaved</span>
+          </div>
+          <div class="card-body">
+            <div class="seg focus-mode-seg" id="focusModeSeg" role="group" aria-label="Pool restriction mode" data-i18n-aria="Pool restriction mode">
+              <button type="button" data-val="only" class="on" aria-pressed="true" data-i18n="Only allow selected">Only allow selected</button>
+              <button type="button" data-val="exclude" aria-pressed="false" data-i18n="Exclude selected">Exclude selected</button>
+            </div>
+            <div class="pool-checks" id="poolChecks"></div>
+            <div class="control-actions">
+              <select class="field" id="onlyDuration">
+                <option value="today" data-i18n="Until end of today">Until end of today</option>
+                <option value="12h" data-i18n="12 hours">12 hours</option>
+                <option value="24h" data-i18n="24 hours">24 hours</option>
+                <option value="48h" selected data-i18n="48 hours (2 days)">48 hours (2 days)</option>
+                <option value="60h" data-i18n="60 hours (2.5 days)">60 hours (2.5 days)</option>
+                <option value="" data-i18n="Until manually cleared">Until manually cleared</option>
+              </select>
+              <button class="btn primary" id="applyOnlyBtn" type="button" disabled data-i18n="Apply focus pool">Apply focus pool</button>
+              <button class="btn" id="clearOnlyBtn" type="button" data-i18n="Allow all">Allow all</button>
+            </div>
+            <div class="session-locks" id="sessionLocksWrap" hidden>
+              <div class="session-locks-head">
+                <div class="control-label" data-i18n="Active session locks">Active session locks</div>
+                <div class="control-hint" data-i18n="Overrides global focus for that conversation">Overrides global focus for that conversation</div>
+              </div>
+              <div class="session-lock-list" id="sessionLockList"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="English gate &amp; check-in">English gate &amp; check-in</h2>
+              <p class="subcopy" data-i18n="Language gate for descriptions and mid-run check-in cadence.">Language gate for descriptions and mid-run check-in cadence.</p>
+            </div>
+            <span class="unsaved-tag" id="checkUnsaved" data-i18n="Unsaved">Unsaved</span>
+          </div>
+          <div class="card-body">
+            <div class="control-row">
+              <div>
+                <div class="control-label" id="englishGateLbl" data-i18n="English gate">English gate</div>
+                <div class="control-hint" data-i18n="Require English starting-point descriptions.">Require English starting-point descriptions.</div>
+              </div>
+              <div class="seg" id="segEnabled" role="group" aria-labelledby="englishGateLbl">
+                <button type="button" data-val="true" data-i18n="On">On</button>
+                <button type="button" data-val="false" data-i18n="Off">Off</button>
+              </div>
+            </div>
+            <div class="control-row">
+              <div>
+                <div class="control-label" id="allowCjkLbl" data-i18n="--allow-cjk policy">--allow-cjk policy</div>
+                <div class="control-hint" data-i18n="Behavior when a command explicitly passes --allow-cjk.">Behavior when a command explicitly passes --allow-cjk.</div>
+              </div>
+              <div class="seg" id="segCjk" role="group" aria-labelledby="allowCjkLbl">
+                <button type="button" data-val="ask" data-i18n="Ask">Ask</button>
+                <button type="button" data-val="auto" data-i18n="Auto">Auto</button>
+                <button type="button" data-val="deny" data-i18n="Deny">Deny</button>
+              </div>
+            </div>
+            <div class="control-row">
+              <div>
+                <div class="control-label" data-i18n="Mid-run check-in cadence">Mid-run check-in cadence</div>
+                <div class="control-hint" data-i18n="Overrides NotificationTimeoutSeconds via PreToolUse.">Overrides NotificationTimeoutSeconds via PreToolUse.</div>
+              </div>
+              <div class="control-row-actions">
+                <select class="field" id="checkIntervalSelect">
+                  <option value="default" data-i18n="Default (70-100s)">Default (70-100s)</option>
+                  <option value="25" data-i18n="25 seconds">25 seconds</option>
+                  <option value="45" data-i18n="45 seconds">45 seconds</option>
+                  <option value="80" data-i18n="80 seconds">80 seconds</option>
+                  <option value="120" data-i18n="120 seconds">120 seconds</option>
+                  <option value="off" data-i18n="Off (0-token workers)">Off (0-token workers)</option>
+                </select>
+                <button class="btn" id="applyCheckBtn" type="button" data-i18n="Save">Save</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card rt-card" id="routingCard" data-guide-topic="control-routing">
+        <div class="card-head">
+          <div>
+            <h2 data-i18n="Routing policy &amp; dual-engine scoring">Routing policy &amp; dual-engine scoring</h2>
+            <p class="subcopy" id="rtSub" data-i18n="Loading multi-parameter routing evaluation…">Loading multi-parameter routing evaluation…</p>
+          </div>
+          <button type="button" class="btn ghost sm help-dot-btn" data-guide-topic="control-routing" data-i18n-title="Guide: Routing policy" data-i18n-aria="Guide: Routing policy" aria-label="Guide: Routing policy">?</button>
+          <div class="rt-head-actions">
+            <span class="unsaved-tag" id="rtUnsaved" data-i18n="Unsaved">Unsaved</span>
+            <button class="btn sm" id="rtResetBtn" type="button" hidden data-i18n="Discard">Discard</button>
+            <button class="btn primary sm" id="rtSaveBtn" type="button" disabled data-i18n="Save policy">Save policy</button>
+          </div>
+        </div>
+        <div class="card-body rt-body">
+          <div class="rt-policy-bar" id="rtPolicyBar">
+            <div class="rt-policy-group">
+              <span class="rt-group-label" data-i18n="Mode">Mode</span>
+              <div class="hm-seg" id="rtModeSeg" role="group" aria-label="Routing mode" data-i18n-aria="Routing mode">
+                <button type="button" data-val="auto" data-i18n="Auto">Auto</button>
+                <button type="button" data-val="guided" data-i18n="Custom">Custom</button>
+              </div>
+            </div>
+            <div class="rt-policy-group">
+              <span class="rt-group-label" data-i18n="Live engine">Live engine</span>
+              <div class="hm-seg" id="rtLiveSeg" role="group" aria-label="Live scoring engine" data-i18n-aria="Live scoring engine">
+                <button type="button" data-val="expected_cost">EC ($)</button>
+                <button type="button" data-val="expected_loss">Loss (L)</button>
+              </div>
+            </div>
+            <div class="rt-policy-group">
+              <span class="rt-group-label" data-i18n="Burn guard">Burn guard</span>
+              <div class="hm-seg" id="rtBurnGuardSeg" role="group" aria-label="Burn inspector guard" data-i18n-aria="Burn inspector guard">
+                <button type="button" data-val="shadow" data-i18n="Shadow">Shadow</button>
+                <button type="button" data-val="off" data-i18n="Off">Off</button>
+              </div>
+            </div>
+            <label class="rt-check"><input type="checkbox" id="rtTrialEnabled"><span><span data-i18n="Auto-Trial">Auto-Trial</span> <span class="muted" data-i18n="(scout / fast-task)">(scout / fast-task)</span></span></label>
+            <label class="rt-check"><input type="checkbox" id="rtBlindSpot"><span data-i18n="Cross-family review">Cross-family review</span></label>
+          </div>
+          <div class="subline muted rt-mode-hint" id="rtModeHint"></div>
+
+          <div class="rt-disclosure-row">
+            <details class="rt-disclosure rt-trial-details" id="rtTrialDetails">
+              <summary><span data-i18n="Auto-Trial exclusions">Auto-Trial exclusions</span> <span class="muted" id="rtExcludeCount"></span></summary>
+              <div class="rt-exclude-chips" id="rtExcludeChips"></div>
+            </details>
+            <details class="rt-disclosure rt-deny-details" id="rtDenyDetails">
+              <summary><span data-i18n="Disabled agents (deny list)">Disabled agents (deny list)</span> <span class="muted" id="rtDenyCount"></span></summary>
+              <div class="rt-exclude-chips" id="rtDenyChips"></div>
+            </details>
+            <details class="rt-disclosure rt-prefer-details" id="rtPreferDetails">
+              <summary><span data-i18n="Preferred agents (±15% band)">Preferred agents (±15% band)</span> <span class="muted" id="rtPreferCount"></span></summary>
+              <div class="rt-exclude-chips" id="rtPreferChips"></div>
+            </details>
+          </div>
+
+          <details class="rt-disclosure rt-schedule-details" id="rtScheduleDetails">
+            <summary><span data-i18n="Scheduled time windows">Scheduled time windows</span> <span class="muted" id="rtScheduleCount"></span></summary>
+            <div class="rt-sched-top">
+              <div class="subline muted rt-sched-clock" id="rtScheduleClock"></div>
+              <div class="seg xs rt-sched-fmt" id="rtSchedTimeFmtSeg" role="group" aria-label="Time format" data-i18n-aria="Time format">
+                <button type="button" class="on" data-rt-sched-fmt="24h" aria-pressed="true" data-i18n="24h">24h</button>
+                <button type="button" data-rt-sched-fmt="12h" aria-pressed="false" data-i18n="12h">12h</button>
+              </div>
+            </div>
+            <div class="rt-sched-list" id="rtScheduleList"></div>
+            <form class="rt-sched-form" id="rtAddScheduleForm" autocomplete="off" novalidate>
+              <div class="rt-cf rt-sf-target"><span class="rt-cf-lbl" data-i18n="Target">Target</span>
+                <div class="seg xs rt-sched-ttype" id="rtSchedTargetTypeSeg" role="group" aria-label="Target type" data-i18n-aria="Target type">
+                  <button type="button" class="on" data-rt-sched-ttype="pool" aria-pressed="true" data-i18n="Quota pool">Quota pool</button>
+                  <button type="button" data-rt-sched-ttype="agent" aria-pressed="false" data-i18n="Agent target">Agent</button>
+                </div>
+                <select class="field" name="target" id="rtSchedTarget" aria-label="Target" data-i18n-aria="Target"></select>
+              </div>
+              <label class="rt-cf rt-sf-mode"><span class="rt-cf-lbl" data-i18n="Mode">Mode</span>
+                <select class="field" name="mode">
+                  <option value="block" data-i18n="Block during window">Block during window</option>
+                  <option value="allow" data-i18n="Allow only during window">Allow only during window</option>
+                </select>
+              </label>
+              <div class="rt-cf wide rt-sf-days">
+                <span class="rt-cf-lbl" data-i18n="Days">Days</span>
+                <div class="rt-sched-days" role="group" aria-label="Days of week" data-i18n-aria="Days of week">
+                  <button type="button" class="rt-sched-day-btn" data-rt-sched-day="mon" aria-pressed="true">Mon</button>
+                  <button type="button" class="rt-sched-day-btn" data-rt-sched-day="tue" aria-pressed="true">Tue</button>
+                  <button type="button" class="rt-sched-day-btn" data-rt-sched-day="wed" aria-pressed="true">Wed</button>
+                  <button type="button" class="rt-sched-day-btn" data-rt-sched-day="thu" aria-pressed="true">Thu</button>
+                  <button type="button" class="rt-sched-day-btn" data-rt-sched-day="fri" aria-pressed="true">Fri</button>
+                  <button type="button" class="rt-sched-day-btn" data-rt-sched-day="sat" aria-pressed="true">Sat</button>
+                  <button type="button" class="rt-sched-day-btn" data-rt-sched-day="sun" aria-pressed="true">Sun</button>
+                </div>
+                <div class="rt-sched-presets">
+                  <button type="button" class="btn ghost sm" data-rt-sched-preset="all" data-i18n="Every day">Every day</button>
+                  <button type="button" class="btn ghost sm" data-rt-sched-preset="weekdays" data-i18n="Weekdays">Weekdays</button>
+                  <button type="button" class="btn ghost sm" data-rt-sched-preset="weekends" data-i18n="Weekends">Weekends</button>
+                </div>
+              </div>
+              <div class="rt-cf rt-sf-start"><span class="rt-cf-lbl" data-i18n="Start">Start</span>
+                <input type="hidden" name="start" value="09:00">
+                <div class="rt-time-picker" data-rt-time-for="start">
+                  <select class="field mono rt-tp-h" data-rt-tp-part="h" aria-label="Start hour" data-i18n-aria="Start hour"></select>
+                  <span class="rt-tp-sep" aria-hidden="true">:</span>
+                  <select class="field mono rt-tp-m" data-rt-tp-part="m" aria-label="Start minute" data-i18n-aria="Start minute"></select>
+                  <select class="field mono rt-tp-ampm" data-rt-tp-part="ampm" aria-label="Start AM/PM" data-i18n-aria="Start AM/PM" hidden></select>
+                </div>
+              </div>
+              <div class="rt-cf rt-sf-end"><span class="rt-cf-lbl" data-i18n="End">End</span>
+                <input type="hidden" name="end" value="18:00">
+                <div class="rt-time-picker" data-rt-time-for="end">
+                  <select class="field mono rt-tp-h" data-rt-tp-part="h" aria-label="End hour" data-i18n-aria="End hour"></select>
+                  <span class="rt-tp-sep" aria-hidden="true">:</span>
+                  <select class="field mono rt-tp-m" data-rt-tp-part="m" aria-label="End minute" data-i18n-aria="End minute"></select>
+                  <select class="field mono rt-tp-ampm" data-rt-tp-part="ampm" aria-label="End AM/PM" data-i18n-aria="End AM/PM" hidden></select>
+                </div>
+              </div>
+              <label class="rt-cf rt-sf-tz"><span class="rt-cf-lbl" data-i18n="Timezone">Timezone</span>
+                <select class="field" name="tz">
+                  <option value="local" data-i18n="Local time">Local time</option>
+                  <option value="Asia/Shanghai">Asia/Shanghai</option>
+                  <option value="America/Los_Angeles">America/Los_Angeles</option>
+                  <option value="America/New_York">America/New_York</option>
+                  <option value="Europe/London">Europe/London</option>
+                  <option value="UTC">UTC</option>
+                </select>
+              </label>
+              <label class="rt-cf wide rt-sf-note"><span class="rt-cf-lbl" data-i18n="Note (optional)">Note (optional)</span>
+                <input class="field" type="text" name="note" maxlength="80" placeholder="Weekday peak" data-i18n-placeholder="e.g. Weekday peak">
+              </label>
+              <div class="rt-sched-actions">
+                <div class="form-error rt-sched-err" id="rtScheduleError" hidden role="alert"></div>
+                <button type="button" class="btn ghost sm" id="rtSchedCancelEditBtn" hidden data-i18n="Cancel edit">Cancel edit</button>
+                <button type="submit" class="btn primary sm" id="rtAddScheduleBtn" data-i18n="+ Add window">+ Add window</button>
+              </div>
+            </form>
+          </details>
+
+          <div class="rt-pricing-link-bar" id="rtPricingLinkBar" hidden>
+            <span class="subline muted tabular" id="rtPricingLinkText"></span>
+            <button type="button" class="btn ghost sm" id="rtPricingJumpBtn" data-i18n="Edit in Budget ↗">Edit in Budget ↗</button>
+          </div>
+
+          <section class="rt-proposals-panel" id="rtProposalsPanel" hidden aria-labelledby="rtProposalsTitle">
+            <div class="rt-prop-head">
+              <div class="rt-prop-head-top">
+                <h3 class="rt-prop-title" id="rtProposalsTitle" data-i18n="Pending task-type proposals">Pending task-type proposals</h3>
+                <span class="pill warn" id="rtProposalsCount"></span>
+              </div>
+              <p class="subline muted rt-prop-hint" data-i18n="Approve to permanently add to routing.json (custom_specialties / custom_roles), or dismiss.">Approve to permanently add to routing.json (custom_specialties / custom_roles), or dismiss.</p>
+            </div>
+            <div class="rt-prop-list" id="rtProposalsList"></div>
+            <div class="form-error" id="rtProposalsErr" hidden role="alert"></div>
+          </section>
+
+          <details class="rt-disclosure rt-custom-details" id="rtCustomDetails" hidden>
+            <summary><span data-i18n="Custom roles &amp; task specialties">Custom roles &amp; task specialties</span><span class="pill rt-custom-count" id="rtCustomCount" hidden></span></summary>
+            <div class="rt-builtin-wrap" id="rtBuiltinWrap">
+              <div class="rt-builtin-head">
+                <h3 class="rt-custom-title" id="rtBuiltinSpecTitle" data-i18n="Built-in specialties">Built-in specialties</h3>
+                <span class="subline muted" data-i18n="Read-only · assign per role in the table below">Read-only · assign per role in the table below</span>
+              </div>
+              <div class="rt-builtin-specs" id="rtBuiltinSpecList" role="list" aria-labelledby="rtBuiltinSpecTitle"></div>
+            </div>
+            <div class="rt-custom-grid">
+              <section class="rt-custom-col" aria-labelledby="rtCustomRolesTitle">
+                <h3 class="rt-custom-title" id="rtCustomRolesTitle" data-i18n="Custom role types">Custom role types</h3>
+                <div class="rt-custom-list" id="rtCustomRoleList"></div>
+                <form class="rt-custom-form" id="rtAddRoleForm" autocomplete="off">
+                  <label class="rt-cf"><span class="rt-cf-lbl" data-i18n="Role ID (slug)">Role ID (slug)</span><input class="field" type="text" name="id" required maxlength="40" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="security-audit" data-i18n-placeholder="e.g. security-audit"></label>
+                  <label class="rt-cf"><span class="rt-cf-lbl" data-i18n="Display name">Display name</span><input class="field" type="text" name="label" required maxlength="60" placeholder="Security audit" data-i18n-placeholder="e.g. Security audit"></label>
+                  <label class="rt-cf wide"><span class="rt-cf-lbl" data-i18n="Description (optional)">Description (optional)</span><input class="field" type="text" name="description" maxlength="200" placeholder="Read-only vulnerability review" data-i18n-placeholder="e.g. Read-only vulnerability review"></label>
+                  <label class="rt-cf"><span class="rt-cf-lbl" data-i18n="Mode">Mode</span>
+                    <select class="field" name="mode">
+                      <option value="read-only" data-i18n="Read-only">Read-only</option>
+                      <option value="write" data-i18n="Write">Write</option>
+                      <option value="no-tools" data-i18n="No tools">No tools</option>
+                    </select>
+                  </label>
+                  <label class="rt-cf"><span class="rt-cf-lbl" data-i18n="Min tier">Min tier</span>
+                    <select class="field" name="min_tier">
+                      <option value="1">T1+</option>
+                      <option value="2" selected>T2+</option>
+                      <option value="3">T3+</option>
+                      <option value="4">T4+</option>
+                    </select>
+                  </label>
+                  <label class="rt-cf"><span class="rt-cf-lbl" data-i18n="Deadline (s)">Deadline (s)</span><input class="field" type="number" name="deadline_s" min="10" max="7200" step="10" value="240" inputmode="numeric"></label>
+                  <label class="rt-cf"><span class="rt-cf-lbl" data-i18n="Bad-outcome cost ($)">Bad-outcome cost ($)</span><input class="field" type="number" name="bad_outcome_usd" min="0" max="1000" step="0.1" value="2.0" inputmode="decimal"></label>
+                  <label class="rt-cf wide"><span class="rt-cf-lbl" data-i18n="Inherit from">Inherit from</span>
+                    <select class="field mono" name="inherit_from">
+                      <option value="scout">scout</option>
+                      <option value="fast-task">fast-task</option>
+                      <option value="project-coding">project-coding</option>
+                      <option value="review" selected>review</option>
+                      <option value="advisor">advisor</option>
+                    </select>
+                  </label>
+                  <div class="rt-cf wide">
+                    <span class="rt-cf-lbl" data-i18n="Required capabilities">Required capabilities</span>
+                    <div class="rt-cf-caps">
+                      <label class="rt-check"><input type="checkbox" name="requires" value="long_ctx_1m"><span data-i18n="1M context">1M context</span></label>
+                      <label class="rt-check"><input type="checkbox" name="requires" value="web_search"><span data-i18n="Web search">Web search</span></label>
+                    </div>
+                  </div>
+                  <div class="rt-custom-err" id="rtRoleErr" role="alert" hidden></div>
+                  <div class="rt-custom-actions"><button class="btn primary sm" type="submit" id="rtAddRoleBtn" data-i18n="Add role">Add role</button></div>
+                </form>
+              </section>
+              <section class="rt-custom-col" aria-labelledby="rtCustomSpecsTitle">
+                <h3 class="rt-custom-title" id="rtCustomSpecsTitle" data-i18n="Custom task specialties">Custom task specialties</h3>
+                <div class="rt-custom-list" id="rtCustomSpecList"></div>
+                <form class="rt-custom-form" id="rtAddSpecForm" autocomplete="off">
+                  <label class="rt-cf"><span class="rt-cf-lbl" data-i18n="Specialty ID (slug)">Specialty ID (slug)</span><input class="field" type="text" name="id" required maxlength="40" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="ml-tuning" data-i18n-placeholder="e.g. ml-tuning"></label>
+                  <label class="rt-cf"><span class="rt-cf-lbl" data-i18n="Display name">Display name</span><input class="field" type="text" name="label" required maxlength="60" placeholder="ML tuning" data-i18n-placeholder="e.g. ML tuning"></label>
+                  <div class="rt-cf wide">
+                    <span class="rt-cf-lbl" data-i18n="Required capabilities">Required capabilities</span>
+                    <div class="rt-cf-caps">
+                      <label class="rt-check"><input type="checkbox" name="requires" value="long_ctx_1m"><span data-i18n="1M context">1M context</span></label>
+                      <label class="rt-check"><input type="checkbox" name="requires" value="web_search"><span data-i18n="Web search">Web search</span></label>
+                    </div>
+                  </div>
+                  <div class="rt-cf wide">
+                    <span class="rt-cf-lbl" data-i18n="Authority agents">Authority agents</span>
+                    <div class="rt-exclude-chips" id="rtSpecAuthChips"></div>
+                  </div>
+                  <div class="rt-custom-err" id="rtSpecErr" role="alert" hidden></div>
+                  <div class="rt-custom-actions"><button class="btn primary sm" type="submit" id="rtAddSpecBtn" data-i18n="Add specialty">Add specialty</button></div>
+                </form>
+              </section>
+            </div>
+          </details>
+
+          <div class="table-wrap rt-roles-wrap">
+            <table class="rt-roles-table">
+              <thead>
+                <tr>
+                  <th data-i18n="Action role">Action role</th>
+                  <th data-i18n="Specialty">Specialty</th>
+                  <th data-i18n="Active recommendation">Active recommendation</th>
+                  <th data-i18n="Pin override">Pin override</th>
+                  <th data-i18n="Error escalation">Error escalation</th>
+                  <th data-i18n="Cooldown fallback">Cooldown fallback</th>
+                </tr>
+              </thead>
+              <tbody id="rtRoleRows">
+                <tr><td colspan="6" class="empty-state" data-i18n="Loading routing roles…">Loading routing roles…</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="rt-viz-box" id="rtVizBox">
+            <div class="rt-viz-head">
+              <div class="rt-viz-title-col">
+                <div class="rt-viz-title" id="rtVizTitle" data-i18n="Select a role">Select a role</div>
+                <div class="subline muted" id="rtVizMeta"></div>
+              </div>
+              <div class="rt-viz-controls">
+                <button type="button" class="btn sm" id="rtAllRolesBtn" hidden data-i18n="All roles">All roles</button>
+                <div class="hm-seg" id="rtPreviewSeg" role="group" aria-label="Preview scorer" data-i18n-aria="Preview scorer">
+                  <button type="button" data-val="expected_cost" class="on" aria-pressed="true">EC ($)</button>
+                  <button type="button" data-val="expected_loss" aria-pressed="false">Loss (L)</button>
+                  <button type="button" data-val="compare" aria-pressed="false" data-i18n="Compare">Compare</button>
+                </div>
+                <div class="hm-seg" id="rtCostBasisSeg" role="group" aria-label="Cost basis" data-i18n-aria="Cost basis">
+                  <button type="button" data-val="effective" class="on" aria-pressed="true" title="Router's blended basis: subscription quota-equivalent plus real cash (default)" data-i18n-title="Router's blended basis: subscription quota-equivalent plus real cash (default)" data-i18n="Effective">Effective</button>
+                  <button type="button" data-val="sub_cash" aria-pressed="false" title="Real cash outlay at the amortized subscription price" data-i18n-title="Real cash outlay at the amortized subscription price" data-i18n="Sub. real">Sub. real</button>
+                  <button type="button" data-val="api_list" aria-pressed="false" title="Direct pay-as-you-go API list price" data-i18n-title="Direct pay-as-you-go API list price" data-i18n="API list">API list</button>
+                </div>
+                <select class="field rt-cur-sel" id="rtCurrencySel" aria-label="Display currency" data-i18n-aria="Display currency" title="Display currency (default USD)" data-i18n-title="Display currency (default USD)">
+                  <option value="USD">$ USD</option>
+                  <option value="CNY">¥ CNY</option>
+                  <option value="HKD">HK$ HKD</option>
+                  <option value="EUR">€ EUR</option>
+                  <option value="GBP">£ GBP</option>
+                  <option value="JPY">JP¥ JPY</option>
+                  <option value="SGD">S$ SGD</option>
+                  <option value="TWD">NT$ TWD</option>
+                </select>
+                <button type="button" class="btn sm" id="rtSimBurnBtn" aria-pressed="false" title="Toggle burn overlay to preview scoring without expiring-surplus or focus-pool discounts" data-i18n-title="Toggle burn overlay to preview scoring without expiring-surplus or focus-pool discounts" data-i18n="Burn: Live">Burn: Live</button>
+                <button type="button" class="btn sm" id="rtAllVarBtn" aria-pressed="false" data-i18n="Best / agent">Best / agent</button>
+              </div>
+            </div>
+            <div class="rt-insp-banner" id="rtInspBanner"></div>
+            <div class="rt-diff-banner" id="rtDiffBanner"></div>
+            <div class="rt-legend" id="rtLegend"></div>
+            <div class="rt-bars" id="rtBars"></div>
+            <details class="rt-disclosure" id="rtGatedBox" hidden>
+              <summary id="rtGatedSummary" data-i18n="Gated out">Gated out</summary>
+              <div class="rt-gated-list" id="rtGatedList"></div>
+            </details>
+            <div class="rt-insights-cta">
+              <button type="button" class="btn ghost sm" id="rtOpenInsightsBtn" data-i18n="Open Efficiency Dashboard -&gt;">Open Efficiency Dashboard -&gt;</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="view-insights" role="tabpanel" aria-labelledby="tab-insights">
+      <div class="card insights-toolbar" id="insightsToolbar">
+        <div class="card-body insights-toolbar-body">
+          <div class="insights-heading-row">
+            <div class="insights-heading">
+              <h2 data-i18n="Insights">Insights</h2>
+              <p class="subcopy" data-i18n="Measured efficiency, execution reliability, and speed across fleet variants.">Measured efficiency, execution reliability, and speed across fleet variants.</p>
+            </div>
+            <div class="seg insights-scope-seg" id="insightsScopeSeg" role="group" aria-label="Insights scope" data-i18n-aria="Insights scope">
+              <button type="button" data-ins-scope="workers" class="on" aria-pressed="true"><span class="ins-scope-label" data-i18n="Worker performance" data-short="Workers">Worker performance</span><span class="ins-scope-badge" hidden></span></button>
+              <button type="button" data-ins-scope="main" aria-pressed="false"><span class="ins-scope-label" data-i18n="Main orchestrator" data-short="Main">Main orchestrator</span><span class="ins-scope-badge" hidden></span></button>
+              <button type="button" data-ins-scope="combos" aria-pressed="false"><span class="ins-scope-label" data-i18n="Multi-Agent Combos" data-short="Combos">Multi-Agent Combos</span><span class="ins-scope-badge" hidden></span></button>
+            </div>
+          </div>
+          <div id="insightsWorkerControls" class="ins-scope-controls">
+            <div class="insights-filter-row" id="insightsFilterRow">
+              <span class="rt-group-label" data-i18n="Roles">Roles</span>
+              <div class="insights-role-filters" id="insightsRoleFilters" role="group" aria-label="Dashboard role filters" data-i18n-aria="Dashboard role filters"></div>
+              <select class="field insights-specialty-sel" id="insightsSpecialtySel" aria-label="Dashboard specialty filter" data-i18n-aria="Dashboard specialty filter" hidden></select>
+              <button type="button" class="btn ghost sm" id="insightsResetFiltersBtn">Reset filters</button>
+            </div>
+            <div class="insights-tier-row" id="insightsTierRow">
+              <span class="rt-group-label" data-i18n="Complexity">Complexity</span>
+              <div class="seg sm ins-seg" id="insightsTierSeg" role="group" aria-label="Worker complexity filter" data-i18n-aria="Worker complexity filter">
+                <button type="button" data-ins-tier="all" class="on" aria-pressed="true" data-i18n="All">All</button>
+                <button type="button" data-ins-tier="L1" aria-pressed="false">L1</button>
+                <button type="button" data-ins-tier="L2" aria-pressed="false">L2</button>
+                <button type="button" data-ins-tier="L3" aria-pressed="false">L3</button>
+                <button type="button" data-ins-tier="L4" aria-pressed="false">L4</button>
+              </div>
+            </div>
+            <div class="insights-var-row" id="insightsVarRow">
+              <span class="rt-group-label" data-i18n="Thinking">Thinking</span>
+              <div class="insights-thinking-filters" id="insightsThinkingFilters" role="group" aria-label="Thinking depth filters" data-i18n-aria="Thinking depth filters"></div>
+              <span class="rt-family-status" id="insightsActiveFamilyStatus" data-ins-family-status role="status" hidden><span class="rt-family-status-txt"></span><span class="rt-family-status-sep" aria-hidden="true">·</span><button type="button" class="rt-family-status-clear" data-ins-family-clear>Clear</button></span>
+            </div>
+            <div class="insights-widget-row">
+              <span class="rt-group-label" data-i18n="Widgets">Widgets</span>
+              <div class="insights-widget-toggles" id="insightsWidgetToggles" role="group" aria-label="Visible dashboard widgets" data-i18n-aria="Visible dashboard widgets"></div>
+            </div>
+          </div>
+          <div id="insightsMainControls" class="ins-scope-controls" hidden>
+            <div class="ins-scope-control-row">
+              <span class="rt-group-label" data-i18n="Tier">Tier</span>
+              <div class="seg sm ins-seg" id="insMainTierSeg" role="group" aria-label="Main orchestrator tier filter" data-i18n-aria="Main orchestrator tier filter">
+                <button type="button" data-main-tier="all" class="on" aria-pressed="true" data-i18n="All">All</button>
+                <button type="button" data-main-tier="multi_agent" aria-pressed="false" data-i18n="Multi-agent">Multi-agent</button>
+                <button type="button" data-main-tier="solo" aria-pressed="false" data-i18n="Solo">Solo</button>
+              </div>
+              <span class="rt-group-label" data-i18n="Window">Window</span>
+              <div class="seg sm ins-seg" id="insMainDaysSeg" role="group" aria-label="Main orchestrator time window" data-i18n-aria="Main orchestrator time window">
+                <button type="button" data-main-days="7" aria-pressed="false" data-i18n="7d">7d</button>
+                <button type="button" data-main-days="14" aria-pressed="false" data-i18n="14d">14d</button>
+                <button type="button" data-main-days="30" class="on" aria-pressed="true" data-i18n="30d">30d</button>
+                <button type="button" data-main-days="90" aria-pressed="false" data-i18n="90d">90d</button>
+              </div>
+              <button type="button" class="btn ghost sm" id="insMainResetBtn" data-i18n="Reset filters">Reset filters</button>
+            </div>
+          </div>
+          <div id="insightsComboControls" class="ins-scope-controls combo-scope-controls" hidden>
+            <div class="ins-scope-control-row combo-scope-primary">
+              <span class="rt-group-label combo-window-lbl" data-i18n="Window">Window</span>
+              <div class="seg sm ins-seg" id="insComboDaysSeg" role="group" aria-label="Combo time window" data-i18n-aria="Combo time window">
+                <button type="button" data-combo-days="7" aria-pressed="false" data-i18n="7d">7d</button>
+                <button type="button" data-combo-days="14" aria-pressed="false" data-i18n="14d">14d</button>
+                <button type="button" data-combo-days="30" class="on" aria-pressed="true" data-i18n="30d">30d</button>
+                <button type="button" data-combo-days="90" aria-pressed="false" data-i18n="90d">90d</button>
+              </div>
+              <button type="button" class="btn ghost sm combo-filter-toggle" id="insComboFilterToggle" aria-expanded="false" aria-controls="insComboFilterDrawer" aria-label="Combo filters" data-i18n-aria="Combo filters">⚙ 20/10 ▾</button>
+              <button type="button" class="btn ghost sm combo-reset-btn" id="insComboResetBtn" aria-label="Reset filters" data-i18n-aria="Reset filters" data-i18n-title="Reset filters" title="Reset filters" hidden><span class="combo-reset-ico" aria-hidden="true">↺</span><span class="combo-reset-lbl" data-i18n="Reset filters">Reset filters</span></button>
+            </div>
+            <div class="combo-filter-drawer" id="insComboFilterDrawer">
+              <div class="ins-scope-control-row combo-drawer-scope-row">
+                <span class="rt-group-label" data-i18n="Complexity">Complexity</span>
+                <div class="seg sm ins-seg" id="insComboTierSeg" role="group" aria-label="Combo complexity filter" data-i18n-aria="Complexity filter">
+                  <button type="button" data-combo-tier="all" class="on" aria-pressed="true" data-i18n="All">All</button>
+                  <button type="button" data-combo-tier="L1" aria-pressed="false">L1</button>
+                  <button type="button" data-combo-tier="L2" aria-pressed="false">L2</button>
+                  <button type="button" data-combo-tier="L3" aria-pressed="false">L3</button>
+                  <button type="button" data-combo-tier="L4" aria-pressed="false">L4</button>
+                  <button type="button" data-combo-tier="unknown" aria-pressed="false" data-i18n="Unknown">Unknown</button>
+                </div>
+                <span class="rt-group-label" data-i18n="Provenance">Provenance</span>
+                <div class="seg sm ins-seg" id="insComboProvSeg" role="group" aria-label="Combo provenance filter" data-i18n-aria="Combo provenance filter">
+                  <button type="button" data-combo-prov="explicit" class="on" aria-pressed="true" data-i18n="Explicit only">Explicit only</button>
+                  <button type="button" data-combo-prov="explicit_plus_inferred" aria-pressed="false" data-i18n="+ Diagnostic inferred">+ Diagnostic inferred</button>
+                </div>
+              </div>
+              <div class="ins-scope-control-row combo-utility-controls" id="insComboUtilityRow">
+                <span class="rt-group-label" id="cuGateLabel">Utility gate</span>
+                <div class="seg sm ins-seg" id="insComboGateSeg" role="group" aria-label="Engineering Utility gate presets">
+                  <button type="button" id="insComboGateStrict" data-combo-gate="strict" class="on" aria-pressed="true">Strict 20/10</button>
+                  <button type="button" id="insComboGateExploratory" data-combo-gate="exploratory" aria-pressed="false">Exploratory 5/3</button>
+                  <button type="button" id="insComboGateAll" data-combo-gate="all" aria-pressed="false">All 1/1</button>
+                </div>
+                <div class="rt-pareto-gate-custom combo-gate-custom" role="group" aria-label="Custom Engineering Utility gate thresholds" data-i18n-aria="Custom Engineering Utility gate thresholds">
+                  <label class="rt-pareto-gate-field"><span id="cuLblWf">Workflows ≥</span><input type="number" id="insComboMinWf" min="1" max="500" step="1" inputmode="numeric" value="20" aria-label="Minimum eligible workflows"></label>
+                  <label class="rt-pareto-gate-field"><span id="cuLblConv">Convs ≥</span><input type="number" id="insComboMinConv" min="1" max="500" step="1" inputmode="numeric" value="10" aria-label="Minimum distinct conversations"></label>
+                  <button type="button" class="btn sm rt-pareto-gate-apply" id="insComboGateApply">Apply</button>
+                </div>
+                <div class="combo-weights-wrap">
+                  <button type="button" class="btn ghost sm" id="insComboWeightsBtn" aria-haspopup="dialog" aria-expanded="false" aria-controls="insComboWeightsPop">⚙ Weights</button>
+                </div>
+                <span class="combo-custom-badges" id="insComboCustomBadges" aria-live="polite"></span>
+              </div>
+            </div>
+            <div class="combo-weights-pop" id="insComboWeightsPop" role="dialog" aria-labelledby="insComboWeightsTitle" tabindex="-1" hidden>
+              <div class="combo-weights-head">
+                <strong id="insComboWeightsTitle">Engineering Utility weights</strong>
+                <button type="button" class="btn ghost sm icon combo-weights-close" id="insComboWeightsClose" aria-label="Close weights panel">✕</button>
+              </div>
+              <div class="combo-weights-formula mono" id="insComboWeightsFormula">U = Q · [100 − 100α·T/(T+T₀) − 100β·C/(C+C₀)]  (T₀ = 600s, C₀ = $5)</div>
+              <div class="combo-weights-grid">
+                <label class="combo-weights-field"><span id="cuLblQ1">Q_R1 (round 1)</span><input type="number" id="insComboQ1" min="0" max="1" step="0.01" inputmode="decimal" value="1.00"></label>
+                <label class="combo-weights-field"><span id="cuLblQ2">Q_R2 (round 2)</span><input type="number" id="insComboQ2" min="0" max="1" step="0.01" inputmode="decimal" value="0.85"></label>
+                <label class="combo-weights-field"><span id="cuLblQ3">Q_R3 (round 3)</span><input type="number" id="insComboQ3" min="0" max="1" step="0.01" inputmode="decimal" value="0.70"></label>
+                <label class="combo-weights-field"><span id="cuLblQ4">Q_R4+ (round 4+)</span><input type="number" id="insComboQ4" min="0" max="1" step="0.01" inputmode="decimal" value="0.40"></label>
+                <label class="combo-weights-field"><span id="cuLblAlpha">α time share (max 100α)</span><input type="number" id="insComboAlpha" min="0" max="1" step="0.01" inputmode="decimal" value="0.09"></label>
+                <label class="combo-weights-field"><span id="cuLblBeta">β cost share (max 100β)</span><input type="number" id="insComboBeta" min="0" max="1" step="0.01" inputmode="decimal" value="0.06"></label>
+              </div>
+              <p class="combo-weights-note muted" id="insComboWeightsNote">Frozen tier-free metric v2: T₀ = 600s, C₀ = $5 API-eq. Q = outcome quality by review round (0–1, failed = 0); α / β = max time / cost share (defaults 0.09 / 0.06). Quality dominates: at default weights (α = 0.09, β = 0.06) R1 scores 85–100 and R2 72.25–85; custom weights can change this. Independent of Human Ratings and task complexity tier.</p>
+              <div class="combo-weights-actions">
+                <button type="button" class="btn sm" id="insComboWeightsApply">Apply weights</button>
+                <button type="button" class="btn ghost sm" id="insComboWeightsReset">Reset defaults</button>
+              </div>
+            </div>
+          </div>
+          <div class="insights-shared-row">
+            <button type="button" class="pill info insights-sync-status" id="insightsSyncStatus" aria-live="polite" data-i18n="Ready">Ready</button>
+          </div>
+          <div class="insights-scope-notice" id="insightsScopeNotice" hidden></div>
+        </div>
+      </div>
+      <div class="ins-grid" id="insightsGrid" aria-live="polite"></div>
+      <div class="rt-agent-pop" id="insightsAgentPop" role="dialog" aria-label="Agents" hidden>
+        <div class="rt-agent-pop-head">
+          <strong class="rt-agent-pop-title" id="insightsAgentPopTitle">Agents</strong>
+          <button type="button" class="btn ghost sm" id="insightsAgentPopClear" hidden>Clear agents</button>
+          <button type="button" class="btn ghost sm icon rt-agent-pop-close" id="insightsAgentPopClose" aria-label="Close" data-i18n-aria="Close">✕</button>
+        </div>
+        <input type="search" class="field sm rt-agent-pop-search" id="insightsAgentPopSearch" autocomplete="off" spellcheck="false" hidden>
+        <div class="rt-agent-pop-list" id="insightsAgentPopList" role="group"></div>
+      </div>
+      <div class="ins-grid ins-grid-single" id="insightsMainGrid" hidden></div>
+      <div class="ins-grid ins-grid-single" id="insightsComboGrid" hidden></div>
+    </section>
+
+    <section class="view" id="view-agents" role="tabpanel" aria-labelledby="tab-agents">
+      <div class="card discover-card" id="discoverCard" hidden>
+        <div class="card-head">
+          <div>
+            <h2 data-i18n="Harness model discovery">Harness model discovery</h2>
+            <p class="subcopy" id="discoverSub" data-i18n="Scan installed CLI harnesses for newly released models, upgrades, and stale registry entries.">Scan installed CLI harnesses for newly released models, upgrades, and stale registry entries.</p>
+          </div>
+          <div class="dc-head-actions">
+            <select class="field dc-select" id="discoverScanTarget" aria-label="Select harness to scan">
+              <option value="all" data-i18n="All harnesses">All harnesses</option>
+              <option value="pi">pi</option>
+              <option value="omp">omp</option>
+              <option value="agy">agy</option>
+              <option value="grok">grok</option>
+              <option value="muse">muse</option>
+            </select>
+            <button class="btn sm" id="discoverScanBtn" type="button" data-i18n="Scan harnesses">Scan harnesses</button>
+            <button type="button" class="btn ghost sm" id="discoverCollapseBtn" hidden aria-expanded="true"></button>
+          </div>
+        </div>
+        <div class="card-body dc-body" id="discoverBody" aria-live="polite"></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 data-i18n="Registered agents">Registered agents</h2>
+            <p class="subcopy" data-i18n="Fleet roster with pools, routes and thinking presets.">Fleet roster with pools, routes and thinking presets.</p>
+          </div>
+          <span class="pill" id="agentsHostNote" hidden data-i18n="Host only">Host only</span>
+          <button class="btn primary" id="newAgentToggleBtn" type="button" data-i18n="Add agent">Add agent</button>
+        </div>
+        <div class="card-body">
+          <div class="table-wrap">
+            <table class="agents-table">
+              <thead>
+                <tr>
+                  <th data-i18n="Agent">Agent</th>
+                  <th data-i18n="Pool · route">Pool · route</th>
+                  <th class="col-hide-sm" data-i18n="Thinking">Thinking</th>
+                  <th class="col-hide-sm" data-i18n="Weight">Weight</th>
+                  <th data-i18n="Capabilities">Capabilities</th>
+                  <th data-i18n="Actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="agentRows"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="view-workers" role="tabpanel" aria-labelledby="tab-workers">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 data-i18n="Active &amp; recent workers">Active &amp; recent workers</h2>
+            <p class="subcopy" data-i18n="Refreshes every 3 seconds from local worker snapshots.">Refreshes every 3 seconds from local worker snapshots.</p>
+          </div>
+          <div class="card-head-actions">
+            <div class="seg sm runs-scope-seg" role="group" aria-label="Runs scope">
+              <button type="button" data-runs-scope="all" aria-pressed="true">Fleet + Main</button>
+              <button type="button" data-runs-scope="fleet" aria-pressed="false">Fleet only</button>
+            </div>
+            <button class="btn ghost sm" id="workersGroupBtn" type="button" aria-pressed="false" data-i18n="Group by session">Group by session</button>
+            <button class="btn ghost sm" id="workersToggleBtn" type="button" hidden data-i18n="Show all">Show all</button>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="worker-list" id="workerList"></div>
+        </div>
+      </div>
+      <div class="card" data-guide-topic="runs-ledger">
+        <div class="card-head">
+          <div>
+            <h2 data-i18n="Recent dispatch ledger">Recent dispatch ledger</h2>
+            <p class="subcopy" id="ledgerSub" data-i18n="Latest dispatches. Select a row for the run detail sheet.">Latest dispatches. Select a row for the run detail sheet.</p>
+          </div>
+          <div class="card-head-actions">
+            <div class="seg xs runs-scope-seg" role="group" aria-label="Runs scope">
+              <button type="button" data-runs-scope="all" aria-pressed="true">Fleet + Main</button>
+              <button type="button" data-runs-scope="fleet" aria-pressed="false">Fleet only</button>
+            </div>
+            <button type="button" class="btn ghost sm help-dot-btn" data-guide-topic="runs-ledger" data-i18n-title="Guide: Dispatch ledger" data-i18n-aria="Guide: Dispatch ledger" aria-label="Guide: Dispatch ledger">?</button>
+            <button class="btn ghost sm" id="ledgerClearFilterBtn" type="button" hidden data-i18n="Clear cell filter">Clear cell filter</button>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="main-score-bar" id="mainScoreBar" hidden></div>
+          <div class="cache-summary ledger-cache-bar" id="cacheSummaryBar"></div>
+          <div class="table-wrap">
+            <table class="ledger-table">
+              <thead>
+                <tr>
+                  <th data-i18n="Status">Status</th>
+                  <th data-i18n="Run">Run</th>
+                  <th data-i18n="Model">Model</th>
+                  <th class="r" data-i18n="Tokens">Tokens</th>
+                  <th class="r" data-i18n="Cache hit">Cache hit</th>
+                  <th class="r" data-i18n="Duration">Duration</th>
+                  <th class="r" data-i18n="Est. cost">Est. cost</th>
+                  <th data-i18n="Outcome">Outcome</th>
+                  <th class="r" data-i18n="Age">Age</th>
+                </tr>
+              </thead>
+              <tbody id="ledgerRows"></tbody>
+            </table>
+          </div>
+          <div class="ledger-more" id="ledgerMoreWrap" hidden>
+            <button type="button" class="btn ghost sm" id="ledgerMoreBtn" aria-expanded="false" aria-controls="ledgerRows" data-i18n="Show all">Show all</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="drawer-backdrop" id="drawerBackdrop"></div>
+  <aside class="drawer" id="agentDrawer" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="agentFormTitle">
+    <div class="drawer-head">
+      <h2 id="agentFormTitle">Add agent</h2>
+      <button class="btn ghost sm icon" id="drawerCloseBtn" type="button" aria-label="Close" data-i18n-aria="Close">✕</button>
+    </div>
+    <form id="agentForm" class="drawer-form" novalidate>
+      <div class="drawer-body">
+        <div class="form-grid">
+          <div class="form-field">
+            <label for="fId" data-i18n="Agent ID">Agent ID</label>
+            <input class="field mono" id="fId" required placeholder="e.g. pi-neon or k3" data-i18n-placeholder="e.g. pi-neon or k3">
+            <div class="form-hint" id="fIdSuggest" hidden></div>
+          </div>
+          <div class="form-field">
+            <label for="fRoute" data-i18n="Route">Route</label>
+            <select class="field mono" id="fRoute"></select>
+          </div>
+          <div class="form-field">
+            <label for="fPool" data-i18n="Quota pool">Quota pool</label>
+            <input class="field mono" id="fPool" list="fPoolOptions" required placeholder="e.g. gpt-pi, pi-ultra, kimi" data-i18n-placeholder="e.g. gpt-pi, pi-ultra, kimi" autocomplete="off">
+            <datalist id="fPoolOptions"></datalist>
+            <div class="form-hint" id="fPoolHint" aria-live="polite"></div>
+          </div>
+          <div class="form-field">
+            <label for="fModel" data-i18n="Wire model ID">Wire model ID</label>
+            <input class="field mono" id="fModel" placeholder="e.g. kimi-coding/k3" data-i18n-placeholder="e.g. kimi-coding/k3">
+          </div>
+          <div class="form-field">
+            <label for="fWeight" data-i18n="Burn weight">Burn weight</label>
+            <input class="field tabular" id="fWeight" type="number" step="0.1" min="0.1" value="1.0">
+          </div>
+          <div class="form-field">
+            <label for="fLevels" data-i18n="Thinking levels (comma-separated)">Thinking levels (comma-separated)</label>
+            <input class="field mono" id="fLevels" placeholder="low,high,xhigh">
+          </div>
+          <div class="form-field">
+            <label for="fDefThink" data-i18n="Default thinking">Default thinking</label>
+            <select class="field mono" id="fDefThink">
+              <option value="" data-i18n="Auto">Auto</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+              <option value="xhigh" selected>xhigh</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label for="fFastThink" data-i18n="Fast (--quick) thinking">Fast (--quick) thinking</label>
+            <select class="field mono" id="fFastThink">
+              <option value="" data-i18n="Auto">Auto</option>
+              <option value="low" selected>low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+              <option value="xhigh">xhigh</option>
+            </select>
+          </div>
+          <div class="form-field span-2">
+            <label for="fAliases" data-i18n="Aliases (comma-separated)">Aliases (comma-separated)</label>
+            <input class="field mono" id="fAliases" placeholder="e.g. kimi:k3,pi:k3" data-i18n-placeholder="e.g. kimi:k3,pi:k3">
+          </div>
+          <div class="form-field span-2">
+            <label class="check-label" for="fInRoster">
+              <input type="checkbox" id="fInRoster" checked>
+              <span data-i18n="Include in rules roster">Include in rules roster</span>
+            </label>
+          </div>
+          <div class="form-field span-2">
+            <label for="fDesc" data-i18n="Short English starting-point description (validated by English gate)">Short English starting-point description (validated by English gate)</label>
+            <input class="field" id="fDesc" required placeholder="Solid starting point for multi-file analysis and coding." data-i18n-placeholder="Solid starting point for multi-file analysis and coding.">
+          </div>
+        </div>
+        <fieldset class="bl-set" id="fBaselineSet">
+          <legend id="fBaselineLegend">Role positioning &amp; expected baseline (Prior S0)</legend>
+          <p class="form-hint bl-hint" id="fBaselineHint"></p>
+          <div class="bl-pills" id="fBaselineMode" role="radiogroup" aria-label="Expected baseline"></div>
+          <details class="bl-details" id="fBaselineRoles">
+            <summary id="fBaselineRolesSummary">Fine-tune roles</summary>
+            <div class="bl-roles" id="fBaselineRolesBody"></div>
+          </details>
+          <div class="bl-spec" id="fBaselineSpec"></div>
+          <div class="bl-preview" id="fBaselinePreview" aria-live="polite"></div>
+          <div class="bl-foot"><button type="button" class="btn ghost sm" id="fBaselineResetBtn" hidden>Reset to default</button></div>
+        </fieldset>
+        <div class="form-errors" id="agentFormErrors"></div>
+      </div>
+      <div class="drawer-foot">
+        <button class="btn primary" id="saveAgentBtn" type="submit" data-i18n="Save agent">Save agent</button>
+        <button class="btn" id="cancelAgentBtn" type="button" data-i18n="Cancel">Cancel</button>
+      </div>
+    </form>
+  </aside>
+
+  <div class="drawer-backdrop" id="runBackdrop"></div>
+  <aside class="drawer run-drawer" id="runDrawer" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="runTitle">
+    <div class="drawer-head run-head">
+      <div class="run-head-text">
+        <h2 id="runTitle" class="mono">Run</h2>
+        <div class="run-meta subline muted" id="runMeta"></div>
+        <div class="run-axis-strip tabular" id="runAxisStrip"></div>
+      </div>
+      <button class="btn ghost sm icon" id="runCloseBtn" type="button" aria-label="Close" data-i18n-aria="Close">✕</button>
+    </div>
+    <div class="drawer-body run-body">
+      <div class="run-outcome">
+        <div class="run-section-label">Outcome</div>
+      <div class="outcome-btns" id="runOutcomeBtns" role="group" aria-label="Rate outcome">
+          <button type="button" class="btn sm" data-outcome="clean">Clean</button>
+          <button type="button" class="btn sm" data-outcome="rework">Rework</button>
+          <button type="button" class="btn sm" data-outcome="takeover">Takeover</button>
+          <button type="button" class="btn sm ghost" data-outcome="unrated">Clear</button>
+        </div>
+      </div>
+      <div class="run-status subline muted" id="runStatus" role="status"></div>
+      <div class="run-stats" id="runStats"></div>
+      <section class="run-section">
+        <div class="run-section-label">Timing</div>
+        <div id="runWaterfall"></div>
+      </section>
+      <section class="run-section" id="runCacheSection"></section>
+      <section class="run-section" id="runToolsSection"></section>
+    </div>
+  </aside>
+
+  <div class="drawer-backdrop" id="guideBackdrop"></div>
+  <aside class="drawer guide-drawer" id="guideDrawer" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="guideTitle">
+    <div class="drawer-head">
+      <h2 id="guideTitle" data-i18n="Guide">Guide</h2>
+      <div class="guide-search-wrap">
+        <input type="search" class="field guide-search" id="guideSearchInput" data-i18n-placeholder="Search guide…" placeholder="Search guide…" autocomplete="off">
+      </div>
+      <button class="btn ghost sm icon" id="guideCloseBtn" type="button" aria-label="Close" data-i18n-aria="Close">✕</button>
+    </div>
+    <div class="drawer-body guide-body">
+      <div class="guide-jumps" id="guideJumps"></div>
+      <div class="guide-content" id="guideBody"></div>
+    </div>
+  </aside>
+
+  <div class="modal-backdrop" id="phoneBackdrop"></div>
+  <div class="modal" id="phoneModal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="phoneModalTitle">
+    <div class="modal-head">
+      <h2 id="phoneModalTitle" data-i18n="Phone access">Phone access</h2>
+      <button class="btn ghost sm icon" id="phoneCloseBtn" type="button" aria-label="Close" data-i18n-aria="Close">✕</button>
+    </div>
+    <div class="modal-body">
+      <p class="subcopy" data-i18n="Open one of these addresses on your phone (Wi-Fi or saved TUN network) and enter the one-time 6-digit code.">Open one of these addresses on your phone (Wi-Fi or saved TUN network) and enter the one-time 6-digit code.</p>
+      <div class="pair-urls" id="phoneUrls"></div>
+      <div class="pair-code-box">
+        <div class="pair-code mono tabular" id="phoneCode">——————</div>
+        <div class="subline muted" id="phoneCodeMeta" data-i18n="Generating pairing code…">Generating pairing code…</div>
+      </div>
+      <div class="pair-meta subline muted" id="phoneDevicesMeta"></div>
+      <p class="subline muted" data-i18n="Paired devices stay signed in for 30 days and can view all tabs, refresh quota, toggle focus/gate controls, manage agents, and stop workers. Pairing and custom routing stay host-only.">Paired devices stay signed in for 30 days and can view all tabs, refresh quota, toggle focus/gate controls, manage agents, and stop workers. Pairing and custom routing stay host-only.</p>
+      <div class="modal-foot">
+        <button class="btn primary" id="newPairCodeBtn" type="button" data-i18n="New code">New code</button>
+        <button class="btn danger" id="revokePhonesBtn" type="button" data-i18n="Sign out all phones">Sign out all phones</button>
+      </div>
+    </div>
+  </div>
+
+  <form class="er-pop" id="extraResetPop" role="dialog" aria-labelledby="erTitle" tabindex="-1" autocomplete="off" novalidate hidden>
+    <div class="er-title" id="erTitle" data-i18n="Log an extra reset">Log an extra reset</div>
+    <p class="subline muted er-hint" data-i18n="Record an announced one-off quota reset so the pool can burn down before it lands.">Record an announced one-off quota reset so the pool can burn down before it lands.</p>
+    <div class="er-grid">
+      <label class="rt-cf er-pool"><span class="rt-cf-lbl" data-i18n="Pool">Pool</span>
+        <select class="field" id="erPool"></select>
+      </label>
+      <label class="rt-cf er-hours"><span class="rt-cf-lbl" data-i18n="Resets in (hours)">Resets in (hours)</span>
+        <input class="field mono" id="erHours" type="number" min="0.1" max="336" step="0.5" value="24" inputmode="decimal">
+      </label>
+      <div class="er-presets" role="group" aria-label="Quick presets" data-i18n-aria="Quick presets">
+        <button type="button" class="btn ghost sm" data-er-preset="12">12h</button>
+        <button type="button" class="btn ghost sm" data-er-preset="24">24h</button>
+        <button type="button" class="btn ghost sm" data-er-preset="48">48h</button>
+      </div>
+      <label class="rt-cf er-note"><span class="rt-cf-lbl" data-i18n="Note (optional)">Note (optional)</span>
+        <input class="field" id="erNote" type="text" maxlength="80" placeholder="e.g. tibo X post" data-i18n-placeholder="e.g. tibo X post">
+      </label>
+    </div>
+    <div class="er-actions">
+      <div class="form-error er-err" id="erError" hidden role="alert"></div>
+      <button type="button" class="btn ghost sm" id="erCancelBtn" data-i18n="Cancel">Cancel</button>
+      <button type="submit" class="btn primary sm" id="erSaveBtn" data-i18n="Save">Save</button>
+    </div>
+  </form>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script defer src="/static/panel.js"></script>
+</body>
+</html>
