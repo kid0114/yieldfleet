@@ -122,6 +122,12 @@
     "Auto-Trial exclusions": "自动试用排除名单", "Action role": "任务角色", "Active recommendation": "当前推荐",
     "Pin override": "手动固定", "Error escalation": "出错升级", "Cooldown fallback": "冷却回退",
     "Loading routing roles…": "加载路由角色…", "Select a role": "选择角色", "Preview scorer": "预览评分引擎",
+    "Control complexity tier": "路由控制复杂度等级",
+    "Pooled 30-day routing with each role's own tier gate": "近 30 天合并样本，各职能沿用自身段位门禁",
+    "L1 slice · Tier 1+ executors": "L1 切片 · Tier 1+ 执行者",
+    "L2 slice · Tier 2+ executors": "L2 切片 · Tier 2+ 执行者",
+    "L3 slice · Senior gate: Tier 3+ executors only": "L3 切片 · 资深门禁：仅 Tier 3+ 执行者",
+    "L4 slice · Flagship gate: Tier 4 executors only": "L4 切片 · 旗舰门禁：仅 Tier 4 执行者",
     "Compare": "对比", "Burn: Live": "优先消耗：实时", "Burn: Simulated Off": "优先消耗：模拟关闭",
     "Toggle burn overlay to preview scoring without expiring-surplus or focus-pool discounts": "模拟关闭优先消耗优惠，查看不含即将过期余额及限定池折扣的评分",
     "Best / agent": "每代理最优", "All variants ({count})": "全部变体 ({count})", "Gated out": "已排除",
@@ -1887,6 +1893,10 @@
       data: null, liveTwStatus: null, liveTwRules: [], error: "", loading: false, saving: false, seq: 0, started: false,
       lastAttempt: 0, selectedRole: null, preview: "expected_cost",
       simulateNoBurn: false, showAllVariants: false, draft: null, dirty: false,
+      // Control-only complexity slice (all | L1..L4); never shared with state.insights.complexityTier.
+      // `data` always stays the pooled payload (Insights/Workers read it); the L1..L4 slice lives in
+      // `tierData`, paired by identity with the pooled `data` object it was fetched alongside (`tierBase`).
+      complexityTier: "all", tierData: null, tierFor: "", tierBase: null, tierError: "", tierAutoPending: false,
       // null = follow viewport default (collapsed <=640px, expanded >640px) until explicitly toggled.
       pricingCollapsed: pricingCollapsedInit,
       // Display-only: EC cost basis (effective | sub_cash | api_list), USD/CNY toggle, Pareto overlay layers.
@@ -4316,6 +4326,10 @@
   // delayMs > 0 debounces the server preview (typed numeric inputs); the dirty UI always updates immediately.
   function markRoutingDirty(delayMs = 0) {
     state.routing.dirty = true;
+    // Invalidate in-flight requests and cached tier slice immediately (even when debounced).
+    ++state.routing.seq;
+    state.routing.loading = false;
+    invalidateRoutingTierSlice();
     syncRoutingDirtyUI();
     clearTimeout(rtPreviewTimer);
     rtPreviewTimer = null;
@@ -4346,20 +4360,132 @@
     return parts.join(" · ");
   }
 
+  // ---- Control-tab complexity slice (L1..L4). Isolated from state.insights.complexityTier. ----
+  const RT_COMPLEXITY_TIERS = ["L1", "L2", "L3", "L4"];
+  // Lowest executor tier each slice admits (fleet_metrics._ALLOCATION_BANDS low bound).
+  const RT_TIER_GATE = { L1: 1, L2: 2, L3: 3, L4: 4 };
+
+  function routingTierActive() {
+    return RT_COMPLEXITY_TIERS.includes(state.routing.complexityTier);
+  }
+
+  // What the Control roles table / viz render: the pooled payload for "All", else the matching
+  // L1..L4 slice. The slice is valid only while it is still paired (by identity) with the CURRENT
+  // pooled snapshot it was fetched alongside, so a policy edit / save / mutation / pooled refresh can
+  // never resurrect pre-edit recommendations. null = loading or failed (see rt.tierError).
+  function routingControlView(pooled = state.routing.data) {
+    const rt = state.routing;
+    if (!routingTierActive()) return pooled;
+    return rt.tierData && rt.tierFor === rt.complexityTier && rt.tierBase === rt.data && rt.data
+      ? rt.tierData : null;
+  }
+
+  // Drop any cached slice (tier switch, All, draft edit, save/mutation, reset).
+  function invalidateRoutingTierSlice() {
+    const rt = state.routing;
+    rt.tierData = null;
+    rt.tierFor = "";
+    rt.tierBase = null;
+    rt.tierError = "";
+  }
+
+  // A failed pooled or slice request clears the slice and records the error for the tier UI; pairing
+  // the failure with the current pooled snapshot stops ensureRoutingTierSlice() from refetch-looping.
+  function failRoutingTierSlice(tier, message) {
+    const rt = state.routing;
+    if (!tier) { invalidateRoutingTierSlice(); return; }
+    rt.tierData = null;
+    rt.tierFor = tier;
+    rt.tierBase = rt.data;
+    rt.tierError = String(message || "slice unavailable");
+  }
+
+  // "L4 (Tier 4+)" / "L4（Tier 4+ 门禁）" for the active Control slice; "" for All.
+  function routingTierGateLabel(tier = state.routing.complexityTier) {
+    if (!RT_COMPLEXITY_TIERS.includes(tier)) return "";
+    return tr(`${tier} (Tier ${RT_TIER_GATE[tier]}+)`, `${tier}（Tier ${RT_TIER_GATE[tier]}+ 门禁）`);
+  }
+
+  // A role is out of scope for the slice only when the backend says so (slice below the role floor).
+  function routingRoleApplies(roleObj) {
+    return !routingTierActive() || roleObj?.tier_applicable !== false;
+  }
+
+  // Executor tier gate actually enforced for this role under the active slice.
+  function routingRoleGateTier(roleObj) {
+    return routingTierActive() && finite(roleObj?.effective_min_tier) ? roleObj.effective_min_tier : roleObj?.min_tier;
+  }
+
+  function routingFloorPillHtml(roleObj) {
+    const floor = /^L[1-4]$/.test(String(roleObj?.role_floor || "")) ? roleObj.role_floor : "";
+    if (!floor) return `<span class="pill sc-tier-pill">${esc(tr("Not in slice", "不适用"))}</span>`;
+    const tip = tr(
+      `This role's complexity floor is ${floor}; it is not evaluated at ${state.routing.complexityTier}.`,
+      `该职能的复杂度底线为 ${floor}，在 ${state.routing.complexityTier} 下不参与评估。`
+    );
+    return `<span class="pill sc-tier-pill rt-floor-pill" title="${esc(tip)}">${esc(tr(`Floor ${floor}`, `底线 ${floor}`))}</span>`;
+  }
+
+  // Pair the L1..L4 slice with the pooled payload it was fetched alongside (identity), so any other
+  // writer that later replaces rt.data (save, custom roles, proposals) triggers a fresh slice.
+  function storeRoutingTierSlice(tier, payload, base, error = "") {
+    const rt = state.routing;
+    if (!tier) { invalidateRoutingTierSlice(); return; }
+    if (!payload || typeof payload !== "object") { failRoutingTierSlice(tier, error); return; }
+    rt.tierBase = base;
+    rt.tierFor = tier;
+    rt.tierData = payload;
+    rt.tierError = "";
+  }
+
+  // Settled tier fetch that never rejects, so a failed slice cannot take down the pooled payload.
+  function settleRoutingTier(promise) {
+    return promise ? promise.then(res => ({ res }), error => ({ error })) : Promise.resolve(null);
+  }
+
+  function reloadRoutingControl() {
+    const rt = state.routing;
+    return rt.dirty && rt.draft ? previewRoutingDraft() : loadRouting();
+  }
+
+  // Called from renderRouting(): refetch the slice when the pooled payload changed underneath it.
+  function ensureRoutingTierSlice() {
+    const rt = state.routing;
+    // A pending debounced draft preview will fetch the slice itself.
+    if (!routingTierActive() || !rt.data || rt.tierBase === rt.data || rt.loading || rt.tierAutoPending || rtPreviewTimer) return;
+    rt.tierAutoPending = true;
+    setTimeout(() => {
+      rt.tierAutoPending = false;
+      if (!routingTierActive() || !rt.data || rt.tierBase === rt.data || rt.loading || rtPreviewTimer) return;
+      void reloadRoutingControl();
+    }, 0);
+  }
+
   async function previewRoutingDraft() {
     const rt = state.routing;
     if (!rt.draft) return;
     const seq = ++rt.seq;
+    const tier = routingTierActive() ? rt.complexityTier : "";
     rt.loading = true;
     try {
-      const res = await api("/api/routing/preview", {
-        method: "POST",
-        body: JSON.stringify({ policy: rt.draft, simulate_no_burn: rt.simulateNoBurn }),
-      });
+      const body = { policy: rt.draft, simulate_no_burn: rt.simulateNoBurn };
+      const tierReq = settleRoutingTier(tier
+        ? api(`/api/routing/preview?complexity_tier=${encodeURIComponent(tier)}`, {
+          method: "POST",
+          body: JSON.stringify({ ...body, complexity_tier: tier }),
+        })
+        : null);
+      const [res, tierOut] = await Promise.all([
+        api("/api/routing/preview", { method: "POST", body: JSON.stringify(body) }),
+        tierReq,
+      ]);
       if (seq !== rt.seq) return;
       if (res?.routing) {
         rt.data = res.routing;
         rt.error = "";
+        storeRoutingTierSlice(tier, tierOut?.res?.routing, rt.data, tierOut?.error?.message);
+      } else {
+        failRoutingTierSlice(tier, "empty preview");
       }
     } catch (error) {
       if (error.status === 401 && !state.reloadingAuth) {
@@ -4367,7 +4493,10 @@
         location.reload();
         return;
       }
-      if (seq === rt.seq) rt.error = error.message || "preview failed";
+      if (seq === rt.seq) {
+        rt.error = error.message || "preview failed";
+        failRoutingTierSlice(tier, rt.error);
+      }
     } finally {
       if (seq === rt.seq) {
         rt.loading = false;
@@ -4482,10 +4611,15 @@
     if (state.routing.showAllVariants) return sorted;
     const seen = new Set();
     const out = [];
-    const pinId = roleObj?.winner?.pinned_pair_id;
-    const winId = roleObj?.winner?.pair_id;
+    // Pairs that must survive the Best/agent collapse even when they are another thinking variant of an
+    // agent already shown: the live winner and pin always; in Compare also BOTH engine winners, so a
+    // Loss #1 on a different variant than the EC #1 is never dropped from the table.
+    const keep = new Set([roleObj?.winner?.pair_id, roleObj?.winner?.pinned_pair_id].filter(Boolean));
+    if (state.routing.preview === "compare") {
+      [roleObj?.ec?.winner, roleObj?.loss?.winner].filter(Boolean).forEach(pid => keep.add(pid));
+    }
     for (const c of sorted) {
-      if (c.pair_id === winId || c.pair_id === pinId || !seen.has(c.agent_id)) {
+      if (keep.has(c.pair_id) || !seen.has(c.agent_id)) {
         seen.add(c.agent_id);
         out.push(c);
       }
@@ -4496,6 +4630,7 @@
   function rtReasonLabel(reason, cooldownHours) {
     if (reason === "cooldown") return tr(`⏱ cooldown${finite(cooldownHours) ? ` ${cooldownHours.toFixed(1)}h` : ""}`, `⏱ 冷却中${finite(cooldownHours) ? ` ${cooldownHours.toFixed(1)}h` : ""}`);
     if (reason === "tier") return tr("✕ tier", "✕ 段位不足");
+    if (reason === "complexity_floor") return tr("✕ below role floor", "✕ 低于职能复杂度底线");
     if (reason === "focus_pool") return tr("✕ focus pool", "✕ 非聚焦池");
     if (reason === "excluded_pool") return tr("✕ excluded pool", "✕ 已排除配额池");
     if (reason === "same_family_review") return tr("✕ same family", "✕ 同家族回避");
@@ -6295,7 +6430,11 @@
   function renderAllRolesViz(data) {
     const rt = state.routing;
     const roles = data?.roles || {};
-    const roleOrder = Array.isArray(data?.role_order) ? data.role_order : Object.keys(roles);
+    const fullRoleOrder = Array.isArray(data?.role_order) ? data.role_order : Object.keys(roles);
+    // Under an L1..L4 slice, roles below their complexity floor are out of scope: every ranking,
+    // count ("x/y roles") and the gated list below use only the applicable roles.
+    const roleOrder = fullRoleOrder.filter(rk => routingRoleApplies(roles[rk]));
+    const tierLbl = routingTierGateLabel();
     const allCands = roleOrder.flatMap(rk => roles[rk]?.candidates || []);
 
     syncSeg("rtPreviewSeg", rt.preview);
@@ -6323,17 +6462,26 @@
 
     const draft = routingPolicyDraft() || data?.policy || {};
     const liveLbl = (draft.live_engine || data?.live_engine) === "expected_loss" ? "Loss (L)" : "EC ($)";
-    text("rtVizTitle", tr("All roles · Cross-role overview", "全部职能 · 跨职能对比总览"));
-    text("rtVizMeta", tr(
-      `${roleOrder.length} roles · Live engine: ${liveLbl} · Click any role row above for role-specific formula · click empty space to return`,
-      `共 ${roleOrder.length} 个职能 · 生效引擎：${liveLbl} · 点击上方职能行查看该职能公式拆解 · 点击空白处返回总览`
-    ));
+    text("rtVizTitle", tierLbl
+      ? tr(`All roles · Cross-role overview · ${tierLbl}`, `全部职能 · 跨职能对比总览 · ${tierLbl}`)
+      : tr("All roles · Cross-role overview", "全部职能 · 跨职能对比总览"));
+    const skippedN = fullRoleOrder.length - roleOrder.length;
+    text("rtVizMeta", tierLbl
+      ? tr(
+        `${roleOrder.length}/${fullRoleOrder.length} roles apply at ${rt.complexityTier}${skippedN ? ` (${skippedN} below their floor)` : ""} · Live engine: ${liveLbl} · Click any role row above for role-specific formula · click empty space to return`,
+        `${rt.complexityTier} 下适用 ${roleOrder.length}/${fullRoleOrder.length} 个职能${skippedN ? `（${skippedN} 个低于职能底线）` : ""} · 生效引擎：${liveLbl} · 点击上方职能行查看该职能公式拆解 · 点击空白处返回总览`)
+      : tr(
+        `${roleOrder.length} roles · Live engine: ${liveLbl} · Click any role row above for role-specific formula · click empty space to return`,
+        `共 ${roleOrder.length} 个职能 · 生效引擎：${liveLbl} · 点击上方职能行查看该职能公式拆解 · 点击空白处返回总览`
+      ));
     setHtml($("rtInspBanner"), "");
 
     if (!roleOrder.length) {
       setHtml($("rtDiffBanner"), "");
       setHtml($("rtLegend"), "");
-      setHtml($("rtBars"), `<div class="empty-state">${esc(tr("No roles in the routing payload.", "路由数据中暂无职能。"))}</div>`);
+      setHtml($("rtBars"), `<div class="empty-state">${esc(tierLbl && fullRoleOrder.length
+        ? tr(`No roles apply in the ${rt.complexityTier} slice.`, `${rt.complexityTier} 切片下没有适用的职能。`)
+        : tr("No roles in the routing payload.", "路由数据中暂无职能。"))}</div>`);
       if ($("rtGatedBox")) $("rtGatedBox").hidden = true;
       renderInsights();
       return;
@@ -6374,7 +6522,7 @@
             : insp.pair_id ? tr("Optional", "可选") : "—";
           const inspCls = insp?.status === "blocked" ? "bad" : insp?.required ? "warn" : "";
           return `<tr class="rt-cmp-row rt-drill-row" data-rt-drill-role="${esc(rk)}" title="${esc(tr(`Click to inspect ${rLbl}`, `点击查看「${rLbl}」拆解`))}">
-            <td class="rt-cmp-cand"><div class="rt-cmp-pair mono"><strong>${esc(rLbl)}</strong></div><div class="rt-cmp-tags"><span class="rt-cmp-meta">T${esc(r.min_tier)}+</span></div></td>
+            <td class="rt-cmp-cand"><div class="rt-cmp-pair mono"><strong>${esc(rLbl)}</strong></div><div class="rt-cmp-tags"><span class="rt-cmp-meta">T${esc(routingRoleGateTier(r))}+</span></div></td>
             <td class="r tabular rt-cmp-ec" data-label="${esc(lblEc)}"><span class="rt-cmp-val">${esc(ecW ? fmtPair(ecW) : "—")}</span>${finite(ecTotal) ? ` <span class="rt-cmp-price">${esc(fmtMoney(ecTotal))}</span>` : ""}</td>
             <td class="r tabular rt-cmp-loss" data-label="${esc(lblLoss)}"><span class="rt-cmp-val">${esc(lossW ? fmtPair(lossW) : "—")}</span>${finite(lossTotal) ? ` <span class="rt-cmp-price">${esc(lossTotal.toFixed(1))} L</span>` : ""}</td>
             <td class="r tabular rt-cmp-diff" data-label="${esc(lblAgree)}">${comparable ? `<span class="rt-cmp-delta ${agree ? "agree" : "diff"}" title="${esc(agree ? tr("Same winner under both engines", "两个引擎胜者一致") : tr("Engines pick different winners", "两个引擎胜者不同"))}">${agree ? "=" : "≠"}</span>` : `<span class="muted" title="${esc(tr("Winner unavailable under at least one engine", "至少一个引擎无可用胜者"))}">—</span>`}</td>
@@ -6549,19 +6697,14 @@
     renderInsights();
   }
 
-  function renderRoutingViz(data) {
+  // Scorer / cost-basis / currency / burn / variant toolbar state. Synced on EVERY viz render path
+  // (including tier-loading and below-floor early returns) so toggles never show a stale state.
+  function syncRoutingVizToolbar(cands) {
     const rt = state.routing;
-    // Branch on the null state itself, not on role lookup: a custom role literally
-    // named "null" must never hijack the All-Roles overview (and vice versa).
-    const roleObj = rt.selectedRole == null ? null : data?.roles?.[rt.selectedRole];
-    if ($("rtAllRolesBtn")) $("rtAllRolesBtn").hidden = !roleObj;
-    if (!roleObj) {
-      renderAllRolesViz(data);
-      return;
-    }
+    const list = Array.isArray(cands) ? cands : [];
     syncSeg("rtPreviewSeg", rt.preview);
     // Cost basis only applies to EC/Compare and only when the payload actually carries ec.basis (older backends don't).
-    const hasBasis = (roleObj.candidates || []).some(c => c?.ec?.basis && typeof c.ec.basis === "object");
+    const hasBasis = list.some(c => c?.ec?.basis && typeof c.ec.basis === "object");
     const basisSeg = $("rtCostBasisSeg");
     if (basisSeg) {
       basisSeg.hidden = !(hasBasis && (rt.preview === "expected_cost" || rt.preview === "compare"));
@@ -6579,9 +6722,61 @@
     if (varBtn) {
       varBtn.setAttribute("aria-pressed", String(rt.showAllVariants));
       varBtn.textContent = rt.showAllVariants
-        ? tr(`All variants (${(roleObj.candidates || []).length})`, `全部档位 (${(roleObj.candidates || []).length})`)
+        ? tr(`All variants (${list.length})`, `全部档位 (${list.length})`)
         : tr("Best / agent", "每代理最优");
     }
+  }
+
+  function renderRoutingViz(pooledData) {
+    const rt = state.routing;
+    // Callers pass the pooled payload; the Control viz renders the active L1..L4 slice instead.
+    const data = routingControlView(pooledData);
+    const tierLbl = routingTierGateLabel();
+    syncSeg("rtComplexitySeg", routingTierActive() ? rt.complexityTier : "all");
+    if (!data && tierLbl && pooledData) {
+      const pooledRole = rt.selectedRole == null ? null : pooledData.roles?.[rt.selectedRole];
+      if ($("rtAllRolesBtn")) $("rtAllRolesBtn").hidden = !pooledRole;
+      const failed = rt.tierError && rt.tierFor === rt.complexityTier;
+      syncRoutingVizToolbar([]);
+      text("rtVizTitle", pooledRole
+        ? `${roleLabel(pooledRole)} · ${tierLbl}`
+        : tr(`All roles · Cross-role overview · ${tierLbl}`, `全部职能 · 跨职能对比总览 · ${tierLbl}`));
+      text("rtVizMeta", failed
+        ? tr(`${tierLbl} slice unavailable: ${rt.tierError}`, `${tierLbl} 切片不可用：${rt.tierError}`)
+        : tr(`Loading ${tierLbl} slice…`, `正在加载 ${tierLbl} 切片…`));
+      ["rtInspBanner", "rtDiffBanner", "rtLegend"].forEach(id => setHtml($(id), ""));
+      setHtml($("rtBars"), `<div class="empty-state">${esc(failed ? tr("Complexity slice unavailable — switch to All or retry.", "复杂度切片不可用——请切换到「全部」或重试。") : tr("Loading complexity slice…", "正在加载复杂度切片…"))}</div>`);
+      if ($("rtGatedBox")) $("rtGatedBox").hidden = true;
+      renderInsights();
+      return;
+    }
+    // Branch on the null state itself, not on role lookup: a custom role literally
+    // named "null" must never hijack the All-Roles overview (and vice versa).
+    const roleObj = rt.selectedRole == null ? null : data?.roles?.[rt.selectedRole];
+    if ($("rtAllRolesBtn")) $("rtAllRolesBtn").hidden = !roleObj;
+    if (!roleObj) {
+      renderAllRolesViz(data);
+      return;
+    }
+    if (!routingRoleApplies(roleObj)) {
+      // Slice sits below this role's complexity floor: explain instead of an empty "unavailable" ranking.
+      const floor = roleObj.role_floor || "";
+      syncRoutingVizToolbar(roleObj.candidates || []);
+      text("rtVizTitle", `${roleLabel(roleObj)} · ${tierLbl}`);
+      setHtml($("rtVizMeta"), `${routingFloorPillHtml(roleObj)} ${esc(tr(
+        `${roleLabel(roleObj)} applies from ${floor || "a higher tier"}; it is not evaluated in the ${rt.complexityTier} slice.`,
+        `「${roleLabel(roleObj)}」自 ${floor || "更高等级"} 起适用，${rt.complexityTier} 切片下不参与评估。`
+      ))}`);
+      ["rtInspBanner", "rtDiffBanner", "rtLegend"].forEach(id => setHtml($(id), ""));
+      setHtml($("rtBars"), `<div class="empty-state">${esc(tr(
+        `Not applicable at ${rt.complexityTier} — switch to All${floor ? ` or ${floor}+` : ""} to rank this role.`,
+        `${rt.complexityTier} 下不适用——切换到「全部」${floor ? `或 ${floor} 及以上` : ""}即可查看该职能排名。`
+      ))}</div>`);
+      if ($("rtGatedBox")) $("rtGatedBox").hidden = true;
+      renderInsights();
+      return;
+    }
+    syncRoutingVizToolbar(roleObj.candidates || []);
 
     const reqs = (roleObj.requires || []).map(capLabel).join(" · ");
     const specTxt = roleObj.selected_specialty
@@ -6593,13 +6788,15 @@
       : rt.costBasis === "api_list"
         ? tr(`Formula 1 · Direct API List Cost (${curSym})`, `公式 1 · 直连 API 标价 (${curSym})`)
         : tr(`Formula 1 · Expected Cost (EC ${curSym})`, `公式 1 · 期望成本 (EC ${curSym})`);
-    text("rtVizTitle", `${roleLabel(roleObj)} — ${rt.preview === "compare" ? tr("EC vs Loss Rank Compare", "EC 与 Loss 排名对比") : rt.preview === "expected_loss" ? (roleObj.inspector?.required ? tr("Formula 2 · Expected Loss (L · executor-only)", "公式 2 · 期望损失 (Loss L · 仅执行者)") : tr("Formula 2 · Expected Loss (L)", "公式 2 · 期望损失 (Loss L)")) : basisTitle}`);
+    text("rtVizTitle", `${roleLabel(roleObj)} — ${rt.preview === "compare" ? tr("EC vs Loss Rank Compare", "EC 与 Loss 排名对比") : rt.preview === "expected_loss" ? (roleObj.inspector?.required ? tr("Formula 2 · Expected Loss (L · executor-only)", "公式 2 · 期望损失 (Loss L · 仅执行者)") : tr("Formula 2 · Expected Loss (L)", "公式 2 · 期望损失 (Loss L)")) : basisTitle}${tierLbl ? ` · ${tierLbl}` : ""}`);
     const badTxt = finite(roleObj.bad_outcome_usd) && roleObj.bad_outcome_usd > 0
       ? tr(`Bad outcome ${fmtUsd(roleObj.bad_outcome_usd)}`, `坏结果成本 ${fmtUsd(roleObj.bad_outcome_usd)}`)
       : "";
     const metaCore = [
       roleDesc(roleObj),
-      tr(`Tier T${roleObj.min_tier}+`, `段位 T${roleObj.min_tier}+`),
+      tierLbl
+        ? tr(`${rt.complexityTier} slice · Tier T${routingRoleGateTier(roleObj)}+ gate`, `${rt.complexityTier} 切片 · 段位门禁 T${routingRoleGateTier(roleObj)}+`)
+        : tr(`Tier T${roleObj.min_tier}+`, `段位 T${roleObj.min_tier}+`),
       reqs,
       tr(`Deadline ${fmtDuration(roleObj.deadline_s)}`, `截止目标 ${fmtDuration(roleObj.deadline_s)}`),
       badTxt,
@@ -6626,8 +6823,11 @@
       if (!cands.length) {
         setHtml($("rtBars"), `<div class="empty-state">${esc(tr("No eligible candidates for this role.", "该职能暂无符合条件的候选。"))}</div>`);
       } else {
-        const ecRankMap = new Map((rt.showAllVariants ? (roleObj.ec?.ranked || []) : ecList.map(c => c.pair_id)).map((pid, i) => [pid, i + 1]));
-        const lossRankMap = new Map((rt.showAllVariants ? (roleObj.loss?.ranked || []) : lossList.map(c => c.pair_id)).map((pid, i) => [pid, i + 1]));
+        // Displayed ranks are the authoritative backend positions (ec.ranked / loss.ranked over ALL
+        // variants), never a re-index of the collapsed Best/agent list; fall back only for older payloads.
+        const authRanks = (ranked, list) => (Array.isArray(ranked) && ranked.length ? ranked : list.map(c => c.pair_id));
+        const ecRankMap = new Map(authRanks(roleObj.ec?.ranked, ecList).map((pid, i) => [pid, i + 1]));
+        const lossRankMap = new Map(authRanks(roleObj.loss?.ranked, lossList).map((pid, i) => [pid, i + 1]));
         // Mobile (<=640px) turns each row into a card; short data-labels feed the metric strip headers.
         const cmpSym = curSymOf(rt.currency);
         const lblEc = tr(`EC · ${cmpSym}`, "EC 成本");
@@ -7176,17 +7376,34 @@
     // Only drop invalid stale role IDs; null (All-Roles overview) is a first-class state.
     if (rt.selectedRole && !roleOrder.includes(rt.selectedRole)) rt.selectedRole = null;
 
+    // Roles table + viz follow the Control complexity slice; policy/pricing/custom panels stay pooled.
+    const view = routingControlView(data);
+    ensureRoutingTierSlice();
+    const tierLbl = routingTierGateLabel();
     // Only roles with BOTH engine winners are comparable; the rest are n/a, not disagreements.
-    const cmpRoles = roleOrder.map(r => data.roles?.[r]).filter(Boolean);
-    const comparable = cmpRoles.filter(r => r.ec?.winner && r.loss?.winner);
-    const agreed = comparable.filter(r => r.ec.winner === r.loss.winner).length;
-    const unavailN = cmpRoles.length - comparable.length;
+    // Roles below the active slice's floor are out of scope, not "unavailable". While a tier slice is
+    // loading or failed, the pooled agreement counts are suppressed (they would describe another view).
     const liveLbl = (draft.live_engine || data.live_engine) === "expected_loss" ? "Loss (L)" : "EC ($)";
     const curMode = draft.mode || data.mode || "guided";
+    const sliceFailed = Boolean(tierLbl && !view && rt.tierError && rt.tierFor === rt.complexityTier);
+    let agreeEn = "", agreeZh = "";
+    if (view) {
+      const cmpRoles = roleOrder.map(r => view.roles?.[r]).filter(Boolean).filter(routingRoleApplies);
+      const comparable = cmpRoles.filter(r => r.ec?.winner && r.loss?.winner);
+      const agreed = comparable.filter(r => r.ec.winner === r.loss.winner).length;
+      const unavailN = cmpRoles.length - comparable.length;
+      agreeEn = ` · EC vs Loss agree on ${agreed}/${comparable.length} roles${unavailN ? ` (${unavailN} n/a)` : ""}`;
+      agreeZh = ` · EC 与 Loss 在 ${agreed}/${comparable.length} 个可比职能一致${unavailN ? `（${unavailN} 个不可用）` : ""}`;
+    }
+    const tierSubEn = !tierLbl ? "" : view ? ` · Complexity ${tierLbl}`
+      : sliceFailed ? ` · ${tierLbl} slice unavailable: ${rt.tierError}` : ` · Loading ${tierLbl} slice…`;
+    const tierSubZh = !tierLbl ? "" : view ? ` · 复杂度 ${tierLbl}`
+      : sliceFailed ? ` · ${tierLbl} 切片不可用：${rt.tierError}` : ` · 正在加载 ${tierLbl} 切片…`;
     text("rtSub", tr(
-      `Mode: ${modeLabel(curMode)} · Live engine: ${liveLbl} · EC vs Loss agree on ${agreed}/${comparable.length} roles${unavailN ? ` (${unavailN} n/a)` : ""}${rt.dirty ? " · Live preview (unsaved)" : " · 30d empirical + tier priors"}`,
-      `模式：${modeLabel(curMode)} · 生效引擎：${liveLbl} · EC 与 Loss 在 ${agreed}/${comparable.length} 个可比职能一致${unavailN ? `（${unavailN} 个不可用）` : ""}${rt.dirty ? " · 实时预览中（未保存）" : " · 近 30 天实测 + 先验"}`
+      `Mode: ${modeLabel(curMode)} · Live engine: ${liveLbl}${agreeEn}${rt.dirty ? " · Live preview (unsaved)" : " · 30d empirical + tier priors"}${tierSubEn}`,
+      `模式：${modeLabel(curMode)} · 生效引擎：${liveLbl}${agreeZh}${rt.dirty ? " · 实时预览中（未保存）" : " · 近 30 天实测 + 先验"}${tierSubZh}`
     ));
+    syncSeg("rtComplexitySeg", routingTierActive() ? rt.complexityTier : "all");
     text("rtModeHint", curMode === "auto"
       ? tr("Auto mode: strictly picks the formula winner with burn, expiring credits & specialty authority; manual Pins below are ignored.", "自动模式：完全按公式、临期重置次数与专业分工自动选最优，下方「固定模型」不生效。")
       : tr("Custom mode: honors your per-role Pin overrides (showing cost delta vs Auto) and falls back to formula recommendations for unpinned roles.", "自定义模式：优先遵守你手动固定的模型（并显示相对自动最优的差价），未固定职能按公式推荐。"));
@@ -7243,10 +7460,25 @@
     renderCustomPanel(data);
     renderSchedule(data, draft);
 
+    if (!view) {
+      // Tier slice still loading (or failed): never show another tier's rows under this label.
+      const sliceMsg = rt.tierError && rt.tierFor === rt.complexityTier
+        ? tr(`${tierLbl} slice unavailable: ${rt.tierError}`, `${tierLbl} 切片不可用：${rt.tierError}`)
+        : tr(`Loading ${tierLbl} routing slice…`, `正在加载 ${tierLbl} 路由切片…`);
+      setHtml($("rtRoleRows"), `<tr><td colspan="6" class="empty-state">${esc(sliceMsg)}</td></tr>`);
+      renderRoutingViz(data);
+      syncLiveTwBadges();
+      return;
+    }
+
     const rowsHtml = roleOrder.map(rKey => {
-      const rObj = data.roles?.[rKey];
+      const rObj = view.roles?.[rKey];
       if (!rObj) return "";
       const rLbl = roleLabel(rObj);
+      const outOfSlice = !routingRoleApplies(rObj);
+      const sliceLock = outOfSlice
+        ? ` disabled title="${esc(tr(`Not evaluated at ${rt.complexityTier}; switch to All to edit`, `${rt.complexityTier} 下不参与评估；切换到「全部」后再编辑`))}"`
+        : "";
       const ov = draft.role_overrides?.[rKey] || {};
       const win = rObj.winner || {};
       const allEligible = Array.isArray(rObj.candidates) ? rObj.candidates : [];
@@ -7303,30 +7535,34 @@
           ? `<div class="rt-regret${rObj.authority_cost_delta_usd < 0 ? " save" : ""} tabular">${rObj.authority_cost_delta_usd > 0 ? "+" : ""}${esc(fmtUsd(rObj.authority_cost_delta_usd))} ${esc(tr("vs generalist", "相对通用"))}</div>`
           : "");
       const tmoBit = finite(win.recommended_timeout_s) ? ` · ${tr(`-t ${fmtDuration(win.recommended_timeout_s)}`, `建议超时 ${fmtDuration(win.recommended_timeout_s)}`)}` : "";
-      const scoreSub = win.pair_id
-        ? `<div class="subline muted tabular">${esc(fmtUsd(win.ec?.total))} EC · ${finite(win.loss?.total) ? `${win.loss.total.toFixed(1)} L` : "—"} · ${esc(fmtDuration(win.est_dur_s))}${esc(tmoBit)}</div>`
-        : `<div class="subline muted">${esc(tr("No eligible pair", "无可用组合"))}</div>`;
+      const scoreSub = outOfSlice
+        ? `<div class="subline muted">${esc(tr(`Applies from ${rObj.role_floor || "a higher tier"}`, `自 ${rObj.role_floor || "更高等级"} 起适用`))}</div>`
+        : win.pair_id
+          ? `<div class="subline muted tabular">${esc(fmtUsd(win.ec?.total))} EC · ${finite(win.loss?.total) ? `${win.loss.total.toFixed(1)} L` : "—"} · ${esc(fmtDuration(win.est_dur_s))}${esc(tmoBit)}</div>`
+          : `<div class="subline muted">${esc(tr("No eligible pair", "无可用组合"))}</div>`;
 
       return `<tr class="${rKey === rt.selectedRole ? "is-selected" : ""}" data-rt-role="${esc(rKey)}" aria-selected="${rKey === rt.selectedRole ? "true" : "false"}">
         <td class="rt-col-role" data-label="${esc(tr("Action role", "动作职能"))}">
           <div class="rt-role-name">${esc(rLbl)}${rObj.is_custom ? ` <span class="pill info rt-custom-pill">${esc(tr("Custom", "自定义"))}</span>` : ""}</div>
-          <div class="rt-role-meta"><span class="pill">T${esc(rObj.min_tier)}+</span>${rObj.is_custom ? `<span class="pill">${esc(customModeLabel(rObj.mode))}</span>` : ""}${finite(rObj.bad_outcome_usd) && rObj.bad_outcome_usd > 0 ? `<span class="pill warn" title="${esc(tr("Bad-outcome cost added to EC when a run fails or needs rework", "失败或返工时计入 EC 的坏结果成本"))}">⚠ ${esc(fmtUsd(rObj.bad_outcome_usd))}</span>` : ""}${(rObj.requires || []).map(q => `<span class="pill">${esc(capLabel(q))}</span>`).join("")}</div>
+          <div class="rt-role-meta"><span class="pill"${routingTierActive() && !outOfSlice && routingRoleGateTier(rObj) !== rObj.min_tier ? ` title="${esc(tr(`${rt.complexityTier} raises this role's gate from T${rObj.min_tier}+`, `${rt.complexityTier} 将该职能门禁从 T${rObj.min_tier}+ 提升`))}"` : ""}>T${esc(outOfSlice ? rObj.min_tier : routingRoleGateTier(rObj))}+</span>${rObj.is_custom ? `<span class="pill">${esc(customModeLabel(rObj.mode))}</span>` : ""}${finite(rObj.bad_outcome_usd) && rObj.bad_outcome_usd > 0 ? `<span class="pill warn" title="${esc(tr("Bad-outcome cost added to EC when a run fails or needs rework", "失败或返工时计入 EC 的坏结果成本"))}">⚠ ${esc(fmtUsd(rObj.bad_outcome_usd))}</span>` : ""}${(rObj.requires || []).map(q => `<span class="pill">${esc(capLabel(q))}</span>`).join("")}</div>
         </td>
         <td data-label="${esc(tr("Specialty", "专业分工"))}">
           <select class="field rt-select" data-rt-spec="${esc(rKey)}" aria-label="${esc(tr(`Specialty for ${rLbl}`, `${rLbl} 的专业分工`))}">${specOpts.join("")}</select>
         </td>
         <td data-label="${esc(tr("Active recommendation", "当前推荐"))}">
-          <div class="rt-win-head"><span class="rt-win-pair mono">${esc(win.pair_id ? fmtPair(win.pair_id) : "—")}</span>${winBadges.join("")}</div>
-          ${scoreSub}${regretHtml}${inspectorStripHtml(rObj)}
+          ${outOfSlice
+            ? `<div class="rt-win-head">${routingFloorPillHtml(rObj)}</div>${scoreSub}`
+            : `<div class="rt-win-head"><span class="rt-win-pair mono">${esc(win.pair_id ? fmtPair(win.pair_id) : "—")}</span>${winBadges.join("")}</div>
+          ${scoreSub}${regretHtml}${inspectorStripHtml(rObj)}`}
         </td>
         <td data-label="${esc(tr("Pin override", "固定模型"))}">
-          <select class="field rt-select mono${curMode === "auto" ? " is-auto-ignored" : ""}" data-rt-pin="${esc(rKey)}" aria-label="${esc(tr(`Pin pair for ${rLbl}`, `固定 ${rLbl} 的模型`))}">${pinOpts.join("")}</select>
+          <select class="field rt-select mono${curMode === "auto" ? " is-auto-ignored" : ""}" data-rt-pin="${esc(rKey)}" aria-label="${esc(tr(`Pin pair for ${rLbl}`, `固定 ${rLbl} 的模型`))}"${sliceLock}>${pinOpts.join("")}</select>
         </td>
         <td data-label="${esc(tr("Error escalation", "出错升级链"))}">
-          <select class="field rt-select mono" data-rt-esc="${esc(rKey)}" aria-label="${esc(tr(`Escalation target for ${rLbl}`, `${rLbl} 的升级目标`))}">${escOpts.join("")}</select>
+          <select class="field rt-select mono" data-rt-esc="${esc(rKey)}" aria-label="${esc(tr(`Escalation target for ${rLbl}`, `${rLbl} 的升级目标`))}"${sliceLock}>${escOpts.join("")}</select>
         </td>
         <td data-label="${esc(tr("Cooldown fallback", "冷却回退"))}">
-          <select class="field rt-select mono" data-rt-cd="${esc(rKey)}" aria-label="${esc(tr(`Cooldown fallback for ${rLbl}`, `${rLbl} 的冷却回退`))}">${cdOpts.join("")}</select>
+          <select class="field rt-select mono" data-rt-cd="${esc(rKey)}" aria-label="${esc(tr(`Cooldown fallback for ${rLbl}`, `${rLbl} 的冷却回退`))}"${sliceLock}>${cdOpts.join("")}</select>
         </td>
       </tr>`;
     }).join("");
@@ -7355,10 +7591,18 @@
     rt.loading = true;
     rt.lastAttempt = Date.now();
     const qs = rt.simulateNoBurn ? "?simulate_no_burn=1" : "";
+    // Control L1..L4 slice rides along with the pooled payload under the same seq guard.
+    const tier = routingTierActive() ? rt.complexityTier : "";
+    const tierQs = new URLSearchParams({ complexity_tier: tier });
+    if (rt.simulateNoBurn) tierQs.set("simulate_no_burn", "1");
     try {
-      const data = await api(`/api/routing${qs}`);
+      const [data, tierOut] = await Promise.all([
+        api(`/api/routing${qs}`),
+        settleRoutingTier(tier ? api(`/api/routing/preview?${tierQs.toString()}`) : null),
+      ]);
       if (seq !== rt.seq) return false;
       rt.data = data;
+      storeRoutingTierSlice(tier, tierOut?.res?.routing, data, tierOut?.error?.message);
       rt.liveTwStatus = data?.time_window_status || null;
       rt.liveTwRules = Array.isArray(data?.policy?.time_windows) ? data.policy.time_windows : [];
       rt.error = "";
@@ -7372,6 +7616,8 @@
       }
       if (seq !== rt.seq) return false;
       rt.error = error.name === "AbortError" ? "request timed out" : error.message || "request failed";
+      // Pooled refresh failed: never keep showing the previous tier snapshot as if it were current.
+      failRoutingTierSlice(tier, rt.error);
       return false;
     } finally {
       if (seq === rt.seq) {
@@ -7390,7 +7636,7 @@
       // time_windows and custom catalogs are saved independently; never let a dirty Control draft overwrite them.
       const { time_windows: _tw, custom_roles: _cr, custom_specialties: _cs, ...policyPatch } = rt.draft;
       const res = await api("/api/routing/config", { method: "POST", body: JSON.stringify(policyPatch) });
-      ++rt.seq; rt.loading = false;
+      ++rt.seq; rt.loading = false; invalidateRoutingTierSlice();
       rt.dirty = false;
       if (res.routing) {
         rt.data = res.routing;
@@ -7672,7 +7918,7 @@
     let ok = false;
     try {
       const res = await api("/api/routing/config", { method: "POST", body: JSON.stringify({ time_windows: nextRules }) });
-      ++rt.seq; rt.loading = false; // invalidate any in-flight loadRouting/preview that started before this save
+      ++rt.seq; rt.loading = false; invalidateRoutingTierSlice(); // invalidate any in-flight loadRouting/preview that started before this save
       rt.liveTwStatus = res.routing?.time_window_status || null;
       rt.liveTwRules = Array.isArray(res.routing?.policy?.time_windows) ? res.routing.policy.time_windows : cloneJson(nextRules);
       if (rt.draft) rt.draft.time_windows = cloneJson(rt.liveTwRules);
@@ -8211,7 +8457,7 @@
         method: "POST",
         body: JSON.stringify({ kind: p.kind === "role" ? "role" : "specialty", id: p.id }),
       });
-      ++rt.seq; rt.loading = false;
+      ++rt.seq; rt.loading = false; invalidateRoutingTierSlice();
       if (res.routing) {
         if (rt.dirty && rt.data) {
           // Preserve unsaved routing draft edits; only refresh the proposals slice.
@@ -8301,7 +8547,7 @@
   // Adopt the server's post-mutation routing payload; never clobber unsaved draft edits.
   function applyCustomResult(res) {
     const rt = state.routing;
-    ++rt.seq; rt.loading = false; // invalidate any in-flight loadRouting/preview that started before this mutation
+    ++rt.seq; rt.loading = false; invalidateRoutingTierSlice(); // invalidate any in-flight loadRouting/preview that started before this mutation
     if (res.routing) {
       rt.data = res.routing;
       rt.liveTwStatus = res.routing.time_window_status || null;
@@ -15133,7 +15379,7 @@
       onSaved?.(result);
       const fresh = await loadOverview({ force: true });
       if (path === "/api/agents" || path.startsWith("/api/agents/") || (path === "/api/gate" && (payload?.action === "set_only" || payload?.action === "clear_session_only"))) {
-        void loadRouting();
+        void reloadRoutingControl();
       }
       showToast(`${resolveMessage(message)}${fresh ? "" : t(" · state refresh failed; retrying")}`, fresh ? "ok" : "warn");
       return true;
@@ -17230,6 +17476,7 @@
       rtPreviewTimer = null;
       state.routing.dirty = false;
       state.routing.draft = null;
+      invalidateRoutingTierSlice();
       void loadRouting();
     };
     on("rtSaveBtn", "click", () => { void saveRoutingPolicy(); });
@@ -17409,6 +17656,22 @@
       if (!btn || btn.dataset.val === state.routing.preview) return;
       state.routing.preview = btn.dataset.val;
       renderRoutingViz(state.routing.data);
+    });
+    // Control-only complexity slice; state.insights.complexityTier is never read or written here.
+    on("rtComplexitySeg", "click", event => {
+      const btn = event.target.closest("button[data-val]");
+      if (!btn) return;
+      const rt = state.routing;
+      const next = RT_COMPLEXITY_TIERS.includes(btn.dataset.val) ? btn.dataset.val : "all";
+      if (next === rt.complexityTier) return;
+      rt.complexityTier = next;
+      // Never reuse a cached slice across a tier switch (L4 -> All -> edit -> L4 must refetch).
+      invalidateRoutingTierSlice();
+      syncSeg("rtComplexitySeg", next);
+      // Paint the loading state now; the reload bumps rt.seq so a slower response for the
+      // previously clicked tier can never overwrite this one.
+      renderRouting();
+      void reloadRoutingControl();
     });
     on("rtCostBasisSeg", "click", event => {
       const btn = event.target.closest("button[data-val]");

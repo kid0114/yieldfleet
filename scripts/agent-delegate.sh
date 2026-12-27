@@ -1707,6 +1707,9 @@ if [[ $RC -ne 0 ]] && is_quota_stderr "$ERR_BUF" "$RC"; then
     # fallback is unconditionally verified-only inside agent-routing.py).
     [[ -n "$SPECIALTY" ]] && FB_ARGS+=(--specialty "$SPECIALTY")
     [[ -n "$STATE_DIR" ]] && FB_ARGS+=(--stateful)
+    if [[ -n "${COMPLEXITY_TIER:-}" && ( -n "${USER_COMPLEXITY_TIER:-}" || "${COMPLEXITY_SOURCE:-}" == "derived_owns" || "${COMPLEXITY_SOURCE:-}" == "derived_damage" || "${COMPLEXITY_SOURCE:-}" == "retry_inherited" || "${COMPLEXITY_SOURCE:-}" == "workflow_inherited" ) ]]; then
+      FB_ARGS+=(--complexity-tier "$COMPLEXITY_TIER")
+    fi
     FB_JSON="$("$PYTHON_BIN" "$ROUTING_PY" "${FB_ARGS[@]}" 2>/dev/null || true)"
     if [[ -n "$FB_JSON" ]]; then
       FB_PARSED="$(printf '%s' "$FB_JSON" | "$PYTHON_BIN" -c '

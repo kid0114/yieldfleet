@@ -1968,7 +1968,8 @@ def _normal_candidates(candidates):
 
 
 def _burn_inspector(executor, candidates, reviewers, role, override, review_override,
-                    policy, defaults, agents, focus_active, *, simulate_no_burn=False, cfg=None, focus_mode=None):
+                    policy, defaults, agents, focus_active, *, simulate_no_burn=False, cfg=None, focus_mode=None,
+                    inspector_min_tier=None):
     """Shadow-only plan: one independent normal-priced inspection, no dispatch.
 
     Neutral references retain focus and hard gates, remove pins and subsidies,
@@ -1978,6 +1979,11 @@ def _burn_inspector(executor, candidates, reviewers, role, override, review_over
     if guard['mode'] == 'off':
         return dict(mode='off', required=False, reasons=[], status='disabled', reason=None, pair_id=None)
     base_quota, _raw_profiles = defaults['base_quota_usd'], defaults['agent_profiles']
+    # A complexity slice may raise (never lower) the configured inspector floor, e.g. L4 writes
+    # require a Tier-4 inspector exactly like agent-runtime's cross-family inspection.
+    insp_min_tier = guard['inspector_min_tier']
+    if isinstance(inspector_min_tier, int) and not isinstance(inspector_min_tier, bool):
+        insp_min_tier = max(insp_min_tier, inspector_min_tier)
     _adapter_by_aid, _adapter_caps_local = {}, {}
     for _c in list(candidates or []) + list(reviewers or []):
         if _c.get('agent_id'):
@@ -2011,7 +2017,7 @@ def _burn_inspector(executor, candidates, reviewers, role, override, review_over
         eligible = _normal_candidates([
             c for c in reviewers
             if c['capabilities'].get('readonly_verified') is True
-            and c['tier'] >= guard['inspector_min_tier']
+            and c['tier'] >= insp_min_tier
             and THINK_RANK.get(c['thinking'], -1) >= THINK_RANK.get(agents[c['agent_id']].get('default_thinking', ''), 0)
             and isinstance(c.get('family'), str) and c['family'] and c['family'] != family
             and not c['degraded'] and c['pool_state'] != 'COOLDOWN'
@@ -2404,10 +2410,13 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
         historical_write_family = _resolve_agent_profile(
             latest_write.get('agent_id'), _lw_agent, agents, profiles, _lw_adapter, adapter_caps).get('family')
 
-    def build_candidates(role, override):
+    def build_candidates(role, override, min_tier=None, floor_blocked=False):
         # Build from this evaluation's immutable registry/budget/ledger snapshot.
         # Focus stays a separate gate, so inspector resolution can exempt it.
+        # min_tier lets a complexity slice raise the capability floor (never lower
+        # it); floor_blocked gates every pair when the slice sits below the role floor.
         cfg = roles_cfg[role]
+        gate_tier = cfg['min_tier'] if min_tier is None else max(cfg['min_tier'], min_tier)
         inherit = cfg.get('inherit_from')
         selected_specialty = override.get('specialty')
         specialty_requires = catalog.get(selected_specialty, {}).get('requires', [])
@@ -2441,8 +2450,10 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
                              authority_source='static' if selected_specialty and selected_specialty in agent_authorities else None,
                              baseline_source=profile.get('_profile_source'),
                              **overlay)
-            structural_reasons = ['denied'] if aid in denied_set else []
-            if tier < cfg['min_tier']:
+            structural_reasons = ['complexity_floor'] if floor_blocked else []
+            if aid in denied_set:
+                structural_reasons.append('denied')
+            if tier < gate_tier:
                 structural_reasons.append('tier')
             structural_reasons.extend('cap:' + cap for cap in dict.fromkeys(cfg['requires'] + specialty_requires)
                            if caps.get(cap) is not True)
@@ -2513,7 +2524,17 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
             continue
         override = dict(empty_override, **(policy['role_overrides'].get(role) or {}))
         selected_specialty = override.get('specialty')
-        all_candidates, gated = build_candidates(role, override)
+        # v1 complexity capability floor: a tier slice raises the per-role tier gate to
+        # the slice's allocation band (L3 -> Tier 3+, L4 -> Tier 4 only) and marks a
+        # role inapplicable when the slice sits below the role's own complexity floor.
+        role_floor = fleet_metrics.resolve_complexity(cfg, role=role)['floor']
+        if tier_filter:
+            tier_applicable = fleet_metrics._TIER_RANK[tier_filter] >= fleet_metrics._TIER_RANK[role_floor]
+            effective_min_tier = max(cfg['min_tier'], fleet_metrics._ALLOCATION_BANDS[tier_filter][0])
+        else:
+            tier_applicable, effective_min_tier = True, cfg['min_tier']
+        all_candidates, gated = build_candidates(role, override, min_tier=effective_min_tier,
+                                                 floor_blocked=not tier_applicable)
         candidates = [c for c in all_candidates if not c['focus_excluded']]
         exclusion_reason = 'excluded_pool' if rule_mode == 'exclude' else 'focus_pool'
         gated.extend(dict(c, reason=exclusion_reason, reasons=[exclusion_reason])
@@ -2614,7 +2635,7 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
                 # Denial and capability/tier refusal precede cooldown fallback.
                 if 'denied' in reasons:
                     source, unavailable = 'pin_blocked_gate', 'denied'
-                elif any(reason == 'tier' or reason.startswith('cap:') for reason in reasons):
+                elif any(reason in ('tier', 'complexity_floor') or reason.startswith('cap:') for reason in reasons):
                     source, unavailable = 'pin_blocked_gate', reasons[0]
                 elif 'time_window' in reasons:
                     winner = indexed.get(override['cooldown_fallback']) or auto
@@ -2644,7 +2665,9 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
                                      ranked=[c['pair_id'] for c in loss_rank], diff_sentence=_diff(loss_rank, 'loss')),
                            auto_winner=auto['pair_id'] if auto else None, winner=resolution,
                            focus_pool_exhausted=bool(focus_pool_exhausted and winner is not None),
-                           preferred_agent=preferred_agent, prefer_applied=prefer_applied)
+                           preferred_agent=preferred_agent, prefer_applied=prefer_applied,
+                           effective_min_tier=effective_min_tier, role_floor=role_floor,
+                           tier_applicable=tier_applicable)
         if role == 'review':
             roles[role].update(write_family=write_family,
                                write_family_source=write_family_source,
@@ -2659,7 +2682,9 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
                 policy, dict(defaults, agent_profiles=resolved_profiles), agents,
                 bool(focus_rule is not None and rule_mode == 'only' and not simulate_no_burn),
                 simulate_no_burn=simulate_no_burn, cfg=cfg,
-                focus_mode=rule_mode if focus_rule is not None else None)
+                focus_mode=rule_mode if focus_rule is not None else None,
+                inspector_min_tier=(fleet_metrics._ALLOCATION_BANDS[tier_filter][0]
+                                    if tier_filter == 'L4' else None))
     collected = snap.get('collected_at')
     rules = policy.get('time_windows', [])
     local_dt = datetime.fromtimestamp(cur).astimezone()
@@ -2704,14 +2729,20 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
     return result
 
 
-def pick_quota_fallback(budget_mod, reg_mod, *, failed_agent="", failed_pool="", mode="read-only", role="", specialty=None, conv_id=None, allow_unverified_readonly=False, now=None, stateful=False, exclude_pools=None, failed_pools=None, exclude_pool=None):
+def pick_quota_fallback(budget_mod, reg_mod, *, failed_agent="", failed_pool="", mode="read-only", role="", specialty=None, conv_id=None, allow_unverified_readonly=False, now=None, stateful=False, exclude_pools=None, failed_pools=None, exclude_pool=None, complexity_tier=''):
     """Pick a healthy fallback agent after a quota/5h hit on any pool.
 
     Excludes the failed pool/agent and cooled pools, enforces verified
     read-only adapters, respects focus_pool unless every focused pool is
     in cooldown (then focus_relaxed=True), and prefers an explicit role
-    cooldown_fallback when healthy.
+    cooldown_fallback when healthy. A complexity_tier (L1..L4) re-applies the
+    v1 capability floor (L3 -> Tier 3+, L4 -> Tier 4 only) to every replacement,
+    including a configured cooldown_fallback; no qualifying pair means handoff.
     """
+    tier_arg = complexity_tier or ''
+    if tier_arg not in ('', 'all', *fleet_metrics.COMPLEXITY_TIERS):
+        return {"ok": False, "reason": "routing evaluation failed: Invalid complexity_tier", "focus_relaxed": False}
+    tier_arg = tier_arg if tier_arg in fleet_metrics.COMPLEXITY_TIERS else ''
     cur = time.time() if now is None else now
     mode_n = str(mode or "read-only").strip().lower()
     if mode_n not in ("read-only", "write"):
@@ -2737,11 +2768,23 @@ def pick_quota_fallback(budget_mod, reg_mod, *, failed_agent="", failed_pool="",
             raise ValueError(f'unknown specialty: {specialty}')
         result = evaluate_routing(
             budget_mod, reg_mod, conv_id=conv_id, now=cur, only_roles=[effective_role],
-            role_overrides={effective_role: {'specialty': specialty}} if specialty else None)
+            role_overrides={effective_role: {'specialty': specialty}} if specialty else None,
+            **({'complexity_tier': tier_arg} if tier_arg else {}))
     except Exception as exc:
         return {"ok": False, "reason": f"routing evaluation failed: {exc}", "focus_relaxed": False}
     role_result = (result.get("roles") or {}).get(effective_role) or {}
     candidates = list(role_result.get("candidates") or [])
+    # Defense in depth: never let a sub-floor pair through, even from an older/patched evaluator.
+    tier_gate = 0
+    if tier_arg:
+        _cfg_min = (table.get(effective_role) or {}).get('min_tier')
+        tier_gate = max(_cfg_min if isinstance(_cfg_min, int) and not isinstance(_cfg_min, bool) else 0,
+                        fleet_metrics._ALLOCATION_BANDS[tier_arg][0])
+        if isinstance(role_result.get('effective_min_tier'), int):
+            tier_gate = max(tier_gate, role_result['effective_min_tier'])
+        if role_result.get('tier_applicable') is False:
+            candidates = []
+        candidates = [c for c in candidates if isinstance(c.get('tier'), int) and c['tier'] >= tier_gate]
     # Excluded pools: failed_pool may be comma-separated; also exclude_pools/failed_pools
     _excluded = set()
     for _src in (failed_pool, failed_pools, exclude_pools, exclude_pool):
@@ -2781,7 +2824,11 @@ def pick_quota_fallback(budget_mod, reg_mod, *, failed_agent="", failed_pool="",
             return v is True
         filtered = [c for c in filtered if _stateful_ok(c)]
     if not filtered:
-        return {"ok": False, "reason": f"no healthy fallback available for role '{effective_role}' (failed pool '{failed_pool_n}' excluded)", "focus_relaxed": bool(role_result.get("focus_pool_exhausted"))}
+        tier_note = f" at {tier_arg} (Tier {tier_gate}+ required; handoff required)" if tier_arg else ""
+        miss = {"ok": False, "reason": f"no healthy fallback available for role '{effective_role}'{tier_note} (failed pool '{failed_pool_n}' excluded)", "focus_relaxed": bool(role_result.get("focus_pool_exhausted"))}
+        if tier_arg:
+            miss.update(complexity_tier=tier_arg, min_tier=tier_gate, handoff_required=True)
+        return miss
     # Rank by live engine
     engine_key = "ec" if result.get("live_engine") == "expected_cost" else "loss"
     ranked_ids = ((role_result.get(engine_key) or {}).get("ranked") or [])
@@ -2799,6 +2846,8 @@ def pick_quota_fallback(budget_mod, reg_mod, *, failed_agent="", failed_pool="",
         if cf_match is not None:
             chosen = cf_match
             reason = f"explicit cooldown_fallback '{cf}' for role '{effective_role}'"
+        elif tier_arg:
+            reason += f" (cooldown_fallback '{cf}' skipped: below {tier_arg} Tier {tier_gate}+ gate or unhealthy)"
     # focus_relaxed means the hard only/exclude restriction was actually lifted.
     focus_relaxed = bool(role_result.get("focus_pool_exhausted"))
     budget_gate = result.get("budget") or {}
@@ -2851,6 +2900,7 @@ def pick_quota_fallback(budget_mod, reg_mod, *, failed_agent="", failed_pool="",
         "thinking": chosen.get("thinking") or "",
         "reason": reason,
         "focus_relaxed": bool(focus_relaxed),
+        **({"complexity_tier": tier_arg, "min_tier": tier_gate, "tier": chosen.get("tier")} if tier_arg else {}),
     }
 
 
@@ -2933,6 +2983,22 @@ def _pick_explore_candidate(selected, winner, *, role, hard_timeout, mode,
             'suggested_cmd': command}
 
 
+def routing_complexity(policy, role, *, specialty=None, owns_count=None, complexity_tier=''):
+    """Resolve a plan's v1 complexity and the tier evaluate_routing must gate on.
+
+    Returns (resolved, eval_tier). eval_tier is the resolved tier only for explicit
+    intent or a breadth/damage escalation, so those plans enforce the tier's
+    capability floor (L3 -> Tier 3+, L4 -> Tier 4) on tier-isolated evidence; a
+    plain role default stays '' (pooled 30-day evidence, legacy gating).
+    """
+    resolved = fleet_metrics.resolve_complexity(
+        role_table(policy).get(role), role=role, specialty=specialty or '',
+        owns_count=owns_count, explicit=complexity_tier or None,
+        strict_floor=bool(complexity_tier))
+    escalated = resolved['source'] in ('derived_owns', 'derived_damage')
+    return resolved, (resolved['tier'] if (complexity_tier or escalated) else '')
+
+
 def plan_for_role(budget_mod, reg_mod, role, *, specialty=None, simulate_no_burn=False,
                   conv_id=None, now=None, live_fx=None, complexity_tier='', owns_count=None):
     """Project one cache-only routing decision; never dispatch or persist state.
@@ -2940,6 +3006,8 @@ def plan_for_role(budget_mod, reg_mod, role, *, specialty=None, simulate_no_burn
     executor is an agent_id:thinking pair; inspector retains its full routing
     contract, including mandatory inspection and cross-focus requirements.
     suggested_cmd is a shell-safe template: replace its label/prompt placeholders.
+    Explicit --complexity-tier (or an owns/damage escalation) gates the executor
+    to that tier's capability floor; a plain role default keeps pooled evidence.
     """
     role = normalize_role(role)[0]
     policy = load_policy(reg_mod)
@@ -2948,16 +3016,15 @@ def plan_for_role(budget_mod, reg_mod, role, *, specialty=None, simulate_no_burn
     catalog = set(_defaults()['specialty_catalog']) | set(policy['custom_specialties'])
     if specialty is not None and (not isinstance(specialty, str) or specialty not in catalog):
         raise ValueError(f'unknown specialty: {specialty}')
+    explicit_tier_arg = complexity_tier or ''
+    resolved, eval_tier = routing_complexity(policy, role, specialty=specialty, owns_count=owns_count,
+                                             complexity_tier=explicit_tier_arg)
+    complexity_tier = resolved['tier']
     routing = evaluate_routing(
         budget_mod, reg_mod, policy=policy, simulate_no_burn=simulate_no_burn,
         role_overrides={role: {'specialty': specialty}} if specialty else None,
-        conv_id=conv_id, now=now, live_fx=live_fx, only_roles=[role])
+        conv_id=conv_id, now=now, live_fx=live_fx, only_roles=[role], complexity_tier=eval_tier)
     selected = routing['roles'][role]
-    explicit_tier_arg = complexity_tier or ''
-    complexity_tier = fleet_metrics.resolve_complexity(
-        selected, role=role, specialty=selected['selected_specialty'],
-        owns_count=owns_count, explicit=complexity_tier or None,
-        strict_floor=bool(complexity_tier))['tier']
     winner = selected['winner']
     executor = winner.get('pair_id')
     inspector = copy.deepcopy(selected.get('inspector'))
@@ -3545,24 +3612,46 @@ def run_self_tests():
               tier_unsliced == evaluate(only_roles=['scout'], complexity_tier='')
               == evaluate(only_roles=['scout'], complexity_tier='all')
               and 'complexity_tier' not in tier_unsliced)
+        # Evidence isolation is exercised on a Tier-4 scout override so the same pair stays
+        # eligible in every L1..L4 slice; the capability-floor gate is asserted separately.
+        flagship_scout = _merge(base, {'agent_profiles': {'haiku': {
+            'baseline_mode': 'custom', 'roles': {'scout': 4, 'fast-task': 1}}}})
         for i, tier in enumerate(fleet_metrics.COMPLEXITY_TIERS, 1):
-            tier_view = evaluate(only_roles=['scout'], complexity_tier=tier)
+            tier_view = evaluate(flagship_scout, only_roles=['scout'], complexity_tier=tier)
             tier_candidate = candidate(tier_view, 'scout', 'haiku:high')
             check(f'routing complexity_tier={tier} isolates historical evidence before grouping',
                   tier_view['complexity_tier'] == tier and tier_candidate['n'] == 1
                   and tier_candidate['conv_n'] == 1 and tier_candidate['dur_p50_s'] == i * 10
                   and tier_candidate['api_eq_p50_usd'] == i / 10)
+        for tier in fleet_metrics.COMPLEXITY_TIERS:
+            band_low = fleet_metrics._ALLOCATION_BANDS[tier][0]
+            scout_slice = evaluate(only_roles=['scout'], complexity_tier=tier)['roles']['scout']
+            haiku_ok = any(c['pair_id'] == 'haiku:high' for c in scout_slice['candidates'])
+            haiku_gate = next((c for c in scout_slice['gated_out'] if c['pair_id'] == 'haiku:high'), None)
+            check(f'routing complexity_tier={tier} enforces scout Tier >= {band_low} (Tier-1 haiku gated above L1)',
+                  scout_slice['effective_min_tier'] == max(1, band_low)
+                  and scout_slice['role_floor'] == 'L1' and scout_slice['tier_applicable'] is True
+                  and all(c['tier'] >= band_low for c in scout_slice['candidates'])
+                  and (haiku_ok if band_low <= 1 else (haiku_gate is not None and haiku_gate['reason'] == 'tier'))
+                  and (scout_slice['winner']['pair_id'] is None) == (not scout_slice['candidates']))
         rows[:] = [run(complexity_tier='L4', exit_class='ok', duration_s=40)]
+        l4_scout = evaluate(only_roles=['scout'], complexity_tier='L4')['roles']['scout']
         check('explicit L4 scout stays in routing L4, never recomputed into L1',
-              candidate(evaluate(only_roles=['scout'], complexity_tier='L4'), 'scout', 'haiku:high')['n'] == 1
-              and candidate(evaluate(only_roles=['scout'], complexity_tier='L1'), 'scout', 'haiku:high')['n'] == 0)
+              candidate(evaluate(flagship_scout, only_roles=['scout'], complexity_tier='L4'), 'scout', 'haiku:high')['n'] == 1
+              and candidate(evaluate(flagship_scout, only_roles=['scout'], complexity_tier='L1'), 'scout', 'haiku:high')['n'] == 0)
+        check('L4 scout gates Tier-1 haiku on tier and never ranks a sub-flagship winner',
+              blocked(dict(roles={'scout': l4_scout}), 'scout', 'haiku:high')['reason'] == 'tier'
+              and l4_scout['effective_min_tier'] == 4 and l4_scout['candidates'] == []
+              and l4_scout['winner']['pair_id'] is None and l4_scout['ec']['ranked'] == []
+              and l4_scout['loss']['winner'] is None)
         for owns_meta, expected_tier in (({'owns_count': 4}, 'L4'),
                                         ({'owns': ['a', 'b', 'c', 'd']}, 'L4'),
                                         ({'owns_count': None, 'owns': ('a', 'b', 'c', 'd')}, 'L4'),
                                         ({'owns_count': 3, 'owns': ['a', 'b', 'c', 'd']}, 'L3'),
                                         ({'owns_count': '4', 'owns': ['a', 'b', 'c', 'd']}, 'L3'),
                                         ({'owns_count': True, 'owns': ['a', 'b', 'c', 'd']}, 'L3')):
-            rows[:] = [run(aid='sonnet', role='custom-check', specialty='reverify', complexity_tier='invalid',
+            # Tier-4 opus stays eligible in both L3 and L4 slices of a min_tier=3 custom role.
+            rows[:] = [run(aid='opus', role='custom-check', specialty='reverify', complexity_tier='invalid',
                            exit_class='ok', duration_s=77, **owns_meta)]
             owns_policy = _merge(base, {
                 'blind_spot_review': False,
@@ -3572,19 +3661,23 @@ def run_self_tests():
             })
             check(f'routing fallback complexity matches usage/scoring owns semantics: {owns_meta!r}',
                   candidate(evaluate(owns_policy, only_roles=['custom-check'], complexity_tier=expected_tier),
-                            'custom-check', 'sonnet:high')['n'] == 1
+                            'custom-check', 'opus:high')['n'] == 1
                   and candidate(evaluate(owns_policy, only_roles=['custom-check'], complexity_tier=
                                          'L3' if expected_tier == 'L4' else 'L4'),
-                                'custom-check', 'sonnet:high')['n'] == 0)
+                                'custom-check', 'opus:high')['n'] == 0)
         rows[:] = [run(aid='sonnet', role='write', complexity_tier='invalid', specialty='reverify',
                        exit_class='ok', duration_s=77)]
         derived_tier = fleet_metrics.derive_complexity_tier(role_table(base).get('project-coding'),
                                                           role='project-coding', specialty='reverify')
+        pc_l1 = evaluate(only_roles=['project-coding'], complexity_tier='L1')['roles']['project-coding']
         check('routing derives invalid or missing complexity from normalized roles and specialty',
               candidate(evaluate(only_roles=['project-coding'], complexity_tier=derived_tier),
                         'project-coding', 'sonnet:high')['n'] == 1
-              and candidate(evaluate(only_roles=['project-coding'], complexity_tier='L1'),
-                            'project-coding', 'sonnet:high')['n'] == 0)
+              and candidate(evaluate(only_roles=['project-coding'], complexity_tier='L3'),
+                            'project-coding', 'sonnet:high')['n'] == 0
+              and pc_l1['tier_applicable'] is False and pc_l1['candidates'] == []
+              and blocked(dict(roles={'project-coding': pc_l1}), 'project-coding', 'sonnet:high')['reason']
+                  == 'complexity_floor')
         rows[0].pop('complexity_tier')
         check('routing derives complexity for legacy rows without an explicit tier',
               candidate(evaluate(only_roles=['project-coding'], complexity_tier=derived_tier),
@@ -5006,6 +5099,22 @@ def run_self_tests():
             relaxed_tier = evaluate(_merge(burn_pin, {'burn_guard': {'inspector_min_tier': 3}}))['roles']['project-coding']['inspector']
         check('inspector tier policy is a hard gate, with explicit T3 opt-in',
               strict_tier['status'] == 'blocked' and relaxed_tier['status'] == 'ready' and relaxed_tier['tier'] == 3)
+        # Unfocused so a Tier-4 L4 executor exists; the inspector is then resolved for that executor.
+        _t3_guard = _merge(base, {'burn_guard': {'inspector_min_tier': 3}})
+        _focus_before_insp, focus = focus, None
+        try:
+            with patch(__name__ + '._defaults', return_value=low_tier):
+                l4_t3_insp = evaluate(_t3_guard, complexity_tier='L4')['roles']['project-coding']['inspector']
+                l3_t3_insp = evaluate(_t3_guard, complexity_tier='L3')['roles']['project-coding']['inspector']
+            l4_default_insp = evaluate(_t3_guard, complexity_tier='L4')['roles']['project-coding']['inspector']
+        finally:
+            focus = _focus_before_insp
+        check('L4 shadow inspector floor is max(inspector_min_tier, 4): a T3 opt-in never admits a T3 inspector on L4 writes',
+              l4_t3_insp.get('executor_pair_id') is not None
+              and l4_t3_insp['pair_id'] is None and l4_t3_insp.get('tier') is None
+              and l4_t3_insp['reason'] == 'no_independent_inspector'
+              and l3_t3_insp['pair_id'] is not None and l3_t3_insp['tier'] == 3
+              and l4_default_insp['pair_id'] is not None and l4_default_insp['tier'] == 4)
         for pool in ('gpt-pi', 'gpt-omp', 'kimi', 'claude'):
             snap['pools'][pool]['state'] = 'COOLDOWN'
         check('cooldown inspectors are never resurrected by focus exemption',
@@ -7141,6 +7250,220 @@ def run_self_tests():
         check('evaluate_routing legacy fallback derives review L3 and project-coding L2 without role_cfg divergence',
               _legacy_review_l3 == 1 and _legacy_coding_l2 == 1)
 
+        # v1 L1..L4 capability floors: L3 -> Tier 3+, L4 -> Tier 4 only, below-floor slices inapplicable.
+        _cf_saved_registry, _cf_saved_snap = copy.deepcopy(registry), copy.deepcopy(snap)
+        _cf_saved_billing = copy.deepcopy(prices['pool_billing'])
+        try:
+            for _cf_aid, _cf_model in (('carbon', 'gemini-4-carbon'), ('neon', 'gemini-4-neon'),
+                                       ('hydrogen', 'gemini-4-hydrogen')):
+                registry['agents'][_cf_aid] = dict(route='agy', pool='agy', model=_cf_model,
+                                                   thinking_levels=['high'], default_thinking='high')
+            registry['agents']['pi-k3-2-flash'] = dict(route='pi', pool='kimi', model='pi-k3-2-flash',
+                                                       thinking_levels=['high'], default_thinking='high')
+            snap['pools']['agy'] = dict(pool='agy', state='NORMAL')
+            prices['pool_billing']['agy'] = 'subscription'
+            persist_registry()
+
+            def _cf_tiers(role_obj):
+                return {c['agent_id']: c['tier'] for c in role_obj['candidates']}
+
+            def _cf_gate(role_obj, aid):
+                return [g for g in role_obj['gated_out'] if g['agent_id'] == aid]
+
+            _cf_role_keys = {'id', 'candidates', 'gated_out', 'ec', 'loss', 'winner', 'auto_winner',
+                             'effective_min_tier', 'role_floor', 'tier_applicable', 'unconstrained_winner'}
+            _cf_pooled = evaluate()
+            check('unsliced routing keeps legacy gates and reports effective_min_tier/role_floor/tier_applicable',
+                  all(r['effective_min_tier'] == ROLES[rid]['min_tier'] and r['tier_applicable'] is True
+                      and r['role_floor'] == fleet_metrics._ROLE_COMPLEXITY_FLOORS[rid]
+                      for rid, r in _cf_pooled['roles'].items())
+                  and 'complexity_tier' not in _cf_pooled
+                  and _cf_tiers(_cf_pooled['roles']['project-coding']).get('kcode') == 2)
+
+            _cf_pc3 = evaluate(only_roles=['project-coding'], complexity_tier='L3')['roles']['project-coding']
+            check('L3 project-coding gates out Tier-2 kcode/spark and keeps Tier 3-4 (sonnet, hydrogen, opus, carbon)',
+                  _cf_pc3['effective_min_tier'] == 3 and _cf_pc3['tier_applicable'] is True
+                  and _cf_pc3['role_floor'] == 'L2' and _cf_pc3['candidates']
+                  and min(_cf_tiers(_cf_pc3).values()) >= 3
+                  and all(_cf_gate(_cf_pc3, aid) and all('tier' in g['reasons'] for g in _cf_gate(_cf_pc3, aid))
+                          for aid in ('kcode', 'spark'))
+                  and {'sonnet', 'hydrogen', 'pi-k3-2-flash', 'opus', 'carbon'} <= set(_cf_tiers(_cf_pc3))
+                  and _cf_pc3['winner']['tier'] >= 3)
+
+            for _cf_role in ('project-coding', 'review'):
+                _cf_l4 = evaluate(only_roles=[_cf_role], complexity_tier='L4')['roles'][_cf_role]
+                check(f'L4 {_cf_role} gates out Tier-3 sonnet/hydrogen/pi-k3-2-flash and keeps only Tier-4 flagships',
+                      _cf_l4['effective_min_tier'] == 4 and _cf_l4['tier_applicable'] is True
+                      and _cf_l4['candidates'] and set(_cf_tiers(_cf_l4).values()) == {4}
+                      and all(_cf_gate(_cf_l4, aid) and all('tier' in g['reasons'] for g in _cf_gate(_cf_l4, aid))
+                              for aid in ('sonnet', 'hydrogen', 'pi-k3-2-flash'))
+                      and {'opus', 'carbon', 'neon'} <= set(_cf_tiers(_cf_l4))
+                      and _cf_l4['winner']['tier'] == 4
+                      and all(pid in {c['pair_id'] for c in _cf_l4['candidates']}
+                              for pid in _cf_l4['ec']['ranked'] + _cf_l4['loss']['ranked']))
+            _cf_rev4 = evaluate(only_roles=['review'], complexity_tier='L4')['roles']['review']
+            check('L4 review admits Tier-4 astra and gates Tier-3 sol/codex (role-specific tiers)',
+                  _cf_tiers(_cf_rev4).get('astra') == 4
+                  and all('tier' in g['reasons'] for aid in ('sol', 'codex') for g in _cf_gate(_cf_rev4, aid))
+                  and _cf_gate(_cf_rev4, 'sol') and _cf_gate(_cf_rev4, 'codex'))
+
+            for _cf_tier in ('L1', 'L2'):
+                _cf_low = evaluate(complexity_tier=_cf_tier)
+                for _cf_role in ('review', 'advisor'):
+                    _cf_r = _cf_low['roles'][_cf_role]
+                    check(f'{_cf_tier} {_cf_role} is tier_applicable=False with no winner and a complete role dict',
+                          _cf_role_keys <= set(_cf_r) and _cf_r['tier_applicable'] is False
+                          and _cf_r['role_floor'] == 'L3' and _cf_r['effective_min_tier'] == 3
+                          and _cf_r['candidates'] == [] and _cf_r['gated_out']
+                          and all(g['reasons'][0] == 'complexity_floor' for g in _cf_r['gated_out'])
+                          and _cf_r['winner']['pair_id'] is None and _cf_r['auto_winner'] is None
+                          and _cf_r['ec'] == dict(winner=None, ranked=[], diff_sentence=_cf_r['ec']['diff_sentence'])
+                          and _cf_r['loss']['winner'] is None and _cf_r['loss']['ranked'] == [])
+                _cf_pc = _cf_low['roles']['project-coding']
+                check(f'{_cf_tier} project-coding applicability follows its L2 floor and keeps the inspector key',
+                      'inspector' in _cf_pc and _cf_pc['tier_applicable'] is (_cf_tier == 'L2')
+                      and ((_cf_pc['winner']['pair_id'] is None and _cf_pc['candidates'] == []
+                            and _cf_pc['inspector'].get('reason') in ('no_executor', None))
+                           if _cf_tier == 'L1' else
+                           (_cf_pc['winner']['pair_id'] is not None and _cf_pc['effective_min_tier'] == 2)))
+                check(f'{_cf_tier} scout/fast-task stay applicable at their L1 floor',
+                      all(_cf_low['roles'][rid]['tier_applicable'] is True and _cf_low['roles'][rid]['candidates']
+                          for rid in ('scout', 'fast-task')))
+            json.dumps(evaluate(complexity_tier='L1'), allow_nan=False)
+
+            _cf_manual = _merge(base, {'mode': 'manual', 'role_overrides': {
+                'review': {'pin': 'sonnet:high'}, 'advisor': {'pin': 'opus:high'}}})
+            _cf_pin4 = evaluate(_cf_manual, only_roles=['review'], complexity_tier='L4')['roles']['review']['winner']
+            _cf_pin3 = evaluate(_cf_manual, only_roles=['review'], complexity_tier='L3')['roles']['review']['winner']
+            _cf_pin1 = evaluate(_cf_manual, only_roles=['advisor'], complexity_tier='L1')['roles']['advisor']['winner']
+            check('pins cannot bypass L3/L4 capability floors or an inapplicable slice',
+                  _cf_pin4['source'] == 'pin_blocked_gate' and _cf_pin4['pinned_unavailable_reason'] == 'tier'
+                  and _cf_pin4['tier'] == 4
+                  and _cf_pin3['source'] == 'pin' and _cf_pin3['pair_id'] == 'sonnet:high'
+                  and _cf_pin1['source'] == 'pin_blocked_gate' and _cf_pin1['pair_id'] is None
+                  and _cf_pin1['pinned_unavailable_reason'] == 'complexity_floor')
+
+            _cf_real_eval, _cf_seen = evaluate_routing, []
+
+            def _cf_spy(*a, **kw):
+                _cf_seen.append(kw.get('complexity_tier'))
+                return _cf_real_eval(*a, **kw)
+            with patch(__name__ + '.evaluate_routing', side_effect=_cf_spy):
+                _cf_plan_rev4 = plan_for_role(budget, reg, 'review', complexity_tier='L4', now=now)
+                _cf_plan_owns = plan_for_role(budget, reg, 'project-coding', owns_count=4, now=now)
+                _cf_plan_pc4 = plan_for_role(budget, reg, 'project-coding', complexity_tier='L4', now=now)
+                _cf_plan_plain = plan_for_role(budget, reg, 'project-coding', now=now)
+                _cf_plan_rev_owns = plan_for_role(budget, reg, 'review', owns_count=50, now=now)
+                _cf_plan_scout_owns = plan_for_role(budget, reg, 'scout', owns_count=9, now=now)
+            _cf_rev4_tiers = {c['pair_id']: c['tier'] for c in _cf_rev4['candidates']}
+            _cf_pc_tiers3 = {c['pair_id']: c['tier'] for c in _cf_pc3['candidates']}
+            _cf_pc4 = evaluate(only_roles=['project-coding'], complexity_tier='L4')['roles']['project-coding']
+            check('plan_for_role(review, L4) picks a Tier-4 executor, never Tier 3',
+                  _cf_plan_rev4['complexity_tier'] == 'L4' and _cf_plan_rev4['executor']
+                  and _cf_rev4_tiers.get(_cf_plan_rev4['executor']) == 4
+                  and '--complexity-tier' in shlex.split(_cf_plan_rev4['suggested_cmd']))
+            check('plan_for_role(project-coding, owns_count=4) escalates to L3 and enforces Tier 3+',
+                  _cf_plan_owns['complexity_tier'] == 'L3' and _cf_plan_owns['executor']
+                  and _cf_pc_tiers3.get(_cf_plan_owns['executor'], 0) >= 3
+                  and '--complexity-tier' not in shlex.split(_cf_plan_owns['suggested_cmd'] or '')
+                  and _cf_plan_pc4['executor'] in {c['pair_id'] for c in _cf_pc4['candidates']}
+                  and {c['pair_id']: c['tier'] for c in _cf_pc4['candidates']}[_cf_plan_pc4['executor']] == 4)
+            check('plan_for_role forwards eval tier only for explicit/escalated complexity; plain plans stay pooled',
+                  _cf_seen == ['L4', 'L3', 'L4', '', '', '']
+                  and _cf_plan_plain['complexity_tier'] == 'L2'
+                  and _cf_plan_rev_owns['complexity_tier'] == 'L3'
+                  and _cf_plan_scout_owns['complexity_tier'] == 'L1')
+            check('routing_complexity resolves eval tier from explicit, owns and damage escalation',
+                  routing_complexity(base, 'project-coding')[1] == ''
+                  and routing_complexity(base, 'project-coding', owns_count=4)[1] == 'L3'
+                  and routing_complexity(base, 'review', complexity_tier='L4')[1] == 'L4'
+                  and routing_complexity(base, 'scout', owns_count=9)[1] == ''
+                  and routing_complexity(_merge(base, {'custom_roles': {'risky-ops': {
+                      'label': 'Risky Ops', 'mode': 'read-only', 'min_tier': 2, 'deadline_s': 120,
+                      'inherit_from': 'review', 'bad_outcome_usd': 25.0}}}), 'risky-ops')[0]['source'] == 'derived_damage'
+                  and routing_complexity(_merge(base, {'custom_roles': {'risky-ops': {
+                      'label': 'Risky Ops', 'mode': 'read-only', 'min_tier': 2, 'deadline_s': 120,
+                      'inherit_from': 'review', 'bad_outcome_usd': 25.0}}}), 'risky-ops')[1] == 'L3')
+
+            # Quota fallback honors the same capability floor, including a configured cooldown_fallback.
+            _fb_cfg_path = os.environ['AGY_ROUTING_CONFIG']
+            _fb_cfg_before = open(_fb_cfg_path, 'rb').read() if os.path.exists(_fb_cfg_path) else None
+            try:
+                save_policy({'role_overrides': {'project-coding': {'cooldown_fallback': 'sonnet:high'}}},
+                            now=now, reg_mod=reg)
+                _fb_kw = dict(failed_agent='opus', failed_pool='agy', mode='write', role='project-coding', now=now)
+                _fb_pool = pick_quota_fallback(budget, reg, **_fb_kw)
+                _fb_l3 = pick_quota_fallback(budget, reg, complexity_tier='L3', **_fb_kw)
+                _fb_l4 = pick_quota_fallback(budget, reg, complexity_tier='L4', **_fb_kw)
+                _fb_pc_tier = lambda aid: _defaults()['agent_profiles'].get(aid, {}).get('roles', {}).get('project-coding', 0)
+                check('pick_quota_fallback honors a Tier-3 cooldown_fallback when pooled or at L3',
+                      _fb_pool['ok'] and _fb_pool['agent_id'] == 'sonnet' and 'complexity_tier' not in _fb_pool
+                      and _fb_l3['ok'] and _fb_l3['agent_id'] == 'sonnet' and _fb_l3['tier'] == 3
+                      and _fb_l3['min_tier'] == 3)
+                check('pick_quota_fallback(project-coding, L4) skips the Tier-3 cooldown_fallback for a Tier-4 replacement',
+                      _fb_l4['ok'] and _fb_l4['agent_id'] not in ('sonnet', 'opus')
+                      and _fb_pc_tier(_fb_l4['agent_id']) == 4 and _fb_l4['tier'] == 4
+                      and _fb_l4['min_tier'] == 4 and _fb_l4['complexity_tier'] == 'L4'
+                      and "cooldown_fallback 'sonnet:high' skipped" in _fb_l4['reason'])
+                _fb_t4_pools = 'gpt-pi,gpt-omp,claude,codex,agy'
+                _fb_kw_t4 = dict(_fb_kw, failed_pool=_fb_t4_pools)
+                _fb_pool_t3 = pick_quota_fallback(budget, reg, **_fb_kw_t4)
+                _fb_l4_none = pick_quota_fallback(budget, reg, complexity_tier='L4', **_fb_kw_t4)
+                check('L4 fallback returns handoff (no replacement) when only Tier-3 pairs stay healthy',
+                      _fb_pool_t3['ok'] and _fb_pc_tier(_fb_pool_t3['agent_id']) <= 3
+                      and _fb_l4_none['ok'] is False and _fb_l4_none['handoff_required'] is True
+                      and _fb_l4_none['min_tier'] == 4 and 'agent_id' not in _fb_l4_none
+                      and 'Tier 4+ required' in _fb_l4_none['reason'])
+                _fb_bad = pick_quota_fallback(budget, reg, complexity_tier='L9', **_fb_kw)
+                check('pick_quota_fallback rejects an invalid complexity_tier without picking',
+                      _fb_bad['ok'] is False and 'complexity_tier' in _fb_bad['reason'])
+
+                _fb_real, _fb_seen = pick_quota_fallback, []
+
+                def _fb_cli_spy(_b, _r, **kw):
+                    _fb_seen.append(kw.get('complexity_tier'))
+                    return _fb_real(budget, reg, now=now, **kw)
+                import io as _fb_io
+                from contextlib import redirect_stdout as _fb_out, redirect_stderr as _fb_err
+                _fb_buf = _fb_io.StringIO()
+                with patch(__name__ + '.pick_quota_fallback', side_effect=_fb_cli_spy), _fb_out(_fb_buf), \
+                        patch.object(sys, 'argv', ['agent-routing.py', 'fallback', '--failed-agent', 'opus',
+                                                   '--failed-pool', 'agy', '--mode', 'write', '--role',
+                                                   'project-coding', '--complexity-tier', 'L4', '--json']):
+                    _fb_cli_rc = main()
+                _fb_cli = json.loads(_fb_buf.getvalue().strip().splitlines()[-1])
+                _fb_buf_none = _fb_io.StringIO()
+                with patch(__name__ + '.pick_quota_fallback', side_effect=_fb_cli_spy), _fb_out(_fb_buf_none), \
+                        patch.object(sys, 'argv', ['agent-routing.py', 'fallback', '--failed-agent', 'opus',
+                                                   '--failed-pool', _fb_t4_pools, '--mode', 'write', '--role',
+                                                   'project-coding', '--complexity-tier', 'L4']):
+                    _fb_cli_none_rc = main()
+                _fb_cli_bad = None
+                with _fb_err(_fb_io.StringIO()), patch.object(sys, 'argv', ['agent-routing.py', 'fallback',
+                                                                         '--complexity-tier', 'L5']):
+                    try:
+                        main()
+                    except SystemExit as _fb_exit:
+                        _fb_cli_bad = _fb_exit.code
+                check('CLI fallback --complexity-tier L4 parses, forwards the tier and enforces the Tier-4 gate',
+                      _fb_cli_rc == 0 and _fb_seen[:2] == ['L4', 'L4']
+                      and _fb_cli['ok'] and _fb_pc_tier(_fb_cli['agent_id']) == 4 and _fb_cli['tier'] == 4
+                      and _fb_cli_none_rc == 3 and _fb_cli_bad == 2)
+            finally:
+                if _fb_cfg_before is None:
+                    if os.path.exists(_fb_cfg_path):
+                        os.unlink(_fb_cfg_path)
+                else:
+                    with open(_fb_cfg_path, 'wb') as _fb_stream:
+                        _fb_stream.write(_fb_cfg_before)
+        finally:
+            registry.clear()
+            registry.update(_cf_saved_registry)
+            snap.clear()
+            snap.update(_cf_saved_snap)
+            prices['pool_billing'] = _cf_saved_billing
+            persist_registry()
+
         check('all routing self-tests make zero network/subprocess calls', all(not guard.called for guard in guards))
     for name, ok in tests:
         print(f"[{'PASS' if ok else 'FAIL'}] {name}")
@@ -7192,6 +7515,7 @@ def main():
     fb.add_argument('--allow-unverified-readonly', action='store_true')
     fb.add_argument('--stateful', action='store_true')
     fb.add_argument('--exclude-pool', action='append', default=[])
+    fb.add_argument('--complexity-tier', choices=fleet_metrics.COMPLEXITY_TIERS, default='')
     fb.add_argument('--json', action='store_true')
     args = parser.parse_args()
     if args.self_test:
@@ -7264,7 +7588,8 @@ def main():
             mode=args.mode, role=args.role or '', specialty=args.specialty,
             conv_id=args.conv_id or args.root_conv_id or os.environ.get('ANTIGRAVITY_CONVERSATION_ID') or None,
             allow_unverified_readonly=bool(args.allow_unverified_readonly),
-            stateful=bool(args.stateful), exclude_pools=list(args.exclude_pool or []))
+            stateful=bool(args.stateful), exclude_pools=list(args.exclude_pool or []),
+            complexity_tier=args.complexity_tier or '')
         print(json.dumps(result, allow_nan=False))
         return 0 if result.get('ok') else 3
     if args.cmd == 'plan':

@@ -963,10 +963,24 @@ def cmd_run(
         deg, hrs = is_auto_degraded(runs, outcomes, chosen_agent, role, acfg.get("model") or "", now=now, reg_mod=reg_mod)
         if deg:
             degraded_skipped.append(f"{chosen_agent} ({hrs}h)")
+            # Same capability floor as the primary plan: explicit --complexity-tier or an owns/damage
+            # escalation re-gates the replacement (L4 -> Tier 4 only), so a degraded flagship never
+            # silently downgrades to a lower-tier executor.
+            eval_tier = complexity_tier
+            resolve_tier = getattr(routing_mod, "routing_complexity", None)
+            if callable(resolve_tier):
+                try:
+                    _, eval_tier = resolve_tier(
+                        routing_mod.load_policy(reg_mod), role, specialty=effective_specialty or None,
+                        owns_count=owns_count, complexity_tier=complexity_tier)
+                except ValueError as exc:
+                    print(f"agent-runtime: {exc}", file=sys.stderr)
+                    return 2
             ev = routing_mod.evaluate_routing(
                 budget_mod, reg_mod, simulate_no_burn=bool(args.no_burn),
                 role_overrides={role: {"specialty": effective_specialty}} if effective_specialty else None,
                 conv_id=conv_id, now=now, only_roles=[role],
+                **({"complexity_tier": eval_tier} if eval_tier else {}),
             )
             r_obj = ev["roles"][role]
             ranked = r_obj["ec"]["ranked"] if ev["live_engine"] == "expected_cost" else r_obj["loss"]["ranked"]
@@ -2051,6 +2065,64 @@ def run_self_tests() -> int:
                 else:
                     with open(rt_policy_path, 'wb') as rf:
                         rf.write(prior_rt_policy)
+
+            # Degraded-replacement parity: an auto-routed L4 winner that is 24h-degraded must fall back to another
+            # Tier-4 pair only (never Tier 3/2), and exit 3 when no healthy Tier-4 replacement remains.
+            rt_profiles = rtmod._defaults()["agent_profiles"]
+
+            def role_tier(aid, role_id):
+                return (rt_profiles.get(aid) or {}).get("roles", {}).get(role_id, 0)
+
+            real_eval_routing = rtmod.evaluate_routing
+            this_mod = sys.modules[__name__]
+
+            def degraded_run(degraded_ids, **overrides):
+                eval_tiers, err_deg = [], io.StringIO()
+
+                def spy_eval(*pa, **pkw):
+                    eval_tiers.append(pkw.get("complexity_tier", ""))
+                    return real_eval_routing(*pa, **pkw)
+
+                def fake_degraded(_runs, _outcomes, aid, *_a, **_kw):
+                    return (aid in degraded_ids, 6.0 if aid in degraded_ids else 0.0)
+                with patch.object(rtmod, "evaluate_routing", side_effect=spy_eval), \
+                        patch.object(this_mod, "is_auto_degraded", side_effect=fake_degraded), \
+                        patch("sys.stderr", err_deg):
+                    rc_d, argv_d = delegate_argv(agent=None, thinking=None, **overrides)
+                return rc_d, argv_d, eval_tiers, err_deg.getvalue()
+
+            for deg_role in ("project-coding", "review"):
+                l4_plan = rtmod.plan_for_role(bmod, rmod, deg_role, complexity_tier="L4", now=time.time())
+                l4_primary = l4_plan["agent_id"]
+                rc_d4, argv_d4, tiers_d4, _ = degraded_run({l4_primary}, role=deg_role, complexity_tier="L4")
+                replacement_d4 = argv_d4[0] if argv_d4 else None
+                check(f"cmd_run degraded L4 {deg_role} winner falls back to another Tier-4 pair only",
+                      role_tier(l4_primary, deg_role) == 4 and rc_d4 == 0
+                      and replacement_d4 not in (None, l4_primary) and role_tier(replacement_d4, deg_role) == 4
+                      and tiers_d4 == ["L4", "L4"]
+                      and argv_d4[argv_d4.index("--complexity-tier") + 1] == "L4")
+                flagships = {aid for aid in rmod.load_registry(reg_path).get("agents", {})
+                             if role_tier(aid, deg_role) == 4}
+                lower_healthy = {aid for aid in rmod.load_registry(reg_path).get("agents", {})
+                                 if role_tier(aid, deg_role) == 3}
+                rc_all4, argv_all4, tiers_all4, err_all4 = degraded_run(
+                    flagships, role=deg_role, complexity_tier="L4")
+                check(f"cmd_run exits 3 when every Tier-4 {deg_role} pair is degraded instead of downgrading to Tier 3",
+                      len(flagships) >= 2 and lower_healthy and rc_all4 == 3 and argv_all4 == []
+                      and tiers_all4 == ["L4", "L4"] and "24h-degraded" in err_all4)
+
+            owns4 = ["src/a.py", "src/b.py", "src/c.py", "src/d.py"]
+            l3_plan = rtmod.plan_for_role(bmod, rmod, "project-coding", owns_count=4, now=time.time())
+            rc_d3, argv_d3, tiers_d3, _ = degraded_run({l3_plan["agent_id"]}, owns=owns4)
+            check("cmd_run degraded owns-escalated L3 winner re-gates the replacement to Tier 3+",
+                  l3_plan["complexity_tier"] == "L3" and rc_d3 == 0 and argv_d3
+                  and argv_d3[0] != l3_plan["agent_id"] and role_tier(argv_d3[0], "project-coding") >= 3
+                  and tiers_d3 == ["L3", "L3"] and "--complexity-tier" not in argv_d3
+                  and argv_d3[argv_d3.index("--owns-count") + 1] == "4")
+            plain_plan = rtmod.plan_for_role(bmod, rmod, "project-coding", now=time.time())
+            rc_dp, argv_dp, tiers_dp, _ = degraded_run({plain_plan["agent_id"]})
+            check("cmd_run degraded plain winner keeps the pooled legacy replacement (no tier slice)",
+                  rc_dp == 0 and argv_dp and argv_dp[0] != plain_plan["agent_id"] and tiers_dp == ["", ""])
 
             # Non-positive --timeout must fail fast (exit 2) before launching the delegate; it must never be treated
             # as "omitted" (planner timeout substitution + --planner-budget).

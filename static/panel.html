@@ -595,6 +595,13 @@
               </div>
               <div class="rt-viz-controls">
                 <button type="button" class="btn sm" id="rtAllRolesBtn" hidden data-i18n="All roles">All roles</button>
+                <div class="hm-seg" id="rtComplexitySeg" role="group" aria-label="Control complexity tier" data-i18n-aria="Control complexity tier">
+                  <button type="button" data-val="all" class="on" aria-pressed="true" title="Pooled 30-day routing with each role's own tier gate" data-i18n-title="Pooled 30-day routing with each role's own tier gate" data-i18n="All">All</button>
+                  <button type="button" data-val="L1" aria-pressed="false" title="L1 slice · Tier 1+ executors" data-i18n-title="L1 slice · Tier 1+ executors">L1</button>
+                  <button type="button" data-val="L2" aria-pressed="false" title="L2 slice · Tier 2+ executors" data-i18n-title="L2 slice · Tier 2+ executors">L2</button>
+                  <button type="button" data-val="L3" aria-pressed="false" title="L3 slice · Senior gate: Tier 3+ executors only" data-i18n-title="L3 slice · Senior gate: Tier 3+ executors only">L3</button>
+                  <button type="button" data-val="L4" aria-pressed="false" title="L4 slice · Flagship gate: Tier 4 executors only" data-i18n-title="L4 slice · Flagship gate: Tier 4 executors only">L4</button>
+                </div>
                 <div class="hm-seg" id="rtPreviewSeg" role="group" aria-label="Preview scorer" data-i18n-aria="Preview scorer">
                   <button type="button" data-val="expected_cost" class="on" aria-pressed="true">EC ($)</button>
                   <button type="button" data-val="expected_loss" aria-pressed="false">Loss (L)</button>

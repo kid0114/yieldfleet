@@ -1211,8 +1211,9 @@ select.rt-pr-field.field { padding-right: 24px; background-position: right 8px c
 .rt-bar-row.is-prior .rt-stack-seg { opacity: 0.52; }
 .rt-bar-row.is-low-n .rt-stack-seg { opacity: 0.86; }
 .rt-bar-id { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.rt-bar-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.rt-rank { font-size: 12px; font-weight: 700; color: var(--muted); width: 20px; flex-shrink: 0; }
+.rt-bar-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+/* min-width (not a fixed width) so two-digit ranks (#10, #11) keep breathing room before the name */
+.rt-rank { font-size: 12px; font-weight: 700; color: var(--muted); min-width: 2.3em; flex-shrink: 0; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .rt-pair { font-size: 13px; font-weight: 650; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rt-bar-tags { display: flex; flex-wrap: wrap; gap: 4px; padding-left: 26px; }
 .rt-ev-badge {
