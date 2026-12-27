@@ -1358,12 +1358,15 @@ def _mk_run(
     ts: float = 1_700_000_000.0,
     is_burn: bool = False,
     timing: Optional[Mapping[str, Any]] = None,
+    complexity_tier: Optional[str] = None,
 ) -> Dict[str, Any]:
     run: Dict[str, Any] = {
         'run_id': rid, 'agent_id': agent, 'thinking': thinking, 'model': model,
         'role': role, 'specialty': specialty, 'exit_class': exit_class,
         'duration_s': dur, 'pool': pool, 'ts': ts, 'is_burn': is_burn,
     }
+    if complexity_tier is not None:
+        run['complexity_tier'] = complexity_tier
     if cost is not None:
         run['cost_api_eq'] = cost
     if outcome is not None:
@@ -1717,7 +1720,7 @@ def run_self_tests() -> List[Tuple[str, bool, str]]:
           and abs(std_axes['exec']['mean'] - std_group['axes']['exec']['mean']) > 0.1
           and 'tiers' in std_group['standardized_mix'] and 'standardized_p_ok' in std_group['standardized_mix'])
     live_runs = [_mk_run('std-live-easy', role='fast-task', exit_class='running'),
-                 _mk_run('std-live-hard', role='project-coding', exit_class='running')]
+                 _mk_run('std-live-hard', role='project-coding', exit_class='running', complexity_tier='L3')]
     live_cat = build_capability_catalog(live_runs, scoring_context=ctx)
     live_group = aggregate_group_capability(live_cat, live_runs)
     check('running-only groups provide no covered support or evidence',
@@ -1741,7 +1744,7 @@ def run_self_tests() -> List[Tuple[str, bool, str]]:
 
     # 16. Complexity labels ignore noise; significant conflicting slices do not.
     easy_runs = [_mk_run(f'easy{i}', role='fast-task') for i in range(50)]
-    hard_runs = [_mk_run(f'hard{i}', role='project-coding', exit_class='error') for i in range(12)]
+    hard_runs = [_mk_run(f'hard{i}', role='project-coding', exit_class='error', complexity_tier='L3') for i in range(12)]
     noise_runs = easy_runs + hard_runs[:1]
     noise_summary = aggregate_group_capability(build_capability_catalog(noise_runs, scoring_context=ctx), noise_runs)['complexity_summary']
     check('one stray L3 among fifty L1 runs does not create a mixed complexity label',
@@ -1755,7 +1758,7 @@ def run_self_tests() -> List[Tuple[str, bool, str]]:
     check('mixed complexity requires strictly more than twenty percent off-mode evidence',
           boundary_summary['mixed'] is False and boundary_summary['label'] == 'L1'
           and boundary_summary['max'] == 'L3' and over_summary['mixed'] is True and over_summary['label'] == 'L1-L3')
-    wide_runs = [_mk_run(f'wide{i}', role='review') for i in range(20)] + easy_runs[:10]
+    wide_runs = [_mk_run(f'wide{i}', role='review', complexity_tier='L4') for i in range(20)] + easy_runs[:10]
     wide_summary = aggregate_group_capability(build_capability_catalog(wide_runs, scoring_context=ctx), wide_runs)['complexity_summary']
     check('twenty L4 plus ten L1 runs report significant L1-L4 mixed complexity',
           wide_summary['mixed'] is True and wide_summary['label'] == 'L1-L4' and wide_summary['mode'] == 'L4')
@@ -1801,7 +1804,7 @@ def run_self_tests() -> List[Tuple[str, bool, str]]:
           'prior_above_band' in disjoint_mods and 'burn_exempt' not in disjoint_mods)
     unrated_l1_l4 = (
         [_mk_run(f'ul1-{i}', agent='kcode', role='fast-task', outcome='clean', source='user') for i in range(5)]
-        + [_mk_run(f'ul4-{i}', agent='kcode', role='review') for i in range(5)]
+        + [_mk_run(f'ul4-{i}', agent='kcode', role='review', complexity_tier='L4') for i in range(5)]
     )
     unrated_l1_l4_cat = build_capability_catalog(unrated_l1_l4, scoring_context=ctx)
     std_qual_target = aggregate_group_capability(unrated_l1_l4_cat, unrated_l1_l4)['standardized_mix']['axes']['quality']['target']
@@ -2026,9 +2029,9 @@ def run_self_tests() -> List[Tuple[str, bool, str]]:
           == annotate_runs_capability(calibrated_own, calibrated_cat)[0]['capability'])
 
     # 22. Zero-axis-weight groups blend catalog priors and calibrated targets.
-    unrated_configs = [_mk_run(f'unrated-{think}-{i}', thinking=think)
+    unrated_configs = [_mk_run(f'unrated-{think}-{i}', thinking=think, complexity_tier='L3')
                        for think, count in (('high', 6), ('low', 18)) for i in range(count)]
-    clean_peers = [_mk_run(f'clean-peer-{agent}-{i}', agent=agent, outcome='clean', source='user')
+    clean_peers = [_mk_run(f'clean-peer-{agent}-{i}', agent=agent, outcome='clean', source='user', complexity_tier='L3')
                    for agent in ('strong', 'peer2') for i in range(12)]
     unrated_configs_cat = build_capability_catalog(unrated_configs + clean_peers, scoring_context=ctx)
     unrated_configs_group = aggregate_group_capability(unrated_configs_cat, unrated_configs)

@@ -2867,7 +2867,8 @@ def _finite_number(value):
             and math.isfinite(value))
 
 
-def _pick_explore_candidate(selected, winner, *, role, hard_timeout, mode):
+def _pick_explore_candidate(selected, winner, *, role, hard_timeout, mode,
+                            complexity_tier='', owns_count=None):
     """Advisory rotation hint: the healthiest low-sample cross-pool candidate
     whose EC is close to the winner's. Purely informational; routing unchanged."""
     if not winner or not isinstance(selected.get('candidates'), list):
@@ -2914,6 +2915,10 @@ def _pick_explore_candidate(selected, winner, *, role, hard_timeout, mode):
     _, cand, cand_ec = best
     argv = [_cli_name(), cand['agent_id'], '<label>',
             '--write' if mode == 'write' else '--read-only', '--role', role]
+    if complexity_tier:
+        argv += ['--complexity-tier', complexity_tier]
+    if isinstance(owns_count, int) and not isinstance(owns_count, bool) and owns_count > 0:
+        argv += ['--owns-count', str(owns_count)]
     if cand.get('thinking'):
         argv += ['--thinking', cand['thinking']]
     argv += ['-t', str(hard_timeout), '--dynamic-timeout']
@@ -2929,7 +2934,7 @@ def _pick_explore_candidate(selected, winner, *, role, hard_timeout, mode):
 
 
 def plan_for_role(budget_mod, reg_mod, role, *, specialty=None, simulate_no_burn=False,
-                  conv_id=None, now=None, live_fx=None):
+                  conv_id=None, now=None, live_fx=None, complexity_tier='', owns_count=None):
     """Project one cache-only routing decision; never dispatch or persist state.
 
     executor is an agent_id:thinking pair; inspector retains its full routing
@@ -2948,8 +2953,11 @@ def plan_for_role(budget_mod, reg_mod, role, *, specialty=None, simulate_no_burn
         role_overrides={role: {'specialty': specialty}} if specialty else None,
         conv_id=conv_id, now=now, live_fx=live_fx, only_roles=[role])
     selected = routing['roles'][role]
-    complexity_tier = fleet_metrics.derive_complexity_tier(
-        selected, role=role, specialty=selected['selected_specialty'])
+    explicit_tier_arg = complexity_tier or ''
+    complexity_tier = fleet_metrics.resolve_complexity(
+        selected, role=role, specialty=selected['selected_specialty'],
+        owns_count=owns_count, explicit=complexity_tier or None,
+        strict_floor=bool(complexity_tier))['tier']
     winner = selected['winner']
     executor = winner.get('pair_id')
     inspector = copy.deepcopy(selected.get('inspector'))
@@ -2976,6 +2984,10 @@ def plan_for_role(budget_mod, reg_mod, role, *, specialty=None, simulate_no_burn
     if ready:
         argv = [_cli_name(), winner['agent_id'], '<label>',
                 '--write' if selected['mode'] == 'write' else '--read-only', '--role', role]
+        if explicit_tier_arg:
+            argv += ['--complexity-tier', complexity_tier]
+        if isinstance(owns_count, int) and not isinstance(owns_count, bool) and owns_count > 0:
+            argv += ['--owns-count', str(owns_count)]
         if winner.get('thinking'):
             argv += ['--thinking', winner['thinking']]
         argv += ['-t', str(hard_timeout), '--dynamic-timeout']
@@ -2984,7 +2996,8 @@ def plan_for_role(budget_mod, reg_mod, role, *, specialty=None, simulate_no_burn
         argv += ['--', '<prompt>']
         command = ' '.join(shlex.quote(arg) for arg in argv)
     explore = _pick_explore_candidate(selected, winner, role=role,
-                                      hard_timeout=hard_timeout, mode=selected['mode'])
+                                      hard_timeout=hard_timeout, mode=selected['mode'],
+                                      complexity_tier=explicit_tier_arg, owns_count=owns_count)
     result = dict(ok=True, role=role, specialty=selected['selected_specialty'], mode=selected['mode'],
                   complexity_tier=complexity_tier, status='ready' if ready else 'blocked', executor=executor,
                   agent_id=winner.get('agent_id'), thinking=winner.get('thinking'), pool=winner.get('pool'),
@@ -2995,6 +3008,10 @@ def plan_for_role(budget_mod, reg_mod, role, *, specialty=None, simulate_no_burn
                   explore_candidate=explore)
     json.dumps(result, allow_nan=False)
     return result
+
+
+# Convenience alias matching the canonical plan() name.
+plan = plan_for_role
 
 
 def run_self_tests():
@@ -3545,15 +3562,20 @@ def run_self_tests():
                                         ({'owns_count': 3, 'owns': ['a', 'b', 'c', 'd']}, 'L3'),
                                         ({'owns_count': '4', 'owns': ['a', 'b', 'c', 'd']}, 'L3'),
                                         ({'owns_count': True, 'owns': ['a', 'b', 'c', 'd']}, 'L3')):
-            rows[:] = [run(aid='sonnet', role='review', specialty='reverify', complexity_tier='invalid',
+            rows[:] = [run(aid='sonnet', role='custom-check', specialty='reverify', complexity_tier='invalid',
                            exit_class='ok', duration_s=77, **owns_meta)]
-            owns_policy = _merge(base, {'blind_spot_review': False})
+            owns_policy = _merge(base, {
+                'blind_spot_review': False,
+                'custom_roles': {'custom-check': {
+                    'label': 'Custom Check', 'mode': 'read-only', 'min_tier': 3,
+                    'deadline_s': 150, 'inherit_from': 'review'}},
+            })
             check(f'routing fallback complexity matches usage/scoring owns semantics: {owns_meta!r}',
-                  candidate(evaluate(owns_policy, only_roles=['review'], complexity_tier=expected_tier),
-                            'review', 'sonnet:high')['n'] == 1
-                  and candidate(evaluate(owns_policy, only_roles=['review'], complexity_tier=
+                  candidate(evaluate(owns_policy, only_roles=['custom-check'], complexity_tier=expected_tier),
+                            'custom-check', 'sonnet:high')['n'] == 1
+                  and candidate(evaluate(owns_policy, only_roles=['custom-check'], complexity_tier=
                                          'L3' if expected_tier == 'L4' else 'L4'),
-                                'review', 'sonnet:high')['n'] == 0)
+                                'custom-check', 'sonnet:high')['n'] == 0)
         rows[:] = [run(aid='sonnet', role='write', complexity_tier='invalid', specialty='reverify',
                        exit_class='ok', duration_s=77)]
         derived_tier = fleet_metrics.derive_complexity_tier(role_table(base).get('project-coding'),
@@ -5640,12 +5662,12 @@ def run_self_tests():
         for recommendation, model, expected in ((None, {}, (90, 600)),
                                                  (3600, {'a': 7, 'b': 50000}, (300, 1800))):
             projection = copy.deepcopy(projected)
-            projection['roles']['scout']['min_tier'] = 4
             projection['roles']['scout']['winner'].update(recommended_timeout_s=recommendation, duration_model=model)
             with patch(__name__ + '.evaluate_routing', return_value=projection):
-                l4_plan = plan_for_role(budget, reg, 'scout', now=now)
+                l4_plan = plan_for_role(budget, reg, 'scout', complexity_tier='L4', now=now)
+                canonical_min_override = plan_for_role(budget, reg, 'scout', now=now)
             check(f'L4 plan uses 600s floor and 1800s ceiling for recommendation={recommendation}',
-                  l4_plan['complexity_tier'] == 'L4'
+                  l4_plan['complexity_tier'] == 'L4' and canonical_min_override['complexity_tier'] == 'L1'
                   and (l4_plan['recommended_checkin_s'], l4_plan['hard_timeout_s']) == expected
                   and shlex.split(l4_plan['suggested_cmd'])[-3:] == ['--dynamic-timeout', '--', '<prompt>'])
         focus = ('session', ['muse'], now + 3600)
@@ -5713,6 +5735,25 @@ def run_self_tests():
               and shlex.split(explore_hint['suggested_cmd'])[:2] == ['aw', 'explore-a']
               and ('--write' if explore_plan['mode'] == 'write' else '--read-only')
                   in shlex.split(explore_hint['suggested_cmd']))
+
+        with patch(__name__ + '.evaluate_routing', return_value=explore_projection):
+            l4_owns_plan = plan_for_role(budget, reg, 'scout', complexity_tier='L4',
+                                         owns_count=5, now=now)
+        l4_owns_argv = shlex.split(l4_owns_plan['suggested_cmd'])
+        explore_l4_argv = shlex.split(l4_owns_plan['explore_candidate']['suggested_cmd'])
+        derived_only_argv = shlex.split(plan_for_role(budget, reg, 'scout', owns_count=5, now=now)['suggested_cmd'])
+        check('plan forwards explicit complexity-tier and positive owns-count into both suggested commands',
+              l4_owns_plan['explore_candidate'] is not None
+              and '--complexity-tier' in l4_owns_argv
+              and l4_owns_argv[l4_owns_argv.index('--complexity-tier') + 1] == 'L4'
+              and '--owns-count' in l4_owns_argv
+              and l4_owns_argv[l4_owns_argv.index('--owns-count') + 1] == '5'
+              and '--complexity-tier' in explore_l4_argv
+              and explore_l4_argv[explore_l4_argv.index('--complexity-tier') + 1] == 'L4'
+              and '--owns-count' in explore_l4_argv
+              and explore_l4_argv[explore_l4_argv.index('--owns-count') + 1] == '5'
+              and '--complexity-tier' not in derived_only_argv
+              and '--owns-count' in derived_only_argv)
 
         def explore_variant(**mods):
             variant = copy.deepcopy(synth)
@@ -7048,6 +7089,58 @@ def run_self_tests():
         del rows[_obs_rows_len:]
         outcomes.clear()
         outcomes.update(_obs_outcomes)
+
+        # v1 complexity parity across routing, fleet_metrics and agent-budget (with and without role_cfg).
+        check('routing plan_for_role and canonical ROLES match budget resolve_auto_workflow across owns/specialty',
+              all(plan_for_role(budget, reg, rid, owns_count=owns, now=now)['complexity_tier']
+                  == fleet_metrics.derive_complexity_tier(ROLES[rid], role=rid, owns_count=owns)
+                  == fleet_metrics.derive_complexity_tier(None, role=rid, owns_count=owns)
+                  == real_budget.resolve_auto_workflow(
+                      f'conv-rt-par-{rid}-{owns}', role=rid, owns_count=owns, workspace=td,
+                      sessions_dir=os.path.join(td, 'no-sessions'), now=now)['complexity_tier']
+                  for rid in ROLES for owns in (None, 0, 3, 4, 9)))
+        check('canonical roles with vs without ROLES role_cfg identical across specialty variations',
+              all(fleet_metrics.derive_complexity_tier(ROLES[rid], role=rid, specialty=spec, owns_count=owns)
+                  == fleet_metrics.derive_complexity_tier(None, role=rid, specialty=spec, owns_count=owns)
+                  for rid in ROLES for spec in ('', 'reverify', 'audit-fix', 'test-suite', 'backend-systems')
+                  for owns in (None, 0, 3, 4)))
+        check('routing owns_count >= 4 promotes project-coding to L3 only and explicit L4 stays explicit',
+              plan_for_role(budget, reg, 'project-coding', owns_count=3, now=now)['complexity_tier'] == 'L2'
+              and plan_for_role(budget, reg, 'project-coding', owns_count=4, now=now)['complexity_tier'] == 'L3'
+              and plan_for_role(budget, reg, 'project-coding', owns_count=50, now=now)['complexity_tier'] == 'L3'
+              and plan_for_role(budget, reg, 'project-coding', complexity_tier='L4', now=now)['complexity_tier'] == 'L4'
+              and plan_for_role(budget, reg, 'review', owns_count=50, now=now)['complexity_tier'] == 'L3'
+              and plan_for_role(budget, reg, 'scout', owns_count=50, now=now)['complexity_tier'] == 'L1')
+
+        def _floor_rejected(fn, *args, **kwargs):
+            try:
+                fn(*args, **kwargs)
+            except ValueError:
+                return True
+            return False
+
+        check('routing plan_for_role enforces strict_floor on review/advisor/project-coding',
+              _floor_rejected(plan_for_role, budget, reg, 'review', complexity_tier='L2', now=now)
+              and _floor_rejected(plan_for_role, budget, reg, 'review', complexity_tier='L1', now=now)
+              and _floor_rejected(plan_for_role, budget, reg, 'advisor', complexity_tier='L2', now=now)
+              and _floor_rejected(plan_for_role, budget, reg, 'advisor', complexity_tier='L1', now=now)
+              and _floor_rejected(plan_for_role, budget, reg, 'project-coding', complexity_tier='L1', now=now)
+              and plan_for_role(budget, reg, 'review', complexity_tier='L3', now=now)['complexity_tier'] == 'L3'
+              and plan_for_role(budget, reg, 'review', complexity_tier='L4', now=now)['complexity_tier'] == 'L4')
+
+        # evaluate_routing legacy fallback uses derive_complexity_tier and agrees with canonical derivation.
+        rows[:] = [run(aid='sonnet', role='review', specialty='reverify', complexity_tier='invalid',
+                       exit_class='ok', duration_s=42),
+                   run(aid='sonnet', role='project-coding', complexity_tier='invalid',
+                       exit_class='ok', duration_s=43)]
+        _legacy_review_l3 = candidate(evaluate(only_roles=['review'], complexity_tier='L3'),
+                                      'review', 'sonnet:high')['n']
+        _legacy_coding_l2 = candidate(evaluate(only_roles=['project-coding'], complexity_tier='L2'),
+                                      'project-coding', 'sonnet:high')['n']
+        rows[:] = tier_rows_before
+        check('evaluate_routing legacy fallback derives review L3 and project-coding L2 without role_cfg divergence',
+              _legacy_review_l3 == 1 and _legacy_coding_l2 == 1)
+
         check('all routing self-tests make zero network/subprocess calls', all(not guard.called for guard in guards))
     for name, ok in tests:
         print(f"[{'PASS' if ok else 'FAIL'}] {name}")
@@ -7086,6 +7179,8 @@ def main():
     plan.add_argument('--specialty')
     plan.add_argument('--no-burn', action='store_true')
     plan.add_argument('--conv-id')
+    plan.add_argument('--complexity-tier', choices=fleet_metrics.COMPLEXITY_TIERS, default='')
+    plan.add_argument('--owns-count', type=int, default=None)
     plan.add_argument('--json', action='store_true')
     fb = sub.add_parser('fallback', help='Pick quota fallback agent excluding failed pool')
     fb.add_argument('--failed-agent', default='')
@@ -7177,7 +7272,8 @@ def main():
             result = plan_for_role(
                 _sibling('agent-budget.py'), _sibling('agent-registry.py'), args.role,
                 specialty=args.specialty, simulate_no_burn=args.no_burn,
-                conv_id=args.conv_id or args.root_conv_id or os.environ.get('ANTIGRAVITY_CONVERSATION_ID') or None)
+                conv_id=args.conv_id or args.root_conv_id or os.environ.get('ANTIGRAVITY_CONVERSATION_ID') or None,
+                complexity_tier=args.complexity_tier, owns_count=args.owns_count)
         except ValueError as exc:
             if args.json:
                 print(json.dumps({'ok': False, 'error': str(exc)}, allow_nan=False))

@@ -43,7 +43,9 @@
 #   --workflow-round N  Workflow round number (positive integer >= 1)
 #   --depends-on IDS    Upstream run_id(s) (comma-separated or repeated)
 #   --retry-of RUN_ID   Prior run_id that this run retries
-#   --complexity-tier T Task complexity tier: L1|L2|L3|L4
+#   --complexity-tier T Task complexity tier: L1|L2|L3|L4 (explicit intent; validated against role floor)
+#   --owns-count N    Non-negative integer count of concrete owned targets (for v1 complexity derivation)
+#   --owns PATH       Repeatable owned path; concrete non-glob paths increment derived owns count
 #   --orchestrator-model M    Orchestrator model override (Env: AGY_ORCHESTRATOR_MODEL)
 #   --orchestrator-thinking T Orchestrator thinking override (Env: AGY_ORCHESTRATOR_THINKING)
 #   --contributor M     muse only: on|off (passes --contributor-mode; omit to inherit muse setting/env)
@@ -70,6 +72,7 @@
 set -uo pipefail
 
 PYTHON_BIN="${AGY_FLEET_PYTHON:-$(command -v python3 || echo /usr/bin/python3)}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Print the leading comment block (everything between the shebang and the first non-comment line).
 usage() { sed -n '2,/^[^#]/{/^#/p;}' "$0" | sed 's/^# \{0,1\}//'; }
@@ -88,7 +91,9 @@ DYNAMIC_TMO_FLAG=0; HARD_TMO_FLAG=0; PLANNER_BUDGET_FLAG=0
 SPECIALTY=""; ROLE_SOURCE=""; SPECIALTY_SOURCE=""
 LOOP_KEY="${AGY_LOOP_KEY:-}"; ACK_LOOP="${AGY_ACK_LOOP:-}"
 WORKFLOW_ID="${AGY_WORKFLOW_ID:-}"; WORKFLOW_ID_EXPLICIT=0; NO_WORKFLOW_FLAG=0
-WORKFLOW_STAGE=""; WORKFLOW_ROUND=""; RETRY_OF=""; COMPLEXITY_TIER=""
+WORKFLOW_STAGE=""; WORKFLOW_ROUND=""; RETRY_OF=""; COMPLEXITY_TIER=""; USER_COMPLEXITY_TIER=""
+COMPLEXITY_SOURCE=""; COMPLEXITY_SCHEME=""; DERIVED_COMPLEXITY_TIER=""
+OWNS_COUNT=""; OWNS_COUNT_EXPLICIT=0; OWNS_PATH_CONCRETE=0; BRIEF_CHARS=0
 DEPENDS_ON_IDS=()
 ORCHESTRATOR_MODEL="${AGY_ORCHESTRATOR_MODEL:-${ANTIGRAVITY_MODEL:-}}"
 ORCHESTRATOR_THINKING="${AGY_ORCHESTRATOR_THINKING:-}"
@@ -127,6 +132,15 @@ add_depends_on() {
   done
 }
 
+add_owns_path() {
+  local p="$1"
+  [[ -n "$p" ]] || return 0
+  case "$p" in
+    *\**|*\?*|*\[*) return 0;;
+    *) OWNS_PATH_CONCRETE=$((OWNS_PATH_CONCRETE + 1));;
+  esac
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -C) [[ $# -ge 2 ]] || { echo "agent-delegate: -C requires a directory" >&2; exit 2; }; DIR="$2"; shift 2;;
@@ -156,8 +170,12 @@ while [[ $# -gt 0 ]]; do
     --depends-on=*) add_depends_on "${1#*=}"; shift;;
     --retry-of) [[ $# -ge 2 ]] || { echo "agent-delegate: --retry-of requires a run_id" >&2; exit 2; }; RETRY_OF="$2"; shift 2;;
     --retry-of=*) RETRY_OF="${1#*=}"; shift;;
-    --complexity-tier) [[ $# -ge 2 ]] || { echo "agent-delegate: --complexity-tier requires L1|L2|L3|L4" >&2; exit 2; }; COMPLEXITY_TIER="$2"; shift 2;;
-    --complexity-tier=*) COMPLEXITY_TIER="${1#*=}"; shift;;
+    --complexity-tier) [[ $# -ge 2 ]] || { echo "agent-delegate: --complexity-tier requires L1|L2|L3|L4" >&2; exit 2; }; COMPLEXITY_TIER="$2"; USER_COMPLEXITY_TIER="$2"; shift 2;;
+    --complexity-tier=*) COMPLEXITY_TIER="${1#*=}"; USER_COMPLEXITY_TIER="${1#*=}"; shift;;
+    --owns-count) [[ $# -ge 2 ]] || { echo "agent-delegate: --owns-count requires a non-negative integer" >&2; exit 2; }; OWNS_COUNT="$2"; OWNS_COUNT_EXPLICIT=1; shift 2;;
+    --owns-count=*) OWNS_COUNT="${1#*=}"; OWNS_COUNT_EXPLICIT=1; shift;;
+    --owns) [[ $# -ge 2 ]] || { echo "agent-delegate: --owns requires a path" >&2; exit 2; }; add_owns_path "$2"; shift 2;;
+    --owns=*) add_owns_path "${1#*=}"; shift;;
     --orchestrator-model) [[ $# -ge 2 ]] || { echo "agent-delegate: --orchestrator-model requires a model" >&2; exit 2; }; ORCHESTRATOR_MODEL="$2"; shift 2;;
     --orchestrator-model=*) ORCHESTRATOR_MODEL="${1#*=}"; shift;;
     --orchestrator-thinking) [[ $# -ge 2 ]] || { echo "agent-delegate: --orchestrator-thinking requires a thinking level" >&2; exit 2; }; ORCHESTRATOR_THINKING="$2"; shift 2;;
@@ -277,6 +295,56 @@ if [[ -n "$COMPLEXITY_TIER" ]]; then
       ;;
   esac
 fi
+if [[ ${OWNS_COUNT_EXPLICIT:-0} -eq 1 || -n "$OWNS_COUNT" ]]; then
+  if [[ -z "$OWNS_COUNT" || "$OWNS_COUNT" == *$'\n'* || ! "$OWNS_COUNT" =~ ^[0-9]+$ ]]; then
+    echo "agent-delegate: invalid --owns-count '$OWNS_COUNT' (expected non-negative integer)" >&2
+    exit 2
+  fi
+fi
+if [[ ${OWNS_COUNT_EXPLICIT:-0} -eq 0 && ${OWNS_PATH_CONCRETE:-0} -gt 0 ]]; then
+  OWNS_COUNT="$OWNS_PATH_CONCRETE"
+fi
+load_custom_role_complexity_args() {
+  CUSTOM_ROLE_CX_ARGS=()
+  local r="${ROLE:-}"
+  case "$r" in
+    ""|scout|fast-task|project-coding|review|advisor|write|audit|brainstorm|research) return 0;;
+  esac
+  [[ -f "$SCRIPT_DIR/agent-budget.py" ]] || return 0
+  local _rc_out=""
+  _rc_out="$("$PYTHON_BIN" - "$SCRIPT_DIR/agent-budget.py" "$r" 2>/dev/null <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location('_ab_rc', sys.argv[1])
+mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+cfg = mod._custom_role_cfg(sys.argv[2])
+mt = cfg.get('min_tier') if isinstance(cfg, dict) else None
+bo = cfg.get('bad_outcome_usd') if isinstance(cfg, dict) else None
+mt_s = str(mt) if isinstance(mt, int) and not isinstance(mt, bool) and 1 <= mt <= 4 else ''
+bo_s = str(bo) if isinstance(bo, (int, float)) and not isinstance(bo, bool) and bo >= 0 else ''
+print(f'{mt_s}\t{bo_s}')
+PY
+  )" || return 0
+  local _mt="" _bo="" _tab=$'\t'
+  if [[ -n "$_rc_out" && "$_rc_out" != *$'\n'* && "$_rc_out" == *"$_tab"* ]]; then
+    _mt="${_rc_out%%"$_tab"*}"
+    _bo="${_rc_out#*"$_tab"}"
+    [[ -n "$_mt" ]] && CUSTOM_ROLE_CX_ARGS+=(--role-min-tier "$_mt")
+    [[ -n "$_bo" ]] && CUSTOM_ROLE_CX_ARGS+=(--role-bad-outcome-usd "$_bo")
+  fi
+}
+if [[ -n "$COMPLEXITY_TIER" && -n "$ROLE" ]]; then
+  if [[ ! -f "$SCRIPT_DIR/fleet_metrics.py" ]]; then
+    echo "agent-delegate: fleet_metrics.py missing; cannot validate --complexity-tier" >&2
+    exit 2
+  fi
+  load_custom_role_complexity_args
+  early_cx_args=(resolve-complexity --role "$ROLE" --specialty "$SPECIALTY" --explicit "$COMPLEXITY_TIER" --strict-floor --format tsv)
+  [[ ${#CUSTOM_ROLE_CX_ARGS[@]} -gt 0 ]] && early_cx_args+=("${CUSTOM_ROLE_CX_ARGS[@]}")
+  if ! "$PYTHON_BIN" "$SCRIPT_DIR/fleet_metrics.py" "${early_cx_args[@]}" >/dev/null; then
+    echo "agent-delegate: invalid --complexity-tier '$COMPLEXITY_TIER' for role '$ROLE' (below role safety floor)" >&2
+    exit 2
+  fi
+fi
 if [[ -n "$RETRY_OF" ]]; then
   if [[ "$RETRY_OF" == *$'\n'* || ${#RETRY_OF} -gt 128 || "$RETRY_OF" == "." || "$RETRY_OF" == ".." || "$RETRY_OF" == -* || ! "$RETRY_OF" =~ $_RUN_ID_RE ]]; then
     echo "agent-delegate: invalid --retry-of '$RETRY_OF' (expected valid run_id)" >&2
@@ -298,6 +366,7 @@ fi
 
 if [[ -z "$PROMPT" && ! -t 0 ]]; then PROMPT="$(cat)"; fi
 [[ -n "$PROMPT" ]] || { echo "agent-delegate: empty prompt" >&2; exit 2; }
+BRIEF_CHARS=${#PROMPT}
 [[ -d "$DIR" ]] || { echo "agent-delegate: no such directory: $DIR" >&2; exit 2; }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -703,6 +772,45 @@ if [[ -z "$ROLE" ]]; then
   ROLE_SOURCE="inferred"
 fi
 
+# Resolve and validate complexity once (v1 scheme) before any worker spawns; frozen across failover.
+COMPLEXITY_SCHEME="v1"
+COMPLEXITY_SOURCE="derived_role"
+[[ -n "${USER_COMPLEXITY_TIER:-}" ]] && COMPLEXITY_SOURCE="explicit"
+if [[ ! -f "$METRICS_PY" ]]; then
+  echo "agent-delegate: fleet_metrics.py missing; failing closed" >&2
+  exit 2
+fi
+load_custom_role_complexity_args
+cx_args=(resolve-complexity --format tsv --role "${ROLE:-}" --specialty "${SPECIALTY:-}")
+[[ -n "${OWNS_COUNT:-}" ]] && cx_args+=(--owns-count "$OWNS_COUNT")
+if [[ -n "${USER_COMPLEXITY_TIER:-}" ]]; then
+  cx_args+=(--explicit "$USER_COMPLEXITY_TIER" --strict-floor)
+fi
+[[ ${#CUSTOM_ROLE_CX_ARGS[@]} -gt 0 ]] && cx_args+=("${CUSTOM_ROLE_CX_ARGS[@]}")
+cx_out="" cx_rc=0
+cx_out="$("$PYTHON_BIN" "$METRICS_PY" "${cx_args[@]}")" || cx_rc=$?
+if [[ $cx_rc -ne 0 ]]; then
+  echo "agent-delegate: complexity resolution failed (exit $cx_rc)" >&2
+  exit 2
+fi
+if [[ -z "$cx_out" || "$cx_out" == *$'\n'* || "$cx_out" == *$'\r'* ]]; then
+  echo "agent-delegate: malformed complexity resolver output" >&2
+  exit 2
+fi
+_cx_rest="$cx_out" _cx_tab=$'\t'
+[[ "$_cx_rest" == *"$_cx_tab"* ]] || { echo "agent-delegate: malformed complexity resolver output" >&2; exit 2; }
+COMPLEXITY_TIER="${_cx_rest%%"$_cx_tab"*}"; _cx_rest="${_cx_rest#*"$_cx_tab"}"
+[[ "$_cx_rest" == *"$_cx_tab"* ]] || { echo "agent-delegate: malformed complexity resolver output" >&2; exit 2; }
+COMPLEXITY_SOURCE="${_cx_rest%%"$_cx_tab"*}"; _cx_rest="${_cx_rest#*"$_cx_tab"}"
+[[ "$_cx_rest" == *"$_cx_tab"* ]] || { echo "agent-delegate: malformed complexity resolver output" >&2; exit 2; }
+COMPLEXITY_SCHEME="${_cx_rest%%"$_cx_tab"*}"; _cx_floor="${_cx_rest#*"$_cx_tab"}"
+[[ "$_cx_floor" != *"$_cx_tab"* ]] || { echo "agent-delegate: malformed complexity resolver output" >&2; exit 2; }
+case "$COMPLEXITY_TIER" in
+  L1|L2|L3|L4) ;;
+  *) echo "agent-delegate: malformed complexity tier '$COMPLEXITY_TIER'" >&2; exit 2;;
+esac
+DERIVED_COMPLEXITY_TIER="$COMPLEXITY_TIER"
+
 # Enforce active global/session focus-burn pool and time-window schedules after final pool resolution
 if [[ -f "$GATE_PY" ]]; then
   "$PYTHON_BIN" "$GATE_PY" --check-backend "$GATE_BACKEND" --agent "$AGENT_ID" --pool "$POOL" --conv-id="${ANTIGRAVITY_CONVERSATION_ID:-}" || exit $?
@@ -756,6 +864,10 @@ taxonomy_args() {
   [[ -n "${WORKFLOW_ROUND:-}" ]] && eval "$_tx_arr"'+=(--workflow-round="$WORKFLOW_ROUND")'
   [[ -n "${RETRY_OF:-}" ]] && eval "$_tx_arr"'+=(--retry-of="$RETRY_OF")'
   [[ -n "${COMPLEXITY_TIER:-}" ]] && eval "$_tx_arr"'+=(--complexity-tier="$COMPLEXITY_TIER")'
+  [[ -n "${COMPLEXITY_SCHEME:-}" ]] && eval "$_tx_arr"'+=(--complexity-scheme="$COMPLEXITY_SCHEME")'
+  [[ -n "${COMPLEXITY_SOURCE:-}" ]] && eval "$_tx_arr"'+=(--complexity-source="$COMPLEXITY_SOURCE")'
+  [[ -n "${OWNS_COUNT:-}" ]] && eval "$_tx_arr"'+=(--owns-count="$OWNS_COUNT")'
+  eval "$_tx_arr"'+=(--brief-chars="${BRIEF_CHARS:-0}")'
   [[ -n "${LOOP_KEY:-}" ]] && eval "$_tx_arr"'+=(--loop-key="$LOOP_KEY")'
   [[ -n "${ACK_LOOP:-}" ]] && eval "$_tx_arr"'+=(--ack-loop="$ACK_LOOP")'
   if [[ ${#DEPENDS_ON_IDS[@]} -gt 0 ]]; then
@@ -1507,18 +1619,20 @@ resolve_auto_workflow_env() {
     echo "agent-delegate: cannot validate explicit workflow: agent-budget.py unavailable" >&2
     return 2
   fi
-  [[ -n "${PARENT_CONV_ID:-}" || $wf_required -eq 1 ]] || return 0
+  [[ -n "${PARENT_CONV_ID:-}" || $wf_required -eq 1 || -n "${RETRY_OF:-}" ]] || return 0
   # Explicit empty --workflow="" opts out of auto-assignment.
   if [[ ${WORKFLOW_ID_EXPLICIT:-0} -eq 1 && -z "${WORKFLOW_ID:-}" ]]; then
     return 0
   fi
-  local wf_args=(resolve-auto-workflow --tsv --parent-conv-id="$PARENT_CONV_ID" --workspace="${CANON_DIR:-$DIR}")
+  local wf_args=(resolve-auto-workflow --tsv-v2 --parent-conv-id="$PARENT_CONV_ID" --workspace="${CANON_DIR:-$DIR}")
   [[ -n "${ROLE:-}" ]] && wf_args+=(--role="$ROLE")
   [[ -n "${SPECIALTY:-}" ]] && wf_args+=(--specialty="$SPECIALTY")
+  [[ -n "${OWNS_COUNT:-}" ]] && wf_args+=(--owns-count="$OWNS_COUNT")
+  [[ -n "${RETRY_OF:-}" ]] && wf_args+=(--retry-of="$RETRY_OF")
   [[ -n "${WORKFLOW_ID:-}" ]] && wf_args+=(--workflow-id="$WORKFLOW_ID")
   [[ -n "${WORKFLOW_STAGE:-}" ]] && wf_args+=(--workflow-stage="$WORKFLOW_STAGE")
   [[ -n "${WORKFLOW_ROUND:-}" ]] && wf_args+=(--workflow-round="$WORKFLOW_ROUND")
-  [[ -n "${COMPLEXITY_TIER:-}" ]] && wf_args+=(--complexity-tier="$COMPLEXITY_TIER")
+  [[ -n "${USER_COMPLEXITY_TIER:-}" ]] && wf_args+=(--complexity-tier="$USER_COMPLEXITY_TIER")
   [[ -n "${ORCHESTRATOR_MODEL:-}" ]] && wf_args+=(--orchestrator-model="$ORCHESTRATOR_MODEL")
   [[ -n "${ORCHESTRATOR_THINKING:-}" ]] && wf_args+=(--orchestrator-thinking="$ORCHESTRATOR_THINKING")
   local wf_out="" wf_rc=0
@@ -1528,19 +1642,21 @@ resolve_auto_workflow_env() {
   else
     wf_out="$("$PYTHON_BIN" "$BUDGET_PY" "${wf_args[@]}" 2>/dev/null)" || return 0
   fi
-  # Parse strictly single-line 6-field TSV with zero eval and no empty-field collapse.
+  # Parse strictly single-line 8-field TSV-v2 with zero eval and no empty-field collapse.
   local wf_invalid_rc=0
   [[ $wf_required -eq 1 ]] && wf_invalid_rc=2
   [[ -n "$wf_out" && "$wf_out" != *$'\n'* && "$wf_out" != *$'\r'* ]] || return "$wf_invalid_rc"
   local _wf_rest="$wf_out" _tab=$'\t'
-  local AUTO_WORKFLOW_ID="" AUTO_WORKFLOW_STAGE="" AUTO_WORKFLOW_ROUND="" AUTO_COMPLEXITY_TIER="" AUTO_ORCHESTRATOR_MODEL="" AUTO_ORCHESTRATOR_THINKING=""
+  local AUTO_WORKFLOW_ID="" AUTO_WORKFLOW_STAGE="" AUTO_WORKFLOW_ROUND="" AUTO_COMPLEXITY_TIER="" AUTO_ORCHESTRATOR_MODEL="" AUTO_ORCHESTRATOR_THINKING="" AUTO_COMPLEXITY_SOURCE="" AUTO_COMPLEXITY_SCHEME=""
   [[ "$_wf_rest" == *"$_tab"* ]] || return "$wf_invalid_rc"; AUTO_WORKFLOW_ID="${_wf_rest%%"$_tab"*}"; _wf_rest="${_wf_rest#*"$_tab"}"
   [[ "$_wf_rest" == *"$_tab"* ]] || return "$wf_invalid_rc"; AUTO_WORKFLOW_STAGE="${_wf_rest%%"$_tab"*}"; _wf_rest="${_wf_rest#*"$_tab"}"
   [[ "$_wf_rest" == *"$_tab"* ]] || return "$wf_invalid_rc"; AUTO_WORKFLOW_ROUND="${_wf_rest%%"$_tab"*}"; _wf_rest="${_wf_rest#*"$_tab"}"
   [[ "$_wf_rest" == *"$_tab"* ]] || return "$wf_invalid_rc"; AUTO_COMPLEXITY_TIER="${_wf_rest%%"$_tab"*}"; _wf_rest="${_wf_rest#*"$_tab"}"
   [[ "$_wf_rest" == *"$_tab"* ]] || return "$wf_invalid_rc"; AUTO_ORCHESTRATOR_MODEL="${_wf_rest%%"$_tab"*}"; _wf_rest="${_wf_rest#*"$_tab"}"
+  [[ "$_wf_rest" == *"$_tab"* ]] || return "$wf_invalid_rc"; AUTO_ORCHESTRATOR_THINKING="${_wf_rest%%"$_tab"*}"; _wf_rest="${_wf_rest#*"$_tab"}"
+  [[ "$_wf_rest" == *"$_tab"* ]] || return "$wf_invalid_rc"; AUTO_COMPLEXITY_SOURCE="${_wf_rest%%"$_tab"*}"; _wf_rest="${_wf_rest#*"$_tab"}"
   [[ "$_wf_rest" != *"$_tab"* ]] || return "$wf_invalid_rc"
-  AUTO_ORCHESTRATOR_THINKING="$_wf_rest"
+  AUTO_COMPLEXITY_SCHEME="$_wf_rest"
   if [[ $wf_required -eq 1 && "$AUTO_WORKFLOW_ID" != "$WORKFLOW_ID" ]]; then
     echo "agent-delegate: explicit workflow validation returned a different workflow id" >&2
     return 2
@@ -1548,7 +1664,19 @@ resolve_auto_workflow_env() {
   [[ -z "${WORKFLOW_ID:-}" && -n "$AUTO_WORKFLOW_ID" ]] && WORKFLOW_ID="$AUTO_WORKFLOW_ID"
   [[ -z "${WORKFLOW_STAGE:-}" && -n "$AUTO_WORKFLOW_STAGE" ]] && WORKFLOW_STAGE="$AUTO_WORKFLOW_STAGE"
   [[ -z "${WORKFLOW_ROUND:-}" && -n "$AUTO_WORKFLOW_ROUND" ]] && WORKFLOW_ROUND="$AUTO_WORKFLOW_ROUND"
-  [[ -z "${COMPLEXITY_TIER:-}" && -n "$AUTO_COMPLEXITY_TIER" ]] && COMPLEXITY_TIER="$AUTO_COMPLEXITY_TIER"
+  if [[ -n "$AUTO_COMPLEXITY_TIER" ]]; then
+    COMPLEXITY_TIER="$AUTO_COMPLEXITY_TIER"
+  fi
+  if [[ -n "$AUTO_COMPLEXITY_SOURCE" ]]; then
+    COMPLEXITY_SOURCE="$AUTO_COMPLEXITY_SOURCE"
+  elif [[ -n "${USER_COMPLEXITY_TIER:-}" ]]; then
+    COMPLEXITY_SOURCE="explicit"
+  fi
+  if [[ -n "$AUTO_COMPLEXITY_SCHEME" ]]; then
+    COMPLEXITY_SCHEME="$AUTO_COMPLEXITY_SCHEME"
+  elif [[ -z "${COMPLEXITY_SCHEME:-}" ]]; then
+    COMPLEXITY_SCHEME="v1"
+  fi
   [[ -z "${ORCHESTRATOR_MODEL:-}" && -n "$AUTO_ORCHESTRATOR_MODEL" ]] && ORCHESTRATOR_MODEL="$AUTO_ORCHESTRATOR_MODEL"
   [[ -z "${ORCHESTRATOR_THINKING:-}" && -n "$AUTO_ORCHESTRATOR_THINKING" ]] && ORCHESTRATOR_THINKING="$AUTO_ORCHESTRATOR_THINKING"
   return 0

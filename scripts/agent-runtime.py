@@ -899,9 +899,27 @@ def cmd_run(
         print("agent-runtime: --timeout must be a positive integer", file=sys.stderr)
         return 2
 
+    complexity_tier = getattr(args, 'complexity_tier', '') or ''
+    raw_owns = args.owns or []
+    concrete_owns_count = sum(
+        1 for target in raw_owns
+        if isinstance(target, str) and target and not any(ch in target for ch in ('*', '?', '[')))
+    owns_count = concrete_owns_count if (raw_owns and concrete_owns_count > 0) else None
     budget_mod = budget_mod or _load_sibling("agent-budget.py", "rt_budget")
     reg_mod = reg_mod or _load_sibling("agent-registry.py", "rt_reg")
     routing_mod = routing_mod or _load_sibling("agent-routing.py", "rt_routing")
+
+    if complexity_tier:
+        try:
+            norm_role = normalize_role(args.role)
+            policy = routing_mod.load_policy(reg_mod)
+            role_cfg = routing_mod.role_table(policy).get(norm_role)
+            fleet_metrics.resolve_complexity(
+                role_cfg, role=norm_role, specialty=getattr(args, 'specialty', None) or '',
+                owns_count=owns_count, explicit=complexity_tier, strict_floor=True)
+        except ValueError as exc:
+            print(f"agent-runtime: {exc}", file=sys.stderr)
+            return 2
 
     prompt = " ".join(args.prompt).strip()
     if prompt.startswith("-- "):
@@ -921,6 +939,7 @@ def cmd_run(
             specialty=args.specialty or None,
             simulate_no_burn=bool(args.no_burn),
             conv_id=conv_id, now=now,
+            complexity_tier=complexity_tier, owns_count=owns_count,
         )
     except ValueError as exc:
         print(f"agent-runtime: {exc}", file=sys.stderr)
@@ -1021,6 +1040,10 @@ def cmd_run(
         argv += ["-s", sticky["sticky_dir"]]
     if args.label:
         argv += ["-L", args.label]
+    if complexity_tier:
+        argv += ["--complexity-tier", complexity_tier]
+    if owns_count is not None and concrete_owns_count > 0:
+        argv += ["--owns-count", str(concrete_owns_count)]
     argv += ["--", prompt]
 
     child_env = dict(os.environ)
@@ -1947,6 +1970,88 @@ def run_self_tests() -> int:
                   rc_nospec == 0 and "--specialty" not in argv_nospec and "--specialty-source" not in argv_nospec
                   and flag_value(argv_nospec, "-t") == "90" and "--planner-budget" not in argv_nospec)
 
+            # --complexity-tier and concrete --owns-count forwarding (wildcards excluded).
+            rc_ct_default, argv_ct_default = delegate_argv()
+            rc_ct_l4, argv_ct_l4 = delegate_argv(complexity_tier="L4")
+            rc_ct_owns, argv_ct_owns = delegate_argv(
+                complexity_tier="L3", owns=["src/a.py", "src/**", "tests/*.py", "lib/b.py", "foo[1].py", "x?.py"])
+            rc_glob_only, argv_glob_only = delegate_argv(owns=["src/**", "tests/*", "x[0].py", "y?.py"])
+            check("cmd_run forwards --complexity-tier only when explicitly provided",
+                  rc_ct_default == 0 and "--complexity-tier" not in argv_ct_default
+                  and rc_ct_l4 == 0 and flag_value(argv_ct_l4, "--complexity-tier") == "L4")
+            check("cmd_run forwards concrete --owns-count ignoring glob/wildcard tokens and forwards --complexity-tier",
+                  rc_ct_owns == 0 and flag_value(argv_ct_owns, "--owns-count") == "2"
+                  and flag_value(argv_ct_owns, "--complexity-tier") == "L3"
+                  and rc_glob_only == 0 and "--owns-count" not in argv_glob_only)
+
+            plan_kwargs_seen = []
+            real_plan_for_role = rtmod.plan_for_role
+            def _spy_plan(*pa, **pkw):
+                plan_kwargs_seen.append(dict(pkw))
+                return real_plan_for_role(*pa, **pkw)
+            with patch.object(rtmod, "plan_for_role", side_effect=_spy_plan):
+                rc_spy, _ = delegate_argv(complexity_tier="L3", owns=["src/a.py", "src/**", "b.py", "c.py"])
+            check("cmd_run passes owns_count (concrete count) and complexity_tier to plan_for_role",
+                  rc_spy == 0 and len(plan_kwargs_seen) == 1
+                  and plan_kwargs_seen[0].get("owns_count") == 3
+                  and plan_kwargs_seen[0].get("complexity_tier") == "L3")
+
+            # Floor rejection for review+L2 (and legacy alias audit+L1) before delegate launch.
+            floor_rej = []
+            for rej_role, rej_tier in (("review", "L2"), ("review", "L1"), ("advisor", "L2"), ("audit", "L2")):
+                err_rej = io.StringIO()
+                with patch("sys.stderr", err_rej):
+                    rc_rej, argv_rej = delegate_argv(role=rej_role, complexity_tier=rej_tier)
+                floor_rej.append(rc_rej == 2 and argv_rej == [] and "floor" in err_rej.getvalue())
+            check("cmd_run rejects below-floor explicit --complexity-tier with exit 2 before launching delegate",
+                  all(floor_rej))
+
+            parsed_cx = []
+            with patch.object(sys.modules[__name__], "cmd_run", side_effect=lambda ns: parsed_cx.append(ns) or 0):
+                rc_cli_cx = main(["run", "--role", "project-coding", "--complexity-tier", "L4", "--owns", "a.py", "--", "Do"])
+            err_cli_floor = io.StringIO()
+            with patch("sys.stderr", err_cli_floor):
+                rc_cli_floor = main(["run", "--role", "review", "--complexity-tier", "L2", "--", "Do", "work"])
+            check("aw run CLI parses --complexity-tier and enforces role floor with exit 2",
+                  rc_cli_cx == 0 and len(parsed_cx) == 1 and parsed_cx[0].complexity_tier == "L4"
+                  and rc_cli_floor == 2 and "floor 'L3'" in err_cli_floor.getvalue())
+
+            # Custom-role floor parity across routing plan, budget resolver and early runtime validation.
+            custom_role_spec = {
+                'label': 'Deep Ops', 'description': '', 'mode': 'write',
+                'min_tier': 3, 'deadline_s': 600, 'wait_usd_per_min': 0.25,
+                'bad_outcome_usd': 2.0, 'requires': [], 'inherit_from': 'project-coding',
+            }
+            rt_policy_path = os.environ['AGY_ROUTING_CONFIG']
+            prior_rt_policy = open(rt_policy_path, 'rb').read() if os.path.exists(rt_policy_path) else None
+            try:
+                with open(rt_policy_path, 'w', encoding='utf-8') as rf:
+                    json.dump({'custom_roles': {'deep-ops': custom_role_spec}}, rf)
+                plan_l3 = rtmod.plan_for_role(bmod, rmod, 'deep-ops', owns_count=None, now=now)
+                plan_l4 = rtmod.plan_for_role(bmod, rmod, 'deep-ops', owns_count=4, now=now)
+                bud_l3 = bmod.resolve_auto_workflow(
+                    'conv-custom-parity', role='deep-ops', owns_count=None,
+                    workspace=repo, sessions_dir=os.path.join(td, 'no-sessions'))
+                bud_l4 = bmod.resolve_auto_workflow(
+                    'conv-custom-parity-2', role='deep-ops', owns_count=4,
+                    workspace=repo, sessions_dir=os.path.join(td, 'no-sessions'))
+                rc_c_l2, argv_c_l2 = delegate_argv(role='deep-ops', complexity_tier='L2', owns=[])
+                rc_c_l3, argv_c_l3 = delegate_argv(role='deep-ops', complexity_tier='L3', owns=[])
+                rc_c_l4, argv_c_l4 = delegate_argv(role='deep-ops', complexity_tier='L4', owns=[])
+                check("custom role min_tier=3 parity across plan, budget workflow and runtime floor validation",
+                      plan_l3['complexity_tier'] == 'L3' and plan_l4['complexity_tier'] == 'L4'
+                      and bud_l3['complexity_tier'] == 'L3' and bud_l4['complexity_tier'] == 'L4'
+                      and rc_c_l2 == 2 and argv_c_l2 == []
+                      and rc_c_l3 == 0 and flag_value(argv_c_l3, '--complexity-tier') == 'L3'
+                      and rc_c_l4 == 0 and flag_value(argv_c_l4, '--complexity-tier') == 'L4')
+            finally:
+                if prior_rt_policy is None:
+                    if os.path.exists(rt_policy_path):
+                        os.unlink(rt_policy_path)
+                else:
+                    with open(rt_policy_path, 'wb') as rf:
+                        rf.write(prior_rt_policy)
+
             # Non-positive --timeout must fail fast (exit 2) before launching the delegate; it must never be treated
             # as "omitted" (planner timeout substitution + --planner-budget).
             bad_timeout_results = []
@@ -2344,6 +2449,7 @@ def main(argv=None) -> int:
     p_run.add_argument("--hard-timeout", action="store_true",
                        help="Force a fixed non-extendable timeout even without explicit -t")
     p_run.add_argument("--no-burn", action="store_true")
+    p_run.add_argument("--complexity-tier", choices=fleet_metrics.COMPLEXITY_TIERS, default='')
     p_run.add_argument("--json", action="store_true")
     p_run.add_argument("prompt", nargs=argparse.REMAINDER)
 

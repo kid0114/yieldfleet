@@ -12,6 +12,7 @@ import json
 import math
 import re
 import shlex
+import sys
 
 CANONICAL_ROLES = ('scout', 'fast-task', 'project-coding', 'review', 'advisor')
 ROLE_ALIASES = {'write': 'project-coding', 'audit': 'review', 'brainstorm': 'advisor', 'research': 'scout'}
@@ -25,6 +26,11 @@ OUTCOME_LABELS = ('clean', 'rework', 'takeover', 'fail', 'unrated')
 TRUSTED_OUTCOME_SOURCES = frozenset({'user', 'inspector', 'orchestrator'})
 QUALITY_LABEL_SCORES = {'clean': 100, 'rework': 50, 'takeover': 15, 'fail': 0}
 COMPLEXITY_TIERS = ('L1', 'L2', 'L3', 'L4')
+COMPLEXITY_SCHEME = 'v1'
+_ROLE_COMPLEXITY_DEFAULTS = {'scout': 'L1', 'fast-task': 'L1', 'project-coding': 'L2', 'review': 'L3', 'advisor': 'L3'}
+_ROLE_COMPLEXITY_FLOORS = {'scout': 'L1', 'fast-task': 'L1', 'project-coding': 'L2', 'review': 'L3', 'advisor': 'L3'}
+_TIER_RANK = {'L1': 1, 'L2': 2, 'L3': 3, 'L4': 4}
+_RANK_TIER = {1: 'L1', 2: 'L2', 3: 'L3', 4: 'L4'}
 ALLOCATION_LABELS = ('optimal', 'burn_exempt', 'overkill', 'underpowered', 'timeout_clipped', 'unknown')
 _COMPLEXITY_BASES = {'scout': 1.0, 'fast-task': 1.0, 'project-coding': 2.4,
                      'review': 3.0, 'advisor': 3.0}
@@ -260,22 +266,61 @@ def _mapping(value):
     return value if isinstance(value, dict) else {}
 
 
-def derive_complexity_tier(role_cfg=None, *, role='', specialty='', owns_count=None):
-    """Derive a display-only complexity band from supplied role/task metadata."""
+def resolve_complexity(role_cfg=None, *, role='', specialty='', owns_count=None,
+                       explicit=None, strict_floor=False) -> dict:
+    """Single authoritative complexity resolver (v1 scheme).
+
+    Canonical roles have fixed defaults and safety floors independent of static
+    role_cfg min_tier/deadline_s. Explicit tiers are honored (strict_floor rejects
+    below-floor explicit intent). Derived tiers apply only high-damage bumps and
+    role-specific owns_count breadth escalation, always clamped to role floor.
+    """
     cfg = _mapping(role_cfg)
     role = normalize_role(role)[0]
-    minimum = cfg.get('min_tier')
-    base = (float(minimum) if _number(minimum) and 1 <= minimum <= 4 else
-            _COMPLEXITY_BASES.get(role, 2.0))
-    deadline, damage = cfg.get('deadline_s'), cfg.get('bad_outcome_usd')
-    if (_number(deadline) and deadline >= 240) or (_number(damage) and damage >= 20):
-        base += 0.5
-    if ((_number(deadline) and deadline <= 60)
-            or normalize_specialty(specialty) in ('reverify', 'audit-fix', 'test-suite')):
-        base -= 0.4
-    if _number(owns_count) and owns_count >= 4:
-        base += 0.4
-    return 'L1' if base < 1.5 else 'L2' if base < 2.5 else 'L3' if base < 3.4 else 'L4'
+    specialty = normalize_specialty(specialty)  # normalized per v1 contract; never a blanket discount
+    clean_owns = (owns_count if isinstance(owns_count, int)
+                  and not isinstance(owns_count, bool) and owns_count >= 0 else None)
+
+    if role in _ROLE_COMPLEXITY_DEFAULTS:
+        role_default = _ROLE_COMPLEXITY_DEFAULTS[role]
+        floor = _ROLE_COMPLEXITY_FLOORS[role]
+    else:
+        minimum = cfg.get('min_tier')
+        if isinstance(minimum, int) and not isinstance(minimum, bool) and 1 <= minimum <= 4:
+            role_default = floor = _RANK_TIER[minimum]
+        else:
+            role_default, floor = 'L2', 'L1'
+
+    if explicit is not None and str(explicit).strip() != '':
+        if explicit not in COMPLEXITY_TIERS:
+            raise ValueError('complexity_tier must be one of L1, L2, L3, L4')
+        if _TIER_RANK[explicit] < _TIER_RANK[floor]:
+            if strict_floor:
+                raise ValueError(f"complexity_tier '{explicit}' is below role '{role}' floor '{floor}'")
+        return {'tier': explicit, 'source': 'explicit', 'scheme': COMPLEXITY_SCHEME,
+                'role': role, 'floor': floor, 'owns_count': clean_owns}
+
+    rank = _TIER_RANK[role_default]
+    source = 'derived_role'
+    if _number(cfg.get('bad_outcome_usd')) and cfg['bad_outcome_usd'] >= 20:
+        rank = min(4, rank + 1)
+        source = 'derived_damage'
+    if clean_owns is not None and clean_owns >= 4:
+        if role == 'project-coding':
+            rank = min(3, rank + 1)
+            source = 'derived_owns'
+        elif role not in _ROLE_COMPLEXITY_DEFAULTS:
+            rank = min(4, rank + 1)
+            source = 'derived_owns'
+    rank = max(rank, _TIER_RANK[floor])
+    return {'tier': _RANK_TIER[rank], 'source': source, 'scheme': COMPLEXITY_SCHEME,
+            'role': role, 'floor': floor, 'owns_count': clean_owns}
+
+
+def derive_complexity_tier(role_cfg=None, *, role='', specialty='', owns_count=None):
+    """Thin wrapper around resolve_complexity for legacy callers."""
+    return resolve_complexity(role_cfg, role=role, specialty=specialty,
+                              owns_count=owns_count)['tier']
 
 
 def classify_allocation_fit(run, *, complexity_tier, agent_tier=None, is_burn=False):
@@ -318,9 +363,13 @@ def _run_scoring(run, scoring_context):
     owns_count = run.get('owns_count')
     if owns_count is None and isinstance(run.get('owns'), (list, tuple)):
         owns_count = len(run['owns'])
-    complexity = derive_complexity_tier(_mapping(context.get('roles')).get(role),
-                                       role=role, specialty=run.get('specialty'),
-                                       owns_count=owns_count)
+    persisted_tier = run.get('complexity_tier')
+    if persisted_tier in COMPLEXITY_TIERS:
+        complexity = persisted_tier
+    else:
+        complexity = derive_complexity_tier(_mapping(context.get('roles')).get(role),
+                                           role=role, specialty=run.get('specialty'),
+                                           owns_count=owns_count)
     burn = run.get('is_burn')
     if not isinstance(burn, bool):
         burn = str(run.get('pool') or '') in (context.get('burn_pools') or ())
@@ -550,6 +599,14 @@ def aggregate_efficiency(runs, group_keys, *, outcomes=None, scoring_context=Non
     result.sort(key=lambda row: (-row['runs'], row.get('agent_id', ''), row.get('thinking', ''),
                                  row.get('role', ''), tuple(str(row.get(k, '')) for k in group_keys)))
     return result
+
+
+def _complexity_value_error(fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except ValueError as exc:
+        return str(exc)
+    return None
 
 
 def run_self_tests():
@@ -821,19 +878,23 @@ def run_self_tests():
     check('complexity fallback roles and aliases',
           [derive_complexity_tier(role=role) for role in ('scout', 'fast-task', 'project-coding', 'review', 'advisor', 'data-ops', '', 'write')]
           == ['L1', 'L1', 'L2', 'L3', 'L3', 'L2', 'L2', 'L2'])
-    check('complexity minimum tier thresholds',
+    check('complexity minimum tier thresholds for custom roles',
           [derive_complexity_tier(dict(min_tier=tier)) for tier in (1, 2, 3, 4)] == list(COMPLEXITY_TIERS))
-    check('complexity inclusive promotion boundaries',
-          derive_complexity_tier(dict(min_tier=1, deadline_s=240)) == 'L2'
+    check('static deadline_s never promotes or discounts complexity',
+          derive_complexity_tier(dict(min_tier=1, deadline_s=240)) == 'L1'
+          and derive_complexity_tier(dict(min_tier=2, deadline_s=9999)) == 'L2'
+          and derive_complexity_tier(dict(min_tier=3, deadline_s=10)) == 'L3'
           and derive_complexity_tier(dict(min_tier=2, bad_outcome_usd=20)) == 'L3'
           and derive_complexity_tier(dict(min_tier=3), owns_count=4) == 'L4')
-    check('complexity promotion conditions apply once',
-          derive_complexity_tier(dict(min_tier=1, deadline_s=240, bad_outcome_usd=20)) == 'L2')
-    check('absent deadline is not zero and short/specialty discounts apply once',
-          derive_complexity_tier(dict(min_tier=2.5)) == 'L3'
+    check('complexity damage bump applies once and ignores deadline_s',
+          derive_complexity_tier(dict(min_tier=1, deadline_s=240, bad_outcome_usd=20)) == 'L2'
+          and derive_complexity_tier(dict(min_tier=1, deadline_s=240, bad_outcome_usd=20),
+                                     role='scout', owns_count=10) == 'L2')
+    check('non-integer min_tier falls back while specialty never blanket-discounts',
+          derive_complexity_tier(dict(min_tier=2.5)) == 'L2'
           and derive_complexity_tier(dict(min_tier=2.5, deadline_s=60)) == 'L2'
           and derive_complexity_tier(dict(min_tier=3, deadline_s=60), specialty='reverify') == 'L3'
-          and all(derive_complexity_tier(dict(min_tier=2.5), specialty=s) == 'L2'
+          and all(derive_complexity_tier(dict(min_tier=3), specialty=s) == 'L3'
                   for s in ('reverify', 'audit-fix', 'test-suite')))
     check('complexity just below adjustments and invalid config use fallback',
           derive_complexity_tier(dict(min_tier=1, deadline_s=239, bad_outcome_usd=19.9), owns_count=3) == 'L1'
@@ -850,15 +911,167 @@ def run_self_tests():
           and custom_annotated['exec_score'] == 100 and custom_annotated is not custom_run
           and custom_annotated['timing'] is custom_run['timing']
           and json.dumps(custom_run, sort_keys=True) == custom_before)
+    persisted_l4 = annotate_runs_scoring(
+        [dict(role='project-coding', complexity_tier='L4', agent_tier=4, exit_class='ok')])
+    check('explicit persisted L4 project-coding run scores allocation_fit optimal instead of L2 overkill',
+          persisted_l4[0]['complexity_tier'] == 'L4'
+          and persisted_l4[0]['allocation_fit'] == 'optimal'
+          and annotate_runs_scoring(
+              [dict(role='project-coding', complexity_tier='invalid', agent_tier=4)],
+              scoring_context={'roles': {'project-coding': dict(min_tier=2)}})[0]['complexity_tier'] == 'L2')
     check('annotation role-specific tier precedes default tier',
           annotate_runs_scoring([dict(agent_id='a', role='review')], scoring_context={
               'agent_tiers': {('a', 'review'): 4, 'a': 1}})[0]['allocation_fit'] == 'optimal'
           and annotate_runs_scoring([dict(agent_id='a', role='review')], scoring_context={
               'agent_tiers': {'a': 1}})[0]['allocation_fit'] == 'underpowered')
-    check('annotation canonicalizes aliases, accepts run tier, and honors owns_count',
+    check('annotation canonicalizes aliases, ignores canonical min_tier override, and caps owns bump at L3',
           annotate_runs_scoring([dict(role='write', agent_tier=3, owns_count=4)], scoring_context={
-              'roles': {'project-coding': dict(min_tier=3)}})[0]['complexity_tier'] == 'L4'
+              'roles': {'project-coding': dict(min_tier=3)}})[0]['complexity_tier'] == 'L3'
+          and annotate_runs_scoring([dict(role='data-ops', agent_tier=4, owns_count=4)], scoring_context={
+              'roles': {'data-ops': dict(min_tier=3)}})[0]['complexity_tier'] == 'L4'
           and annotate_runs_scoring([dict(role='scout', agent_tier=1)])[0]['allocation_fit'] == 'optimal')
+
+    # v1 authoritative resolve_complexity contract.
+    check('v1 scheme and canonical tables are fixed L1..L4',
+          COMPLEXITY_SCHEME == 'v1' and COMPLEXITY_TIERS == ('L1', 'L2', 'L3', 'L4')
+          and _ROLE_COMPLEXITY_DEFAULTS == {'scout': 'L1', 'fast-task': 'L1', 'project-coding': 'L2',
+                                            'review': 'L3', 'advisor': 'L3'}
+          and _ROLE_COMPLEXITY_FLOORS == _ROLE_COMPLEXITY_DEFAULTS
+          and _TIER_RANK == {'L1': 1, 'L2': 2, 'L3': 3, 'L4': 4}
+          and _RANK_TIER == {1: 'L1', 2: 'L2', 3: 'L3', 4: 'L4'})
+    canonical_cfgs = {
+        'scout': dict(min_tier=1, deadline_s=45, bad_outcome_usd=0.35),
+        'fast-task': dict(min_tier=1, deadline_s=90, bad_outcome_usd=1.0),
+        'project-coding': dict(min_tier=2, deadline_s=300, bad_outcome_usd=3.0),
+        'review': dict(min_tier=3, deadline_s=240, bad_outcome_usd=2.5),
+        'advisor': dict(min_tier=3, deadline_s=120, bad_outcome_usd=1.5),
+    }
+    parity_cases = [
+        (role, specialty, owns)
+        for role in list(CANONICAL_ROLES) + ['write', 'audit', 'brainstorm', 'research']
+        for specialty in ('', 'reverify', 'audit-fix', 'test-suite', 'backend-systems')
+        for owns in (None, 0, 3, 4, 12)
+    ]
+    def _canon_cfg_for(role_name):
+        norm = normalize_role(role_name)[0]
+        return canonical_cfgs.get(norm)
+    check('canonical parity with vs without canonical role_cfg and specialty/owns variations',
+          all(resolve_complexity(_canon_cfg_for(r), role=r, specialty=s, owns_count=o)['tier']
+              == resolve_complexity(None, role=r, specialty=s, owns_count=o)['tier']
+              == derive_complexity_tier(_canon_cfg_for(r), role=r, specialty=s, owns_count=o)
+              == derive_complexity_tier(None, role=r, specialty=s, owns_count=o)
+              for r, s, o in parity_cases))
+    check('canonical defaults ignore extreme role_cfg min_tier and deadline_s',
+          all(resolve_complexity(dict(min_tier=mt, deadline_s=dl), role=r)['tier']
+              == _ROLE_COMPLEXITY_DEFAULTS[r]
+              for r in CANONICAL_ROLES for mt in (1, 2, 3, 4, 99) for dl in (1, 45, 240, 3600)))
+    check('canonical derived defaults and provenance',
+          [(resolve_complexity(role=r)['tier'], resolve_complexity(role=r)['source']) for r in CANONICAL_ROLES]
+          == [('L1', 'derived_role'), ('L1', 'derived_role'), ('L2', 'derived_role'),
+              ('L3', 'derived_role'), ('L3', 'derived_role')])
+    check('review and advisor floor protection against reverify/specialty/min_tier discounts',
+          all(resolve_complexity(dict(min_tier=1, deadline_s=30), role=r, specialty=s)['tier'] == 'L3'
+              and resolve_complexity(dict(min_tier=1, deadline_s=30), role=r, specialty=s)['floor'] == 'L3'
+              for r in ('review', 'advisor') for s in ('reverify', 'audit-fix', 'test-suite')))
+    check('owns_count >= 4 escalates project-coding L2->L3 capped at L3 and never auto-bumps others',
+          resolve_complexity(role='project-coding', owns_count=3)['tier'] == 'L2'
+          and resolve_complexity(role='project-coding', owns_count=4)['tier'] == 'L3'
+          and resolve_complexity(role='project-coding', owns_count=4)['source'] == 'derived_owns'
+          and resolve_complexity(role='project-coding', owns_count=100)['tier'] == 'L3'
+          and resolve_complexity(role='project-coding', explicit='L4')['tier'] == 'L4'
+          and all(resolve_complexity(role=r, owns_count=100)['tier'] == t
+                  for r, t in (('scout', 'L1'), ('fast-task', 'L1'), ('review', 'L3'), ('advisor', 'L3'))))
+    check('custom role owns_count escalation caps at L4 and respects min_tier floor',
+          resolve_complexity(dict(min_tier=1), role='data-ops', owns_count=4)['tier'] == 'L2'
+          and resolve_complexity(dict(min_tier=3), role='data-ops', owns_count=4)['tier'] == 'L4'
+          and resolve_complexity(dict(min_tier=4), role='data-ops', owns_count=4)['tier'] == 'L4'
+          and resolve_complexity(None, role='data-ops', owns_count=4)['tier'] == 'L3'
+          and resolve_complexity(None, role='data-ops', owns_count=4)['source'] == 'derived_owns'
+          and resolve_complexity(dict(min_tier=3), role='data-ops', explicit='L1')['tier'] == 'L1')
+    check('custom role explicit below min_tier floor rejected only under strict_floor',
+          _complexity_value_error(resolve_complexity, dict(min_tier=3), role='data-ops', explicit='L1', strict_floor=True)
+          is not None
+          and resolve_complexity(dict(min_tier=3), role='data-ops', explicit='L1', strict_floor=False)['tier'] == 'L1')
+    check('owns_count accepts only non-bool int >= 0 (0 preserved, float/bool/str/negative -> None)',
+          all(resolve_complexity(role='project-coding', owns_count=bad)['owns_count'] is None
+              and resolve_complexity(role='project-coding', owns_count=bad)['tier'] == 'L2'
+              for bad in (None, 4.0, True, False, '4', -1, [1, 2, 3, 4]))
+          and resolve_complexity(role='project-coding', owns_count=0)['owns_count'] == 0
+          and resolve_complexity(role='project-coding', owns_count=4)['owns_count'] == 4)
+    check('custom min_tier accepts only non-bool int in 1..4',
+          all(resolve_complexity(dict(min_tier=bad))['role'] == '' and
+              resolve_complexity(dict(min_tier=bad))['floor'] == 'L1'
+              and resolve_complexity(dict(min_tier=bad))['tier'] == 'L2'
+              for bad in (True, False, 1.0, 2.5, '3', 0, 5, None)))
+    check('custom fallback floor is L1 when min_tier invalid vs min_tier when valid',
+          _complexity_value_error(resolve_complexity, dict(min_tier=2), explicit='L1', strict_floor=True) is not None
+          and _complexity_value_error(resolve_complexity, dict(min_tier='2'), explicit='L1', strict_floor=True) is None
+          and resolve_complexity(dict(min_tier='2'), explicit='L1', strict_floor=True)['tier'] == 'L1')
+    for _r_fl, _bad_t in (('review', 'L1'), ('review', 'L2'), ('advisor', 'L1'), ('advisor', 'L2'),
+                          ('project-coding', 'L1')):
+        _msg = _complexity_value_error(resolve_complexity, role=_r_fl, explicit=_bad_t, strict_floor=True)
+        check(f'strict_floor rejects {_r_fl}+{_bad_t} with exact error',
+              _msg == f"complexity_tier '{_bad_t}' is below role '{_r_fl}' floor '{_ROLE_COMPLEXITY_FLOORS[_r_fl]}'")
+        _relaxed = resolve_complexity(role=_r_fl, explicit=_bad_t, strict_floor=False)
+        check(f'non-strict explicit {_r_fl}+{_bad_t} returns explicit tier and provenance',
+              _relaxed['tier'] == _bad_t and _relaxed['source'] == 'explicit'
+              and _relaxed['scheme'] == 'v1' and _relaxed['floor'] == _ROLE_COMPLEXITY_FLOORS[_r_fl])
+    check('strict_floor permits at-or-above floor explicit tiers',
+          resolve_complexity(role='review', explicit='L3', strict_floor=True)['tier'] == 'L3'
+          and resolve_complexity(role='review', explicit='L4', strict_floor=True)['tier'] == 'L4'
+          and resolve_complexity(role='advisor', explicit='L3', strict_floor=True)['tier'] == 'L3'
+          and resolve_complexity(role='scout', explicit='L1', strict_floor=True)['tier'] == 'L1')
+    for _bad_exp in ('L5', 'l1', 'bogus', 1, True, []):
+        check(f'invalid explicit complexity {_bad_exp!r} rejected regardless of strict_floor',
+              _complexity_value_error(resolve_complexity, role='review', explicit=_bad_exp, strict_floor=False)
+              == 'complexity_tier must be one of L1, L2, L3, L4'
+              and _complexity_value_error(resolve_complexity, role='scout', explicit=_bad_exp, strict_floor=True)
+              == 'complexity_tier must be one of L1, L2, L3, L4')
+    check('explicit None/empty/whitespace uses derived path',
+          all(resolve_complexity(role='review', explicit=e)['source'] == 'derived_role'
+              for e in (None, '', '   ')))
+    import io as _io
+    from contextlib import redirect_stdout as _redirect_stdout, redirect_stderr as _redirect_stderr
+    def _run_cli(argv):
+        out, err = _io.StringIO(), _io.StringIO()
+        with _redirect_stdout(out), _redirect_stderr(err):
+            try:
+                rc = main(argv)
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 2
+        return rc, out.getvalue(), err.getvalue()
+    _rc, _out, _err = _run_cli(['resolve-complexity', '--role', 'project-coding', '--owns-count', '4'])
+    _js = json.loads(_out) if _rc == 0 else {}
+    check('CLI resolve-complexity json output',
+          _rc == 0 and _err == '' and _js['tier'] == 'L3' and _js['source'] == 'derived_owns'
+          and _js['scheme'] == 'v1' and _js['floor'] == 'L2' and _js['owns_count'] == 4)
+    _rc, _out, _err = _run_cli(['resolve-complexity', '--role', 'review', '--format', 'tsv'])
+    check('CLI resolve-complexity tsv output is tier\\tsource\\tscheme\\tfloor',
+          _rc == 0 and _out == 'L3\tderived_role\tv1\tL3\n' and _err == '')
+    _rc, _out, _err = _run_cli(['resolve-complexity', '--role', 'review', '--explicit', 'L4', '--format', 'shell'])
+    check('CLI resolve-complexity shell exports',
+          _rc == 0 and 'export TIER=L4' in _out and 'export SOURCE=explicit' in _out
+          and 'export SCHEME=v1' in _out)
+    _rc, _out, _err = _run_cli(['resolve-complexity', '--role', 'review', '--explicit', 'L2', '--strict-floor'])
+    check('CLI resolve-complexity strict-floor violation exits 2 with stderr',
+          _rc == 2 and _out == '' and "floor 'L3'" in _err)
+    _rc, _out, _err = _run_cli(['resolve-complexity', '--role', 'advisor', '--explicit', 'L1', '--strict-floor'])
+    check('CLI resolve-complexity advisor+L1 strict-floor violation exits 2',
+          _rc == 2 and 'below role' in _err)
+    _rc, _out, _err = _run_cli(['resolve-complexity', '--explicit', 'L5'])
+    check('CLI resolve-complexity invalid tier exits 2 without strict-floor',
+          _rc == 2 and _out == '' and 'complexity_tier must be one of L1, L2, L3, L4' in _err)
+    import os as _os
+    import subprocess as _subprocess
+    _rc, _out, _err = _run_cli(['resolve-complexity', '--role', 'data-ops',
+                                '--role-min-tier', '3', '--owns-count', '4', '--format', 'tsv'])
+    check('CLI resolve-complexity custom role cfg flags resolve min_tier and owns_count',
+          _rc == 0 and _out == 'L4\tderived_owns\tv1\tL3\n' and _err == '')
+    _sp = _subprocess.run([sys.executable, _os.path.abspath(__file__), 'resolve-complexity',
+                           '--role', 'advisor', '--explicit', 'L2', '--strict-floor', '--format', 'tsv'],
+                          capture_output=True, text=True)
+    check('resolve-complexity subprocess CLI exits 2 on strict-floor violation',
+          _sp.returncode == 2 and _sp.stdout == '' and 'below role' in _sp.stderr)
     check('annotation empty input and outcome independence',
           annotate_runs_scoring([]) == []
           and annotate_runs_scoring([custom_run], outcomes={'x': dict(label='fail', source='user')},
@@ -976,16 +1189,18 @@ def run_self_tests():
     ]
     check('efficiency median matches role and complexity instead of pooling roles',
           indexed(comparable) == {'a': 2.0, 'b': 0.67, 'c': None})
-    complex_costs = comparable[:2] + [
-        dict(agent_id='d', role='scout', owns_count=4, exit_class='ok', cost_api_eq=100)]
+    complex_costs = [
+        dict(agent_id='a', role='project-coding', exit_class='ok', cost_api_eq=1),
+        dict(agent_id='b', role='project-coding', exit_class='ok', cost_api_eq=3),
+        dict(agent_id='d', role='project-coding', owns_count=4, exit_class='ok', cost_api_eq=100)]
     check('efficiency isolates complexity strata within the same role',
-          indexed(complex_costs, scoring_context={'roles': {'scout': dict(min_tier=3)}})
+          indexed(complex_costs)
           == {'a': 2.0, 'b': 0.67, 'd': None})
-    # An isolated higher band has no peer group in its exact stratum.
+    # An isolated higher band (project-coding L3 from owns breadth) has no peer in its exact stratum.
     check('efficiency insufficient complexity sample stays unknown',
-          indexed([dict(agent_id='a', role='scout', exit_class='ok', cost_api_eq=1),
-                   dict(agent_id='b', role='scout', owns_count=4, exit_class='ok', cost_api_eq=3)],
-                  scoring_context={'roles': {'scout': dict(min_tier=2.4)}}) == {'a': None, 'b': None})
+          indexed([dict(agent_id='a', role='project-coding', exit_class='ok', cost_api_eq=1),
+                   dict(agent_id='b', role='project-coding', owns_count=4, exit_class='ok', cost_api_eq=3)])
+          == {'a': None, 'b': None})
     repeated = [dict(agent_id='a', role='scout', exit_class='ok', cost_api_eq=cost) for cost in (1, 3)]
     check('single group is insufficient even with multiple matched priced OK runs',
           indexed(repeated) == {'a': None}
@@ -1120,9 +1335,39 @@ def main(argv=None):
     policy.add_argument('--format', choices=('json', 'shell'), default='json')
     policy.add_argument('--shell', action='store_true')
     policy.add_argument('--json', action='store_true', help='JSON is the default output')
+    cx = sub.add_parser('resolve-complexity', help='Resolve v1 complexity tier, source, scheme and floor')
+    cx.add_argument('--role', default='')
+    cx.add_argument('--specialty', default='')
+    cx.add_argument('--owns-count', type=int, default=None)
+    cx.add_argument('--explicit', default='')
+    cx.add_argument('--role-min-tier', type=int, default=None)
+    cx.add_argument('--role-bad-outcome-usd', type=float, default=None)
+    cx.add_argument('--strict-floor', action='store_true')
+    cx.add_argument('--format', choices=('json', 'shell', 'tsv'), default='json')
     args = parser.parse_args(argv)
     if args.self_test:
         return run_self_tests()
+    if args.cmd == 'resolve-complexity':
+        try:
+            role_cfg = {}
+            if args.role_min_tier is not None:
+                role_cfg['min_tier'] = args.role_min_tier
+            if args.role_bad_outcome_usd is not None:
+                role_cfg['bad_outcome_usd'] = args.role_bad_outcome_usd
+            result = resolve_complexity(
+                role_cfg, role=args.role, specialty=args.specialty, owns_count=args.owns_count,
+                explicit=args.explicit, strict_floor=args.strict_floor)
+        except ValueError as exc:
+            print(f'fleet_metrics: {exc}', file=sys.stderr)
+            return 2
+        if args.format == 'tsv':
+            print(f"{result['tier']}\t{result['source']}\t{result['scheme']}\t{result['floor']}")
+        elif args.format == 'shell':
+            for key, value in result.items():
+                print(f'export {key.upper()}={shlex.quote("" if value is None else str(value))}')
+        else:
+            print(json.dumps(result, allow_nan=False))
+        return 0
     if args.cmd == 'timeout-policy':
         kwargs = {k: v for k, v in vars(args).items() if k not in ('self_test', 'cmd', 'format', 'shell', 'json')}
         try:
