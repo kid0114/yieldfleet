@@ -2633,12 +2633,13 @@ class FleetHandler(BaseHTTPRequestHandler):
         if self.server.lan and not self.is_local_client:
             allowed = {"GET": ("/", "/index.html", "/static/panel.css", "/static/panel.js", "/api/health",
                                "/api/overview", "/api/budget/pick", "/api/candidates", "/api/ledger", "/api/usage",
-                               "/api/heatmap", "/api/matrix", "/api/routing", "/api/routing/preview", "/api/insights/main",
+                               "/api/heatmap", "/api/matrix", "/api/routing", "/api/routing/preview",
+                               "/api/routing/ladder", "/api/insights/main",
                                "/api/agents/discover"),
                        "POST": ("/api/pair", "/api/budget/refresh", "/api/budget/extra-reset", "/api/fx/refresh", "/api/gate", "/api/workers/kill", "/api/outcomes",
                                 "/api/main-outcomes", "/api/workflows/verdict", "/api/workflows/close",
                                 "/api/routing/config", "/api/routing/preview", "/api/routing",
-                                "/api/agents/discover", "/api/agents")}
+                                "/api/routing/ladder", "/api/agents/discover", "/api/agents")}
             run_detail_get = self.command == 'GET' and path.startswith('/api/runs/')
             agent_delete = self.command == "DELETE" and re.fullmatch(r"/api/agents/[^/]+", path) is not None
             if path not in allowed.get(self.command, ()) and not run_detail_get and not agent_delete:
@@ -2755,6 +2756,23 @@ class FleetHandler(BaseHTTPRequestHandler):
                     observed_30d_api_usd=self.server.observed_30d_api_eq(),
                     observed_30d_main_api_usd=self.server.observed_30d_main_api_eq(), **tier_kwargs)
                 self._send_json(200, {'ok': True, 'routing': payload} if path.endswith('/preview') else payload)
+            except Exception as exc:
+                self._send_json(500, {'ok': False, 'error': str(exc)})
+            return
+
+        if path == '/api/routing/ladder':
+            sim = (qs.get('simulate_no_burn') or [''])[0] in ('1', 'true')
+            conv_id = (qs.get('conv_id') or [''])[0].strip()[:200]
+            try:
+                payload = self.server.routing_mod.build_dispatch_ladder(
+                    self.server.budget_mod, self.server.reg_mod,
+                    simulate_no_burn=sim, conv_id=conv_id or None,
+                    live_fx=self.server.get_live_fx(),
+                    observed_30d_api_usd=self.server.observed_30d_api_eq(),
+                    observed_30d_main_api_usd=self.server.observed_30d_main_api_eq())
+                self._send_json(200, payload)
+            except ValueError as exc:
+                self._send_json(400, {'ok': False, 'error': str(exc)})
             except Exception as exc:
                 self._send_json(500, {'ok': False, 'error': str(exc)})
             return
@@ -3045,6 +3063,40 @@ class FleetHandler(BaseHTTPRequestHandler):
                     observed_30d_main_api_usd=self.server.observed_30d_main_api_eq(), **tier_kwargs,
                 )
                 self._send_json(200, {'ok': True, 'routing': routing} if path.endswith('/preview') else routing)
+            except ValueError as exc:
+                self._send_json(400, {'ok': False, 'error': str(exc)})
+            except Exception as exc:
+                self._send_json(500, {'ok': False, 'error': str(exc)})
+            return
+
+        if path == '/api/routing/ladder':
+            policy_draft = body.get('policy')
+            sim = bool(body.get('simulate_no_burn'))
+            raw_conv_id = body.get('conv_id', '')
+            if raw_conv_id is not None and not isinstance(raw_conv_id, str):
+                self._send_json(400, {'ok': False, 'error': 'conv_id must be a string'})
+                return
+            conv_id = (raw_conv_id or '').strip()[:200]
+            if policy_draft is not None and not isinstance(policy_draft, dict):
+                self._send_json(400, {'ok': False, 'error': 'policy must be a JSON object'})
+                return
+            try:
+                effective_policy = None
+                if policy_draft is not None:
+                    registry = self.server.routing_mod._registry(self.server.reg_mod)
+                    saved_policy = self.server.routing_mod.load_policy(self.server.reg_mod, registry=registry)
+                    self.server.routing_mod._validate_patch(policy_draft, registry, context=saved_policy)
+                    effective_policy = _merge_policy_patch(self.server.routing_mod, saved_policy, policy_draft)
+                    # Reuse preview's exact merged draft validation contract.
+                    self.server.routing_mod._validate_patch(effective_policy, check_billing_graph=False)
+                ladder = self.server.routing_mod.build_dispatch_ladder(
+                    self.server.budget_mod, self.server.reg_mod,
+                    simulate_no_burn=sim, policy=effective_policy, conv_id=conv_id or None,
+                    live_fx=self.server.get_live_fx(),
+                    observed_30d_api_usd=self.server.observed_30d_api_eq(),
+                    observed_30d_main_api_usd=self.server.observed_30d_main_api_eq(),
+                )
+                self._send_json(200, ladder)
             except ValueError as exc:
                 self._send_json(400, {'ok': False, 'error': str(exc)})
             except Exception as exc:
@@ -5063,6 +5115,89 @@ def run_self_tests() -> int:
                     tests.append((f'{method} {endpoint} rejects invalid complexity tiers before evaluation',
                                   all(status == 400 and reply == {'ok': False, 'error': 'Invalid complexity_tier'}
                                       for status, reply in bad_replies) and not spy.called))
+
+            # Comprehensive dispatch ladder HTTP API (GET/POST /api/routing/ladder).
+            with patch.object(srv.budget_mod, 'collect_live_snapshot',
+                              side_effect=AssertionError('ladder started collectors')), \
+                    patch.object(srv, 'maybe_auto_refresh',
+                                 side_effect=AssertionError('ladder scheduled refresh')):
+                c_lad, lad_get = http_req(base + '/api/routing/ladder')
+                tests.append(('GET /api/routing/ladder returns 200 comprehensive 4x5 ladder without collectors',
+                              c_lad == 200 and lad_get['ok'] is True and lad_get['simulate_no_burn'] is False
+                              and [t['id'] for t in lad_get['tiers']] == ['L1', 'L2', 'L3', 'L4']
+                              and set(lad_get['grid']) == {'L1', 'L2', 'L3', 'L4'}
+                              and all(set(lad_get['grid'][t]) >= {'scout', 'fast-task', 'project-coding', 'review', 'advisor'}
+                                      for t in ('L1', 'L2', 'L3', 'L4'))
+                              and lad_get['grid']['L1']['review']['applicable'] is False
+                              and lad_get['grid']['L2']['review']['applicable'] is False
+                              and abs(sum(lad_get['weights'].values()) - 1.0) < 1e-9
+                              and len(lad_get['agents']) > 0
+                              and bool(json.dumps(lad_get, allow_nan=False))))
+                c_lad_sim, lad_sim = http_req(base + '/api/routing/ladder?simulate_no_burn=1&conv_id=ladder-conv-1')
+                c_lad_0, lad_0 = http_req(base + '/api/routing/ladder?simulate_no_burn=0')
+                tests.append(('GET /api/routing/ladder honors simulate_no_burn=1 and =0',
+                              c_lad_sim == 200 and lad_sim['simulate_no_burn'] is True
+                              and c_lad_0 == 200 and lad_0['simulate_no_burn'] is False
+                              and all(c['burn_credit'] == 0.0 and c['ec'] == c['ec_base']
+                                      for cell_t in lad_sim['grid'].values() for cell in cell_t.values()
+                                      for c in cell['candidates'])))
+
+                with patch.object(srv.routing_mod, 'build_dispatch_ladder',
+                                  return_value={'ok': True, 'ladder_spy': True}) as ladder_spy:
+                    c_spy, body_spy = http_req(base + '/api/routing/ladder?simulate_no_burn=1&conv_id=%20conv-abc%20')
+                    spy_kw = ladder_spy.call_args.kwargs
+                    tests.append(('GET /api/routing/ladder forwards simulate_no_burn, conv_id, live_fx and observed spend',
+                                  c_spy == 200 and body_spy == {'ok': True, 'ladder_spy': True}
+                                  and spy_kw['simulate_no_burn'] is True and spy_kw['conv_id'] == 'conv-abc'
+                                  and spy_kw['live_fx'] == srv.get_live_fx()
+                                  and spy_kw['observed_30d_api_usd'] == srv.observed_30d_api_eq()
+                                  and spy_kw['observed_30d_main_api_usd'] == srv.observed_30d_main_api_eq()))
+
+                c_lad_post, lad_post = http_req(base + '/api/routing/ladder', 'POST', {}, {'Origin': base})
+                c_lad_post_draft, lad_post_draft = http_req(
+                    base + '/api/routing/ladder', 'POST',
+                    {'policy': {'live_engine': 'expected_loss', 'blind_spot_review': False},
+                     'simulate_no_burn': True, 'conv_id': 'conv-post-lad'}, {'Origin': base})
+                tests.append(('POST /api/routing/ladder returns 200 for empty body and valid draft policy',
+                              c_lad_post == 200 and lad_post['ok'] is True and lad_post['simulate_no_burn'] is False
+                              and c_lad_post_draft == 200 and lad_post_draft['ok'] is True
+                              and lad_post_draft['live_engine'] == 'expected_loss'
+                              and lad_post_draft['simulate_no_burn'] is True))
+
+                preview_body = {'policy': {'auto_trial': {'bonus_usd': 0.4}, 'burn_guard': {'mode': 'off'}}}
+                with patch.object(srv.routing_mod, 'evaluate_routing',
+                                  return_value={'ok': True, 'roles': {}}) as prev_spy, \
+                        patch.object(srv.routing_mod, 'build_dispatch_ladder',
+                                     return_value={'ok': True}) as lad_spy:
+                    c_prev_cmp, _ = http_req(base + '/api/routing/preview', 'POST', preview_body, {'Origin': base})
+                    c_lad_cmp, _ = http_req(base + '/api/routing/ladder', 'POST', preview_body, {'Origin': base})
+                    tests.append(('POST /api/routing/ladder merges draft policy identically to routing preview',
+                                  c_prev_cmp == 200 and c_lad_cmp == 200
+                                  and prev_spy.call_args.kwargs.get('policy')
+                                  == lad_spy.call_args.kwargs.get('policy')
+                                  and lad_spy.call_args.kwargs.get('policy') is not None))
+
+                with patch.object(srv.routing_mod, 'build_dispatch_ladder',
+                                  return_value={'ok': True}) as bad_lad_spy:
+                    bad_ladder_replies = [
+                        http_req(base + '/api/routing/ladder', 'POST', body, {'Origin': base})
+                        for body in (
+                            {'policy': 'not-a-dict'},
+                            {'policy': []},
+                            {'policy': {'unknown_policy_key': 1}},
+                            {'policy': {'live_engine': 'bogus-engine'}},
+                            {'policy': {'mode': 'not-a-mode'}},
+                            {'policy': {'role_overrides': {'project-coding': {'pin': 'missing-agent:high'}}}},
+                            {'policy': {'deny_agents': 'not-a-list'}},
+                            {'conv_id': 123},
+                        )
+                    ]
+                    tests.append(('POST /api/routing/ladder rejects invalid policy drafts with 400 before evaluation',
+                                  all(status == 400 and reply.get('ok') is False and 'error' in reply
+                                      for status, reply in bad_ladder_replies)
+                                  and not bad_lad_spy.called))
+            tests.append(('ladder HTTP reads and draft previews never persist or mutate saved routing policy',
+                          not os.path.exists(routing_path)))
 
             routing_patch = {'mode': 'manual', 'live_engine': 'expected_loss', 'blind_spot_review': True,
                              'auto_trial': {'enabled': False, 'roles': ['fast-task'], 'max_n': 3,

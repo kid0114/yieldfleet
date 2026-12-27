@@ -17,6 +17,7 @@ import math
 import os
 import re
 import shlex
+import statistics
 import sys
 import tempfile
 import time
@@ -2727,6 +2728,320 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
         result['complexity_tier'] = tier_filter
     json.dumps(result, allow_nan=False)
     return result
+
+
+_LADDER_TIERS = (
+    {'id': 'L1', 'min_tier': 1},
+    {'id': 'L2', 'min_tier': 2},
+    {'id': 'L3', 'min_tier': 3},
+    {'id': 'L4', 'min_tier': 4},
+)
+
+_LADDER_CELL_WEIGHTS = {
+    ('L1', 'scout'): 0.06, ('L1', 'fast-task'): 0.08,
+    ('L2', 'scout'): 0.03, ('L2', 'fast-task'): 0.05, ('L2', 'project-coding'): 0.22,
+    ('L3', 'project-coding'): 0.22, ('L3', 'review'): 0.14, ('L3', 'advisor'): 0.04,
+    ('L4', 'project-coding'): 0.06, ('L4', 'review'): 0.06, ('L4', 'advisor'): 0.04,
+}
+
+_LADDER_PILLARS = (
+    ('fast', (('L1', 'scout'), ('L1', 'fast-task'), ('L2', 'scout'), ('L2', 'fast-task'))),
+    ('code_l2', (('L2', 'project-coding'),)),
+    ('code_l3', (('L3', 'project-coding'),)),
+    ('review', (('L3', 'review'), ('L3', 'advisor'))),
+    ('frontier_l4', (('L4', 'project-coding'), ('L4', 'review'), ('L4', 'advisor'))),
+)
+
+_EC_BREAKDOWN_KEYS = ('quota', 'cash', 'wait', 'timeout', 'rework', 'takeover')
+
+
+def _cell_score(ec_val, base_ec_median, p_clean, est_dur_s, deadline_s):
+    eff = 45.0 * max(0.35, min(1.45, base_ec_median / max(ec_val, 0.02))) / 1.45
+    qual = 40.0 * max(0.0, min(1.0, (p_clean - 0.50) / 0.48))
+    spd = 15.0 * max(0.25, min(1.5, deadline_s / max(est_dur_s, deadline_s * 0.25))) / 1.5
+    return round(max(0.0, min(100.0, eff + qual + spd)), 1)
+
+
+def _ladder_evidence_tier(n):
+    return 'observed' if n >= 5 else ('sparse' if n >= 1 else 'prior')
+
+
+def _ladder_shrink(raw_score, confidence):
+    anchor = 68.0
+    shrink = 0.15 * (1.0 - confidence)
+    return round(raw_score * (1.0 - shrink) + anchor * shrink, 1)
+
+
+def build_dispatch_ladder(budget_mod, reg_mod, *, policy=None, simulate_no_burn=False,
+                          conv_id=None, now=None, live_fx=None, observed_30d_api_usd=None,
+                          observed_30d_main_api_usd=None) -> dict:
+    """Comprehensive 4-tier x role dispatch ladder with live vs burn-neutral EC scores.
+
+    Runs the authoritative evaluate_routing engine once per complexity tier under
+    identical policy, gate context (conv_id), timestamp and FX/observed-spend inputs.
+    Undiscounted pre-burn EC (ec_base) is computed directly per candidate from its own
+    non-burn lambda (max(lambda_normal, lambda_pool)), preserving burst-guard and
+    CONSERVE penalties >= 1.0 so ec_base >= ec always holds without counterfactual
+    cross-candidate escalation spillover. Within each cell the active engine's pair
+    ranking selects ONE winning variant per agent_id — variant evidence (n, p_clean,
+    durations, EC, loss) is never pooled across thinking levels.
+    """
+    if type(simulate_no_burn) is not bool:
+        raise ValueError('simulate_no_burn must be a boolean')
+    cur = time.time() if now is None else now
+    if not _number(cur):
+        raise ValueError('Invalid now')
+    common = dict(policy=policy, conv_id=conv_id, now=cur, live_fx=live_fx,
+                  observed_30d_api_usd=observed_30d_api_usd,
+                  observed_30d_main_api_usd=observed_30d_main_api_usd)
+    live_by_tier = {}
+    for t in _LADDER_TIERS:
+        tid = t['id']
+        live_by_tier[tid] = evaluate_routing(budget_mod, reg_mod, simulate_no_burn=simulate_no_burn,
+                                             complexity_tier=tid, **common)
+
+    first = live_by_tier['L1']
+    live_engine = first['live_engine']
+    engine_key = 'ec' if live_engine == 'expected_cost' else 'loss'
+    effective_policy = first['policy']
+    role_overrides = effective_policy.get('role_overrides') or {}
+    role_order = list(first['role_order'])
+
+    tiers = [dict(t) for t in _LADDER_TIERS]
+    roles = [{'id': rk, 'label': first['roles'][rk]['label'], 'mode': first['roles'][rk]['mode'],
+              'min_tier': first['roles'][rk]['min_tier'], 'floor': first['roles'][rk]['role_floor']}
+             for rk in role_order]
+
+    grid = {}
+    for t in _LADDER_TIERS:
+        tid = t['id']
+        grid[tid] = {}
+        for rk in role_order:
+            live_role = live_by_tier[tid]['roles'][rk]
+            effective_min_tier = int(live_role['effective_min_tier'])
+            role_floor = live_role['role_floor']
+            # Built-in ladder applicability follows canonical tier workload bands
+            # (L1: scout/fast-task; L2: +project-coding; L3/L4: project-coding/review/
+            # advisor at Tier>=3 / Tier 4), while custom roles follow their floor.
+            if rk in ROLES:
+                applicable = bool(live_role['tier_applicable'] and (tid, rk) in _LADDER_CELL_WEIGHTS)
+            else:
+                applicable = bool(live_role['tier_applicable'])
+            override = role_overrides.get(rk) or {}
+            pinned = override.get('pin')
+            active_winner_pair_id = (live_role.get('winner') or {}).get('pair_id')
+
+            by_pair = {c['pair_id']: c for c in live_role['candidates']}
+            ordered_pids = list(live_role[engine_key]['ranked'])
+            ordered_pids.extend(pid for pid in by_pair if pid not in set(ordered_pids))
+            seen_agents, deduped = set(), []
+            for pid in ordered_pids:
+                c = by_pair.get(pid)
+                if c is None or c['agent_id'] in seen_agents:
+                    continue
+                seen_agents.add(c['agent_id'])
+                deduped.append(c)
+
+            # Displayed EC is post-burn unsubsidized EC; rank-adjusted EC subtracts the
+            # auto-trial credit. Undiscounted quota restores only burn/focus discounts
+            # via lambda_without_burn = max(lambda_normal, lambda_pool), never resetting
+            # burst-guard (1.8) or CONSERVE (2.6) penalties.
+            ecs, ec_bases, quota_bases, burn_credits, trial_credits, rank_ecs = ([] for _ in range(6))
+            for c in deduped:
+                ec_d = c['ec']
+                ec_val = float(ec_d['unsubsidized_total'])
+                quota_live = float(ec_d['quota'])
+                lam_live = float(c.get('lambda_pool') or 1.0)
+                lam_normal = float(c.get('lambda_normal', lam_live))
+                lam_no_burn = max(lam_normal, lam_live)
+                if simulate_no_burn or c.get('billing_mode') == 'api_key' or lam_live <= 0:
+                    quota_base = quota_live
+                else:
+                    quota_base = (quota_live / lam_live) * lam_no_burn
+                burn_discount = max(0.0, quota_base - quota_live)
+                ec_base_val = ec_val + burn_discount
+                burn_credit = 0.0 if simulate_no_burn else round(max(0.0, ec_base_val - ec_val), 4)
+                tc_val = float(ec_d.get('trial_credit') or 0.0)
+                ecs.append(ec_val)
+                ec_bases.append(ec_base_val)
+                quota_bases.append(quota_base)
+                burn_credits.append(burn_credit)
+                trial_credits.append(tc_val)
+                rank_ecs.append(float(ec_d['rank_total']))
+
+            baseline_ec = statistics.median(ecs) if ecs else None
+            baseline_ec_base = statistics.median(ec_bases) if ec_bases else None
+            winner_ec = ecs[0] if ecs else 0.0
+            win_quota_base = quota_bases[0] if quota_bases else 0.0
+            win_burn_credit = burn_credits[0] if burn_credits else 0.0
+            win_trial_credit = trial_credits[0] if trial_credits else 0.0
+            win_rank_ec = rank_ecs[0] if rank_ecs else 0.0
+
+            candidates = []
+            for idx, raw_c in enumerate(deduped):
+                ec_val, ec_base_val = ecs[idx], ec_bases[idx]
+                burn_credit, tc_val, rank_ec_val = burn_credits[idx], trial_credits[idx], rank_ecs[idx]
+                rank = idx + 1
+                burn_reason = (raw_c.get('burn_reason') or None) if not simulate_no_burn else None
+                p_clean = raw_c['p_clean']
+                est_dur_s = raw_c['est_dur_s']
+                deadline_s = raw_c.get('effective_deadline_s') or live_role['deadline_s']
+                cs = _cell_score(ec_val, baseline_ec if baseline_ec is not None else 1.0,
+                                 p_clean, est_dur_s, deadline_s)
+                csi = _cell_score(ec_base_val,
+                                  baseline_ec_base if baseline_ec_base is not None else 1.0,
+                                  p_clean, est_dur_s, deadline_s)
+                delta_to_winner = 0.0 if rank == 1 else round(ec_val - winner_ec, 4)
+                if rank == 1:
+                    vs_winner_delta = None
+                else:
+                    win_ec_d = deduped[0]['ec']
+                    raw_parts = {'quota': quota_bases[idx] - win_quota_base}
+                    for key in ('cash', 'wait', 'timeout', 'rework', 'takeover'):
+                        raw_parts[key] = raw_c['ec'][key] - win_ec_d[key]
+                    # Signed credit deltas: negative of (candidate - winner) so that
+                    # larger winner discounts yield positive credit components.
+                    raw_parts['burn_credit'] = -(burn_credit - win_burn_credit)
+                    vs_winner_delta = {key: round(val, 4) for key, val in raw_parts.items()}
+                    net_ec = round(ec_val - winner_ec, 4)
+                    # Fold any sub-mill 4-dec rounding residual into the largest term
+                    # so the seven cost deltas sum cleanly to net_ec without double-count.
+                    resid = round(net_ec - sum(vs_winner_delta.values()), 4)
+                    if resid:
+                        biggest = max(vs_winner_delta, key=lambda k: abs(vs_winner_delta[k]))
+                        vs_winner_delta[biggest] = round(vs_winner_delta[biggest] + resid, 4)
+                    trial_d = round(-(tc_val - win_trial_credit), 4)
+                    vs_winner_delta['trial_credit'] = trial_d
+                    vs_winner_delta['net_ec'] = net_ec
+                    vs_winner_delta['net_rank_ec'] = round(net_ec + trial_d, 4)
+                candidates.append(dict(
+                    pair_id=raw_c['pair_id'], agent_id=raw_c['agent_id'],
+                    thinking=raw_c['thinking'], pool=raw_c['pool'], family=raw_c.get('family'),
+                    tier=raw_c['tier'], rank=rank, n=raw_c['n'], rated_n=raw_c.get('rated_n'),
+                    p_clean=p_clean, est_dur_s=est_dur_s, deadline_s=deadline_s,
+                    ec=ec_val, ec_base=ec_base_val, rank_ec=rank_ec_val, quota_base=quota_bases[idx],
+                    burn_credit=burn_credit, burn_reason=burn_reason, trial_credit=tc_val,
+                    loss=float(raw_c['loss']['rank_total']),
+                    is_burn=bool(raw_c.get('is_burn')), lambda_pool=raw_c.get('lambda_pool'),
+                    lambda_normal=raw_c.get('lambda_normal'),
+                    pricing_source=raw_c.get('pricing_source'),
+                    evidence_tier=_ladder_evidence_tier(raw_c['n']),
+                    delta_to_winner=delta_to_winner,
+                    near_tie=bool(rank > 1 and abs(delta_to_winner) <= 0.03),
+                    is_winner=bool(rank == 1),
+                    is_pinned=bool(pinned and raw_c['pair_id'] == pinned),
+                    is_active=bool(active_winner_pair_id is not None
+                                   and raw_c['pair_id'] == active_winner_pair_id),
+                    cell_score=cs, cell_score_intrinsic=csi,
+                    burn_score_boost=round(max(0.0, cs - csi), 1),
+                    vs_winner_delta=vs_winner_delta,
+                    ec_breakdown={key: raw_c['ec'][key] for key in _EC_BREAKDOWN_KEYS + ('trial_credit',)},
+                ))
+            grid[tid][rk] = dict(
+                tier=tid, role=rk, applicable=applicable, effective_min_tier=effective_min_tier,
+                role_floor=role_floor, pinned=pinned, active_winner_pair_id=active_winner_pair_id,
+                baseline_ec=baseline_ec, baseline_ec_base=baseline_ec_base,
+                candidates=candidates,
+                winner=candidates[0] if candidates else None,
+                runner_up=candidates[1] if len(candidates) > 1 else None,
+            )
+
+    applicable_cells = [(t['id'], rk) for t in _LADDER_TIERS for rk in role_order
+                        if grid[t['id']][rk]['applicable']]
+    raw_weights = {(tid, rk): _LADDER_CELL_WEIGHTS.get((tid, rk), 0.04)
+                   for (tid, rk) in applicable_cells}
+    total_raw_w = sum(raw_weights.values())
+    weights = {f'{tid}:{rk}': (w / total_raw_w if total_raw_w > 0 else 0.0)
+               for (tid, rk), w in raw_weights.items()}
+    for (tid, rk) in applicable_cells:
+        grid[tid][rk]['weight'] = weights[f'{tid}:{rk}']
+
+    total_cells = len(applicable_cells)
+    agent_entries = {}
+    for tid, rk in applicable_cells:
+        cell = grid[tid][rk]
+        w = weights[f'{tid}:{rk}']
+        for cand in cell['candidates']:
+            agent_entries.setdefault(cand['agent_id'], []).append((tid, rk, cand, w))
+
+    agents = []
+    for aid, entries in agent_entries.items():
+        # entries come from deduplicated per-cell candidate lists, so each unique
+        # (tier, role) cell is counted at most once per agent.
+        total_n = sum(c['n'] for _, _, c, _ in entries)
+        confidence = round(total_n / (total_n + 6.0), 4)
+        sum_w = sum(w for _, _, _, w in entries)
+        cov_intrinsic = sum(w * c['cell_score_intrinsic'] for _, _, c, w in entries)
+        spec_intrinsic = cov_intrinsic / sum_w if sum_w > 0 else 0.0
+        raw_intrinsic = 0.60 * spec_intrinsic + 0.40 * cov_intrinsic
+        intrinsic_score = _ladder_shrink(raw_intrinsic, confidence)
+
+        cov_live = sum(w * c['cell_score'] for _, _, c, w in entries)
+        spec_live = cov_live / sum_w if sum_w > 0 else 0.0
+        raw_live = 0.60 * spec_live + 0.40 * cov_live
+        live_score = _ladder_shrink(raw_live, confidence)
+
+        coverage_pct = round(100.0 * sum_w, 1)
+        specialist_score = round(spec_intrinsic, 1)
+        entry_map = {(tid, rk): (c, w) for tid, rk, c, w in entries}
+
+        pillars = []
+        for pid, comp_cells in _LADDER_PILLARS:
+            comps = [(tid, rk, entry_map[(tid, rk)][0], entry_map[(tid, rk)][1])
+                     for tid, rk in comp_cells if (tid, rk) in entry_map]
+            if not comps:
+                pillars.append(dict(
+                    id=pid, eligible=False, score=None, intrinsic_score=None, rank=None,
+                    n=0, evidence_tier='prior', is_winner=False, ec=None,
+                    delta_to_winner=None, near_tie=False, burn_credit=0.0,
+                    drill_tier=None, drill_role=None))
+                continue
+            pw = sum(w for _, _, _, w in comps)
+            p_score = round(sum(w * c['cell_score'] for _, _, c, w in comps) / pw, 1) if pw > 0 else 0.0
+            p_intr = (round(sum(w * c['cell_score_intrinsic'] for _, _, c, w in comps) / pw, 1)
+                      if pw > 0 else 0.0)
+            dtid, drk, dc, _ = max(comps, key=lambda item: (item[3], -item[2]['rank']))
+            pillars.append(dict(
+                id=pid, eligible=True, score=p_score, intrinsic_score=p_intr,
+                rank=dc['rank'], n=dc['n'], evidence_tier=dc['evidence_tier'],
+                is_winner=dc['is_winner'], ec=dc['ec'], delta_to_winner=dc['delta_to_winner'],
+                near_tie=dc['near_tie'], burn_credit=dc['burn_credit'],
+                drill_tier=dtid, drill_role=drk))
+
+        cells_summary = {}
+        for tid, rk, c, _ in entries:
+            cells_summary[f'{tid}:{rk}'] = dict(
+                tier=tid, role=rk, rank=c['rank'], score=c['cell_score'],
+                intrinsic_score=c['cell_score_intrinsic'], ec=c['ec'], ec_base=c['ec_base'],
+                burn_credit=c['burn_credit'], delta_to_winner=c['delta_to_winner'],
+                near_tie=c['near_tie'], n=c['n'], evidence_tier=c['evidence_tier'],
+                is_winner=c['is_winner'], thinking=c['thinking'])
+
+        burn_reason = next((c['burn_reason'] for _, _, c, _ in entries if c['burn_reason']), None)
+        tiers_seen = [c['tier'] for _, _, c, _ in entries if isinstance(c.get('tier'), int)]
+        agents.append(dict(
+            agent_id=aid, pool=entries[0][2]['pool'], family=entries[0][2].get('family'),
+            max_tier=max(tiers_seen) if tiers_seen else 1,
+            total_n=total_n, evidence_tier=_ladder_evidence_tier(total_n), confidence=confidence,
+            live_score=live_score, intrinsic_score=intrinsic_score,
+            burn_boost=round(max(0.0, live_score - intrinsic_score), 1),
+            specialist_score=specialist_score,
+            is_specialist=bool(coverage_pct < 55.0 and specialist_score >= 82.0),
+            coverage_pct=coverage_pct,
+            wins_count=sum(1 for _, _, c, _ in entries if c['rank'] == 1),
+            top2_count=sum(1 for _, _, c, _ in entries if c['rank'] <= 2),
+            eligible_cells=len(entries), total_cells=total_cells,
+            pillars=pillars, cells=cells_summary, burn_reason=burn_reason,
+        ))
+
+    agents.sort(key=lambda a: (-a['live_score'], -a['intrinsic_score'], -a['total_n'], a['agent_id']))
+    out = {
+        'ok': True, 'live_engine': live_engine, 'simulate_no_burn': bool(simulate_no_burn),
+        'tiers': tiers, 'roles': roles, 'grid': grid, 'agents': agents,
+        'weights': weights, 'generated_at': cur,
+    }
+    json.dumps(out, allow_nan=False)
+    return out
 
 
 def pick_quota_fallback(budget_mod, reg_mod, *, failed_agent="", failed_pool="", mode="read-only", role="", specialty=None, conv_id=None, allow_unverified_readonly=False, now=None, stateful=False, exclude_pools=None, failed_pools=None, exclude_pool=None, complexity_tier=''):
@@ -7463,6 +7778,422 @@ def run_self_tests():
             snap.update(_cf_saved_snap)
             prices['pool_billing'] = _cf_saved_billing
             persist_registry()
+
+        # Comprehensive Multi-Axis Score + 4x5 Dispatch Ladder tests (isolated fixture).
+        ladder_dir = os.path.join(td, 'ladder-selftest')
+        os.makedirs(ladder_dir, exist_ok=True)
+        l_agents_file = os.path.join(ladder_dir, 'agents.json')
+        l_registry = dict(version=1, routes={key: {'adapter': key} for key in reg.ADAPTER_CAPABILITIES},
+                          agents={}, roster_order=[])
+        l_agent_specs = [
+            ('haiku', 'claude', 'p_haiku'),
+            ('luna', 'pi', 'p_luna'),
+            ('sonnet', 'claude', 'p_sonnet'),
+            ('k3.1', 'pi', 'p_k31'),
+            ('opus', 'claude', 'p_opus'),
+            ('sol2', 'pi', 'p_sol2'),
+        ]
+        for _aid, _route, _pool in l_agent_specs:
+            l_registry['agents'][_aid] = dict(
+                route=_route, pool=_pool, model=_aid,
+                thinking_levels=['low', 'high'], default_thinking='high')
+        with open(l_agents_file, 'w', encoding='utf-8') as _stream:
+            json.dump(l_registry, _stream)
+
+        l_snap = dict(collected_at=now, pools={
+            _pool: dict(pool=_pool, state='NORMAL') for _, _, _pool in l_agent_specs})
+        l_rows = []
+        l_dur = {'scout': 22, 'fast-task': 40, 'project-coding': 110, 'review': 80, 'advisor': 55}
+        for _aid in ('sonnet', 'opus', 'sol2', 'k3.1'):
+            _proles = _defaults()['agent_profiles'][_aid]['roles']
+            for _rk, _t in _proles.items():
+                for _tier in ('L1', 'L2', 'L3', 'L4'):
+                    _floor = fleet_metrics.resolve_complexity(ROLES[_rk], role=_rk)['floor']
+                    _eff_min = max(ROLES[_rk]['min_tier'], fleet_metrics._ALLOCATION_BANDS[_tier][0])
+                    if fleet_metrics._TIER_RANK[_tier] < fleet_metrics._TIER_RANK[_floor] or _t < _eff_min:
+                        continue
+                    for _i in range(6):
+                        l_rows.append(dict(
+                            agent_id=_aid, thinking='high', role=_rk, complexity_tier=_tier,
+                            ts=now - 100 - len(l_rows), run_id='lr' + str(len(l_rows)),
+                            exit_class='ok', exit_code=0, outcome='clean', outcome_source='user',
+                            duration_s=l_dur[_rk] * (1.0 + 0.03 * _i), cost_api_eq=0.12 + 0.05 * _t))
+
+        l_base_pol = {
+            'blind_spot_review': False,
+            'auto_trial': {'enabled': False},
+            'pool_economics': {pool: {'monthly_usd': 30.0, 'monthly_cap_api_usd': 300.0}
+                               for pool in l_snap['pools']},
+        }
+        l_budget = SimpleNamespace(
+            get_snapshot=lambda **kw: copy.deepcopy(l_snap),
+            evaluate_budget=lambda s, **kw: dict(pools=copy.deepcopy(s['pools']), gate_pool=None, stale=False),
+            load_runs=lambda **kw: copy.deepcopy(l_rows),
+            load_outcomes=lambda: {},
+            load_prices=lambda: {'pool_billing': {pool: 'subscription' for pool in l_snap['pools']}},
+        )
+        l_env = {
+            'AGY_AGENTS_REGISTRY': l_agents_file,
+            'AGY_ROUTING_CONFIG': os.path.join(ladder_dir, 'routing.json'),
+            'AGY_BUDGET_DIR': os.path.join(ladder_dir, 'budget'),
+            'AGY_FLEET_CONFIG': os.path.join(ladder_dir, 'gate.json'),
+            'AGY_TAXONOMY_PROPOSALS': os.path.join(ladder_dir, 'proposals.json'),
+        }
+
+        def ladder_agent(lad, aid):
+            return next(a for a in lad['agents'] if a['agent_id'] == aid)
+
+        def raw_agent_intrinsic(lad, agent_row):
+            sw = 0.0
+            cov = 0.0
+            for key, w in lad['weights'].items():
+                entry = agent_row['cells'].get(key)
+                if entry is not None:
+                    sw += w
+                    cov += w * entry['intrinsic_score']
+            spec_i = cov / sw if sw else 0.0
+            return 0.60 * spec_i + 0.40 * cov, sw
+
+        with patch.dict(os.environ, l_env, clear=False):
+            lad = build_dispatch_ladder(l_budget, reg, policy=l_base_pol, now=now)
+            expected_ladder_keys = {'ok', 'live_engine', 'simulate_no_burn', 'tiers', 'roles',
+                                    'grid', 'agents', 'weights', 'generated_at'}
+            check('ladder: exact top-level contract, 4 tiers and 4x5 grid axes',
+                  lad['ok'] is True and set(lad) == expected_ladder_keys
+                  and lad['live_engine'] == 'expected_cost' and lad['simulate_no_burn'] is False
+                  and lad['generated_at'] == now and bool(json.dumps(lad, allow_nan=False))
+                  and lad['tiers'] == [{'id': 'L1', 'min_tier': 1}, {'id': 'L2', 'min_tier': 2},
+                                       {'id': 'L3', 'min_tier': 3}, {'id': 'L4', 'min_tier': 4}]
+                  and [r['id'] for r in lad['roles']] == list(ROLES)
+                  and all(set(r) == {'id', 'label', 'mode', 'min_tier', 'floor'} for r in lad['roles'])
+                  and set(lad['grid']) == {'L1', 'L2', 'L3', 'L4'}
+                  and all(set(lad['grid'][t]) == set(ROLES) and len(lad['grid'][t]) == 5
+                          for t in ('L1', 'L2', 'L3', 'L4')))
+
+            l4_cells = lad['grid']['L4']
+            check('ladder: L1/L2 review applicable=False and canonical cell applicability',
+                  lad['grid']['L1']['review']['applicable'] is False
+                  and lad['grid']['L2']['review']['applicable'] is False
+                  and lad['grid']['L1']['project-coding']['applicable'] is False
+                  and lad['grid']['L1']['advisor']['applicable'] is False
+                  and lad['grid']['L3']['scout']['applicable'] is False
+                  and lad['grid']['L3']['fast-task']['applicable'] is False
+                  and all(lad['grid'][t][rk]['applicable'] for t, rk in _LADDER_CELL_WEIGHTS))
+            check('ladder: L4 strictly Tier-4 only with effective_min_tier=4 and Tier-4 candidates',
+                  all(l4_cells[rk]['applicable'] and l4_cells[rk]['effective_min_tier'] == 4
+                      and l4_cells[rk]['candidates']
+                      and all(c['tier'] == 4 for c in l4_cells[rk]['candidates'])
+                      for rk in ('project-coding', 'review', 'advisor'))
+                  and all(cell['effective_min_tier'] == 4 for cell in l4_cells.values()))
+            check('ladder: canonical weights normalize over all applicable cells to 1.0',
+                  abs(sum(lad['weights'].values()) - 1.0) < 1e-9
+                  and set(lad['weights']) == {f'{t}:{r}' for t, r in _LADDER_CELL_WEIGHTS}
+                  and all(lad['weights'][f'{t}:{r}'] > 0 for t, r in _LADDER_CELL_WEIGHTS))
+
+            by_id = {a['agent_id']: a for a in lad['agents']}
+            seniors = [by_id[aid] for aid in ('sonnet', 'opus', 'sol2', 'k3.1')]
+            narrow = [by_id['haiku'], by_id['luna']]
+            check('ladder: narrow cheap Tier-1 models cannot outrank broad senior/flagship models',
+                  all(n['coverage_pct'] < 20.0 and n['max_tier'] == 1
+                      and set(n['cells']) == {'L1:scout', 'L1:fast-task'} for n in narrow)
+                  and all(s['coverage_pct'] >= 60.0 for s in seniors)
+                  and all(n['live_score'] < s['live_score'] and n['intrinsic_score'] < s['intrinsic_score']
+                          for n in narrow for s in seniors))
+
+            sort_keys = [(-a['live_score'], -a['intrinsic_score'], -a['total_n'], a['agent_id'])
+                         for a in lad['agents']]
+            pillar_ids = [p[0] for p in _LADDER_PILLARS]
+            check('ladder: agents sorted, totals/coverage/pillars/specialist flags reconcile',
+                  sort_keys == sorted(sort_keys)
+                  and all(a['total_n'] == sum(v['n'] for v in a['cells'].values())
+                          and a['eligible_cells'] == len(a['cells'])
+                          and a['total_cells'] == len(lad['weights'])
+                          and a['wins_count'] == sum(1 for v in a['cells'].values() if v['rank'] == 1)
+                          and a['top2_count'] == sum(1 for v in a['cells'].values() if v['rank'] <= 2)
+                          and a['coverage_pct'] == round(100.0 * sum(lad['weights'][k] for k in a['cells']), 1)
+                          and a['confidence'] == round(a['total_n'] / (a['total_n'] + 6.0), 4)
+                          and a['is_specialist'] == (a['coverage_pct'] < 55.0 and a['specialist_score'] >= 82.0)
+                          and a['burn_boost'] == round(max(0.0, a['live_score'] - a['intrinsic_score']), 1)
+                          and [p['id'] for p in a['pillars']] == pillar_ids
+                          and all(set(p) == {'id', 'eligible', 'score', 'intrinsic_score', 'rank', 'n',
+                                             'evidence_tier', 'is_winner', 'ec', 'delta_to_winner',
+                                             'near_tie', 'burn_credit', 'drill_tier', 'drill_role'}
+                                  for p in a['pillars'])
+                          and all(len(c) == 14 for c in a['cells'].values())
+                          for a in lad['agents']))
+
+            # Shrinkage math: n=0 shrinks speculative priors down toward anchor 68, while
+            # calibrated n=22 evidence retains far more of its raw score.
+            s_prior = _ladder_shrink(90.0, 0.0)
+            s_cal = _ladder_shrink(90.0, round(22 / 28.0, 4))
+            n0_sonnet_rows = [row for row in l_rows if row['agent_id'] != 'sonnet']
+            saved_l_rows = list(l_rows)
+            try:
+                l_rows[:] = n0_sonnet_rows
+                lad_s0 = build_dispatch_ladder(l_budget, reg, policy=l_base_pol, now=now)
+                s0_row = ladder_agent(lad_s0, 'sonnet')
+                for row in range(22):
+                    l_rows.append(dict(
+                        agent_id='sonnet', thinking='high', role='review', complexity_tier='L3',
+                        ts=now - 50 - row, run_id='cal' + str(row), exit_class='ok', exit_code=0,
+                        outcome='clean', outcome_source='user', duration_s=78.0 + row * 0.2,
+                        cost_api_eq=0.28))
+                lad_s22 = build_dispatch_ladder(l_budget, reg, policy=l_base_pol, now=now)
+                s22_row = ladder_agent(lad_s22, 'sonnet')
+            finally:
+                l_rows[:] = saved_l_rows
+            raw_s0, _ = raw_agent_intrinsic(lad_s0, s0_row)
+            check('ladder: n=0 prior shrinkage reduces speculative prior score vs n=22 calibrated evidence',
+                  s_prior == 86.7 and s_prior < 90.0 and s_cal > s_prior and s_cal < 90.0
+                  and s0_row['total_n'] == 0 and s0_row['confidence'] == 0.0 and s0_row['evidence_tier'] == 'prior'
+                  and s0_row['intrinsic_score'] == round(raw_s0 * 0.85 + 68.0 * 0.15, 1)
+                  and s22_row['total_n'] == 22 and s22_row['confidence'] == round(22 / 28.0, 4)
+                  and s22_row['evidence_tier'] == 'observed'
+                  and s22_row['intrinsic_score'] > s0_row['intrinsic_score']
+                  and s22_row['live_score'] > s0_row['live_score'])
+
+            # Dual burn pricing with expiring-surplus subscription pools.
+            l_snap['pools']['p_sonnet']['state'] = 'EXPIRING_SURPLUS'
+            l_snap['pools']['p_k31']['state'] = 'EXPIRING_SURPLUS'
+            try:
+                lad_burn = build_dispatch_ladder(l_budget, reg, policy=l_base_pol, now=now)
+            finally:
+                l_snap['pools']['p_sonnet']['state'] = 'NORMAL'
+                l_snap['pools']['p_k31']['state'] = 'NORMAL'
+            burn_cands = [
+                c for t in lad_burn['grid'].values() for cell in t.values()
+                if cell['applicable'] for c in cell['candidates']]
+            burning_disc = [c for c in burn_cands if c['burn_reason']]
+            check('ladder: dual burn pricing keeps burn_credit>=0, ec_base>=ec when burning, boost>=0',
+                  len(burning_disc) >= 3 and len(burning_disc) < len(burn_cands)
+                  and all(isinstance(c['ec'], float) and isinstance(c['ec_base'], float) for c in burn_cands)
+                  and all(c['burn_credit'] >= 0.0 and c['burn_score_boost'] >= 0.0
+                          and c['burn_credit'] == round(max(0.0, c['ec_base'] - c['ec']), 4)
+                          for c in burn_cands)
+                  and all(c['ec_base'] >= c['ec'] and c['burn_credit'] > 0.0
+                          and isinstance(c['burn_reason'], str) for c in burning_disc)
+                  and all(a['burn_boost'] >= 0.0 for a in lad_burn['agents'])
+                  and ladder_agent(lad_burn, 'sonnet')['burn_reason'] == 'expiring_surplus')
+
+            lad_sim = build_dispatch_ladder(l_budget, reg, policy=l_base_pol, simulate_no_burn=True, now=now)
+            sim_cands = [c for t in lad_sim['grid'].values() for cell in t.values()
+                         for c in cell['candidates']]
+            check('ladder: simulate_no_burn=True zeroes burn credit and equals intrinsic pricing',
+                  lad_sim['simulate_no_burn'] is True
+                  and all(c['burn_credit'] == 0.0 and c['burn_score_boost'] == 0.0
+                          and c['ec'] == c['ec_base'] and c['burn_reason'] is None for c in sim_cands))
+
+            # Runner-up vs_winner_delta reconciliation on real scores (trial disabled).
+            multi_cells = [cell for t in lad['grid'].values() for cell in t.values()
+                           if cell['applicable'] and cell['runner_up'] is not None]
+            six = ('quota', 'cash', 'wait', 'timeout', 'rework', 'takeover')
+            five = ('cash', 'wait', 'timeout', 'rework', 'takeover')
+            vws = [c['vs_winner_delta'] for cell in multi_cells for c in cell['candidates'][1:]]
+            check('ladder: runner-up vs_winner_delta reconciles cleanly with breakdowns and net_ec',
+                  len(multi_cells) >= 5 and len(vws) > 0
+                  and all(cell['winner'] is cell['candidates'][0]
+                          and cell['runner_up'] is cell['candidates'][1]
+                          and cell['winner']['delta_to_winner'] == 0.0
+                          and cell['winner']['vs_winner_delta'] is None for cell in multi_cells)
+                  and all(set(vd) == {'quota', 'cash', 'wait', 'timeout', 'rework', 'takeover',
+                                      'burn_credit', 'trial_credit', 'net_ec', 'net_rank_ec'} for vd in vws)
+                  and all(abs(vd['quota'] - round(c['quota_base'] - cell['winner']['quota_base'], 4)) <= 0.0004
+                          and vd['net_ec'] == c['delta_to_winner']
+                          and vd['net_ec'] == round(c['ec'] - cell['winner']['ec'], 4)
+                          and abs(vd['net_rank_ec'] - round(c['rank_ec'] - cell['winner']['rank_ec'], 4)) <= 0.0002
+                          and abs(vd['burn_credit'] - round(-(c['burn_credit'] - cell['winner']['burn_credit']), 4)) <= 0.0004
+                          and abs(vd['trial_credit'] - round(-(c['trial_credit'] - cell['winner']['trial_credit']), 4)) <= 0.00001
+                          and all(abs(vd[k] - round(c['ec_breakdown'][k] - cell['winner']['ec_breakdown'][k], 4)) <= 0.0004
+                                  for k in five)
+                          and abs(sum(vd[k] for k in six + ('burn_credit',)) - vd['net_ec']) <= 0.00001
+                          and abs(vd['net_rank_ec'] - (vd['net_ec'] + vd['trial_credit'])) <= 0.00001
+                          and c['near_tie'] == (c['rank'] > 1 and abs(c['delta_to_winner']) <= 0.03)
+                          for cell in multi_cells for c in cell['candidates'][1:]
+                          for vd in [c['vs_winner_delta']]))
+
+            orig_eval_routing = evaluate_routing
+
+            def make_nudge_eval(delta, engine='ec'):
+                def _wrapped(*args, **kw):
+                    res = orig_eval_routing(*args, **kw)
+                    if kw.get('complexity_tier') == 'L2':
+                        role_obj = res['roles']['project-coding']
+                        ranked = role_obj[engine]['ranked']
+                        by_pair = {c['pair_id']: c for c in role_obj['candidates']}
+                        w_pid = ranked[0]
+                        w_c = by_pair[w_pid]
+                        second_pid = next((pid for pid in ranked[1:]
+                                           if by_pair[pid]['agent_id'] != w_c['agent_id']), None)
+                        if second_pid is not None:
+                            ranked.remove(second_pid)
+                            ranked.insert(1, second_pid)
+                            c2 = by_pair[second_pid]
+                            new_ec = w_c['ec']['unsubsidized_total'] + delta
+                            c2['ec']['unsubsidized_total'] = new_ec
+                            c2['ec']['rank_total'] = new_ec - c2['ec']['trial_credit']
+                            c2['ec']['total'] = max(0.01, c2['ec']['rank_total'])
+                    return res
+                return _wrapped
+
+            nt_results = []
+            for _offset in (0.03, 0.0301, -0.02):
+                with patch.dict(globals(), {'evaluate_routing': make_nudge_eval(_offset)}):
+                    _lad_nt = build_dispatch_ladder(l_budget, reg, policy=l_base_pol, now=now)
+                nt_results.append(_lad_nt['grid']['L2']['project-coding']['candidates'][1])
+            check('ladder: near_tie uses abs(delta_to_winner) <= 0.03 boundary',
+                  nt_results[0]['rank'] == 2 and nt_results[0]['delta_to_winner'] == 0.03
+                  and nt_results[0]['near_tie'] is True and nt_results[0]['is_winner'] is False
+                  and nt_results[0]['vs_winner_delta']['net_ec'] == 0.03
+                  and nt_results[1]['delta_to_winner'] == 0.0301 and nt_results[1]['near_tie'] is False
+                  and nt_results[2]['delta_to_winner'] == -0.02 and nt_results[2]['near_tie'] is True)
+
+            # Regression P2 #1: negative EC delta (-0.20) under expected_loss -> near_tie False.
+            loss_pol = _merge(l_base_pol, {'live_engine': 'expected_loss'})
+            with patch.dict(globals(), {'evaluate_routing': make_nudge_eval(-0.20, engine='loss')}):
+                lad_loss_neg = build_dispatch_ladder(l_budget, reg, policy=loss_pol, now=now)
+            neg_cand = lad_loss_neg['grid']['L2']['project-coding']['candidates'][1]
+            check('ladder: negative EC delta (-0.20) under expected_loss ranking is not a near_tie',
+                  lad_loss_neg['live_engine'] == 'expected_loss'
+                  and neg_cand['rank'] == 2 and neg_cand['delta_to_winner'] == -0.20
+                  and neg_cand['near_tie'] is False)
+
+            # Regression P1 #1: burst-guarded pool (lambda=1.8) never inverts ec_base < ec.
+            l_snap['pools']['p_sonnet'].update(burst_guarded=True, window_5h_rem_pct=30.0)
+            l_snap['pools']['p_k31'].update(burst_guarded=True, window_5h_rem_pct=30.0)
+            try:
+                lad_burst = build_dispatch_ladder(l_budget, reg, policy=l_base_pol, now=now)
+                lad_burst_sim = build_dispatch_ladder(l_budget, reg, policy=l_base_pol,
+                                                      simulate_no_burn=True, now=now)
+            finally:
+                l_snap['pools']['p_sonnet'].pop('burst_guarded', None)
+                l_snap['pools']['p_sonnet'].pop('window_5h_rem_pct', None)
+                l_snap['pools']['p_k31'].pop('burst_guarded', None)
+                l_snap['pools']['p_k31'].pop('window_5h_rem_pct', None)
+            burst_cands = [c for t in lad_burst['grid'].values() for cell in t.values()
+                           for c in cell['candidates'] if c['pool'] in ('p_sonnet', 'p_k31')
+                           and cell['role'] != 'review']
+            all_burst_cands = [c for t in lad_burst['grid'].values() for cell in t.values()
+                               for c in cell['candidates']]
+            burst_sim_cands = [c for t in lad_burst_sim['grid'].values() for cell in t.values()
+                               for c in cell['candidates']]
+            check('ladder: burst-guarded pool (lambda=1.8) keeps ec_base >= ec and zero burn_credit',
+                  len(burst_cands) > 0
+                  and all(c['lambda_pool'] == 1.8 and c['lambda_normal'] == 1.8 for c in burst_cands)
+                  and all(c['ec_base'] >= c['ec'] and c['ec_base'] == c['ec']
+                          and c['burn_credit'] == 0.0 and c['burn_score_boost'] == 0.0
+                          for c in burst_cands)
+                  and all(c['ec_base'] >= c['ec'] and c['burn_credit'] >= 0.0 for c in all_burst_cands)
+                  and all(c['ec_base'] == c['ec'] and c['burn_credit'] == 0.0 for c in burst_sim_cands))
+
+            # Regression P1 #2: asymmetric burn + auto_trial credit reconcile without double-count.
+            asym_pol = _merge(l_base_pol, {
+                'auto_trial': {'enabled': True, 'roles': ['project-coding', 'scout', 'fast-task'],
+                               'max_n': 50, 'bonus_usd': 0.35, 'bonus_loss': 5.0,
+                               'exclude_agents': ['opus', 'sol2']},
+            })
+            l_snap['pools']['p_sonnet']['state'] = 'EXPIRING_SURPLUS'
+            try:
+                lad_asym = build_dispatch_ladder(l_budget, reg, policy=asym_pol, now=now)
+            finally:
+                l_snap['pools']['p_sonnet']['state'] = 'NORMAL'
+            asym_cells = [cell for t in lad_asym['grid'].values() for cell in t.values()
+                          if cell['applicable'] and cell['candidates']]
+            asym_pairs = [(cell, c) for cell in asym_cells for c in cell['candidates'][1:]]
+            burn_adv_pairs = [(cell, c) for cell, c in asym_pairs
+                              if cell['winner']['burn_credit'] > c['burn_credit']]
+            trial_adv_pairs = [(cell, c) for cell, c in asym_pairs
+                               if cell['winner']['trial_credit'] > c['trial_credit']]
+            trial_cand_pairs = [(cell, c) for cell, c in asym_pairs if c['trial_credit'] > 0]
+            check('ladder: asymmetric burn + auto_trial credits reconcile to net_ec and net_rank_ec cleanly',
+                  len(asym_pairs) > 0 and len(burn_adv_pairs) > 0 and len(trial_cand_pairs) > 0
+                  and all(abs(vd['quota'] - round(c['quota_base'] - cell['winner']['quota_base'], 4)) <= 0.0004
+                          and abs(vd['burn_credit'] - round(-(c['burn_credit'] - cell['winner']['burn_credit']), 4)) <= 0.0004
+                          and abs(vd['trial_credit'] - round(-(c['trial_credit'] - cell['winner']['trial_credit']), 4)) <= 0.00001
+                          and vd['net_ec'] == round(c['ec'] - cell['winner']['ec'], 4)
+                          and abs(vd['net_rank_ec'] - round(c['rank_ec'] - cell['winner']['rank_ec'], 4)) <= 0.0002
+                          and abs(sum(vd[k] for k in six + ('burn_credit',)) - vd['net_ec']) <= 0.00001
+                          and abs(vd['net_rank_ec'] - (vd['net_ec'] + vd['trial_credit'])) <= 0.00001
+                          for cell, c in asym_pairs for vd in [c['vs_winner_delta']])
+                  and all(vd['burn_credit'] > 0 for _, c in burn_adv_pairs for vd in [c['vs_winner_delta']])
+                  and all(vd['trial_credit'] > 0 for _, c in trial_adv_pairs for vd in [c['vs_winner_delta']])
+                  # Pre-burn quota delta excludes live burn discount (no double-subtract).
+                  and any(abs(vd['quota'] - round(c['ec_breakdown']['quota'] - cell['winner']['ec_breakdown']['quota'], 4)) > 0.01
+                          for cell, c in asym_pairs for vd in [c['vs_winner_delta']] if c['burn_credit'] > 0 or cell['winner']['burn_credit'] > 0))
+
+            # Variant deduplication: never pool n across thinking variants of one agent.
+            saved_l_rows = list(l_rows)
+            try:
+                for _i in range(16):
+                    l_rows.append(dict(
+                        agent_id='haiku', thinking='low', role='scout', complexity_tier='L1',
+                        ts=now - 300 - _i, run_id='hl' + str(_i), exit_class='ok', exit_code=0,
+                        outcome='clean', outcome_source='user', duration_s=18.0, cost_api_eq=0.04))
+                l_rows.append(dict(
+                    agent_id='haiku', thinking='high', role='scout', complexity_tier='L1',
+                    ts=now - 10, run_id='hh0', exit_class='ok', exit_code=0,
+                    outcome='clean', outcome_source='user', duration_s=95.0, cost_api_eq=0.6))
+                lad_var = build_dispatch_ladder(l_budget, reg, policy=l_base_pol, now=now)
+                raw_l1 = orig_eval_routing(l_budget, reg, policy=l_base_pol, complexity_tier='L1', now=now)
+            finally:
+                l_rows[:] = saved_l_rows
+            raw_l1_by_pair = {c['pair_id']: c for c in raw_l1['roles']['scout']['candidates']}
+            h_entries = [c for c in lad_var['grid']['L1']['scout']['candidates']
+                         if c['agent_id'] == 'haiku']
+            h_agent = ladder_agent(lad_var, 'haiku')
+            check('ladder: dedups to best variant per agent keeping exact own n/p_clean/duration (no pooling)',
+                  len(h_entries) == 1
+                  and h_entries[0]['thinking'] in ('low', 'high')
+                  and h_entries[0]['n'] == (16 if h_entries[0]['thinking'] == 'low' else 1)
+                  and h_entries[0]['n'] in (1, 16)
+                  and h_entries[0]['pair_id'] == 'haiku:' + h_entries[0]['thinking']
+                  and h_entries[0]['p_clean'] == raw_l1_by_pair[h_entries[0]['pair_id']]['p_clean']
+                  and h_entries[0]['est_dur_s'] == raw_l1_by_pair[h_entries[0]['pair_id']]['est_dur_s']
+                  and h_agent['cells']['L1:scout']['n'] == h_entries[0]['n']
+                  and h_agent['total_n'] == sum(v['n'] for v in h_agent['cells'].values()))
+
+            # Manual pin: is_active tracks active dispatch winner separately from rank-1 is_winner.
+            pin_pair = lad['grid']['L2']['project-coding']['runner_up']['pair_id']
+            pin_pol = _merge(l_base_pol, {'mode': 'manual',
+                                          'role_overrides': {'project-coding': {'pin': pin_pair}}})
+            lad_pin = build_dispatch_ladder(l_budget, reg, policy=pin_pol, now=now)
+            pc_pin_cell = lad_pin['grid']['L2']['project-coding']
+            pc_pin_cand = next(c for c in pc_pin_cell['candidates'] if c['pair_id'] == pin_pair)
+            check('ladder: pinned, is_pinned and is_active reflect pin separately from rank-1 winner',
+                  pc_pin_cell['pinned'] == pin_pair and pc_pin_cell['active_winner_pair_id'] == pin_pair
+                  and pc_pin_cand['is_pinned'] is True and pc_pin_cand['is_active'] is True
+                  and pc_pin_cand['is_winner'] is False and pc_pin_cand['rank'] > 1
+                  and pc_pin_cell['winner']['is_winner'] is True
+                  and pc_pin_cell['winner']['is_active'] is False
+                  and all((c['is_pinned'] == (c['pair_id'] == pin_pair))
+                          for c in pc_pin_cell['candidates']))
+
+            # Custom role default weight 0.04 normalization and expected_loss engine order.
+            l_custom_pol = _merge(l_base_pol, {
+                'live_engine': 'expected_loss',
+                'custom_roles': {'data-audit': {
+                    'label': 'Data Audit', 'mode': 'read-only', 'min_tier': 2,
+                    'deadline_s': 150, 'inherit_from': 'review'}},
+            })
+            lad_cust = build_dispatch_ladder(l_budget, reg, policy=l_custom_pol, now=now)
+            raw_loss_l1 = orig_eval_routing(l_budget, reg, policy=l_custom_pol,
+                                            complexity_tier='L1', now=now)
+            expected_loss_agents = []
+            for _pid in raw_loss_l1['roles']['scout']['loss']['ranked']:
+                _aid = _pid.split(':', 1)[0]
+                if _aid not in expected_loss_agents:
+                    expected_loss_agents.append(_aid)
+            got_loss_agents = [c['agent_id'] for c in lad_cust['grid']['L1']['scout']['candidates']]
+            check('ladder: custom roles get default weight 0.04 normalized and active loss rank orders cells',
+                  [r['id'] for r in lad_cust['roles']][-1] == 'data-audit'
+                  and lad_cust['roles'][-1]['floor'] == 'L2'
+                  and lad_cust['live_engine'] == 'expected_loss'
+                  and lad_cust['grid']['L1']['data-audit']['applicable'] is False
+                  and lad_cust['grid']['L2']['data-audit']['applicable'] is True
+                  and 'L2:data-audit' in lad_cust['weights'] and 'L1:data-audit' not in lad_cust['weights']
+                  and abs(sum(lad_cust['weights'].values()) - 1.0) < 1e-9
+                  and all(a['coverage_pct'] == round(100.0 * sum(lad_cust['weights'][k] for k in a['cells']), 1)
+                          for a in lad_cust['agents'])
+                  and got_loss_agents == expected_loss_agents)
 
         check('all routing self-tests make zero network/subprocess calls', all(not guard.called for guard in guards))
     for name, ok in tests:

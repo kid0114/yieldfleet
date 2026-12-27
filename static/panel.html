@@ -587,7 +587,12 @@
             </table>
           </div>
 
-          <div class="rt-viz-box" id="rtVizBox">
+          <div class="rt-viz-box" id="rtVizBox" data-rt-view="comprehensive">
+            <div class="hm-seg rt-view-mode" id="rtViewModeSeg" role="group" aria-label="Routing visualization" data-i18n-aria="Routing visualization">
+              <button type="button" data-view="comprehensive" class="on" aria-pressed="true" data-i18n="Overall Score">Overall Score</button>
+              <button type="button" data-view="ladder" aria-pressed="false" data-i18n="Dispatch Ladder">Dispatch Ladder</button>
+              <button type="button" data-view="detail" aria-pressed="false" data-i18n="EC Breakdown">EC Breakdown</button>
+            </div>
             <div class="rt-viz-head">
               <div class="rt-viz-title-col">
                 <div class="rt-viz-title" id="rtVizTitle" data-i18n="Select a role">Select a role</div>
@@ -626,6 +631,12 @@
                 <button type="button" class="btn sm" id="rtAllVarBtn" aria-pressed="false" data-i18n="Best / agent">Best / agent</button>
               </div>
             </div>
+            <section id="rtLadderBox" class="rt-ladder-box" aria-label="Routing rankings" data-i18n-aria="Routing rankings">
+              <div id="rtLadderStatus" class="rt-ladder-status" role="status" aria-live="polite"></div>
+              <div id="rtLadderControls" class="rt-ladder-controls"></div>
+              <div id="rtLadderContent"></div>
+              <section id="rtLadderDetail" class="rt-ladder-detail" tabindex="-1" hidden></section>
+            </section>
             <div class="rt-insp-banner" id="rtInspBanner"></div>
             <div class="rt-diff-banner" id="rtDiffBanner"></div>
             <div class="rt-legend" id="rtLegend"></div>

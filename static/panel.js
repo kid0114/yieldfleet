@@ -6,6 +6,14 @@
   const I18N = { zh: {
     "agy-fleet · Local control panel": "agy-fleet · 本地控制台",
     "Local control panel": "本地控制台", "Fleet sections": "控制台分区",
+    "Overall Score": "综合评分", "Comprehensive Score": "综合评分", "Dispatch Ladder": "阶梯网格", "EC Breakdown": "明细拆解",
+    "Routing visualization": "路由可视化", "Routing rankings": "路由评分排名",
+    "Observed (n≥1)": "仅实测", "Live (+Burn)": "实时含临期", "Intrinsic": "纯实力原分",
+    "Spotlight agent": "聚光灯", "Clear spotlight": "清除聚光灯", "Near tie": "几乎打平",
+    "Loading dispatch ladder…": "正在加载调度阶梯…", "Retry ladder": "重试阶梯",
+    "Why #2 lost to #1": "第二名为何不敌第一名", "Quota / Cash (pre-burn)": "配额 / 现金（抵扣前）", "Trial Credit": "试用抵扣",
+    "Wait / Timeout": "等待 / 超时", "Quality / Rework": "质量 / 返工", "Burn Credit": "临期抵扣", "Net EC": "净期望成本",
+    "Fast": "L1 轻量", "L2 Code": "L2 工程", "L3 Code": "L3 工程", "Review": "L3 审查", "L4 Top": "L4 旗舰",
     "Budget": "配额", "Control": "控制", "Agents": "代理", "Workers": "工作进程", "Runs": "运行记录", " & Ledger": "与记录",
     "Loading...": "加载中…", "Loading…": "加载中…", "Phone": "手机", "Phone ({count})": "手机 ({count})",
     "Guide": "指南", "Open in-UI guide": "打开内置指南", "Search guide…": "搜索指南…", "Close": "关闭",
@@ -1893,6 +1901,7 @@
       data: null, liveTwStatus: null, liveTwRules: [], error: "", loading: false, saving: false, seq: 0, started: false,
       lastAttempt: 0, selectedRole: null, preview: "expected_cost",
       simulateNoBurn: false, showAllVariants: false, draft: null, dirty: false,
+      ladder: { data: null, loading: false, error: "", seq: 0, viewMode: "comprehensive", observedOnly: false, scoreBasis: "live", spotlightAgent: "", selectedCell: null },
       // Control-only complexity slice (all | L1..L4); never shared with state.insights.complexityTier.
       // `data` always stays the pooled payload (Insights/Workers read it); the L1..L4 slice lives in
       // `tierData`, paired by identity with the pooled `data` object it was fetched alongside (`tierBase`).
@@ -4328,6 +4337,11 @@
     state.routing.dirty = true;
     // Invalidate in-flight requests and cached tier slice immediately (even when debounced).
     ++state.routing.seq;
+    ++state.routing.ladder.seq;
+    state.routing.ladder.loading = true;
+    state.routing.ladder.error = "";
+    state.routing.ladder.data = null;
+    if (state.routing.ladder.viewMode !== "detail") renderRoutingLadder();
     state.routing.loading = false;
     invalidateRoutingTierSlice();
     syncRoutingDirtyUI();
@@ -4464,6 +4478,7 @@
   async function previewRoutingDraft() {
     const rt = state.routing;
     if (!rt.draft) return;
+    void fetchRoutingLadder();
     const seq = ++rt.seq;
     const tier = routingTierActive() ? rt.complexityTier : "";
     rt.loading = true;
@@ -6727,8 +6742,321 @@
     }
   }
 
+  // Ladder requests deliberately own their sequence and errors: a missing/newer endpoint
+  // must never disable the existing EC/Loss preview or mutate a policy draft.
+  async function fetchRoutingLadder({ silent = false } = {}) {
+    const rt = state.routing;
+    const ld = rt.ladder;
+    const seq = ++ld.seq;
+    // Polls retain the mounted snapshot (including focus, expanded tiers and scroll).
+    // Interactive policy/simulation changes still invalidate their previous ranking.
+    const keepSnapshot = silent && Boolean(ld.data);
+    ld.loading = true;
+    if (!keepSnapshot) { ld.data = null; ld.error = ""; }
+    if (!keepSnapshot && ld.viewMode !== "detail") renderRoutingLadder();
+    try {
+      const draftPreview = Boolean(rt.dirty && rt.draft);
+      const data = await api(draftPreview ? "/api/routing/ladder" : `/api/routing/ladder?simulate_no_burn=${rt.simulateNoBurn ? 1 : 0}`, draftPreview
+        ? { method: "POST", body: JSON.stringify({ policy: rt.draft, simulate_no_burn: Boolean(rt.simulateNoBurn) }) }
+        : {});
+      if (seq !== ld.seq) return;
+      if (!data?.ok || !Array.isArray(data.agents) || !Array.isArray(data.roles) || !data.grid) throw new Error(tr("Invalid ladder response", "阶梯响应格式无效"));
+      ld.data = data;
+      ld.error = "";
+      if (ld.spotlightAgent && !data.agents.some(a => a.agent_id === ld.spotlightAgent)) ld.spotlightAgent = "";
+    } catch (error) {
+      if (seq !== ld.seq) return;
+      ld.error = error.message || tr("Request failed", "请求失败");
+    } finally {
+      if (seq === ld.seq) {
+        ld.loading = false;
+        if (ld.viewMode !== "detail") {
+          const scroll = keepSnapshot ? { left: window.scrollX, top: window.scrollY } : null;
+          renderRoutingLadder();
+          if (scroll) window.scrollTo({ ...scroll, behavior: "instant" });
+        }
+      }
+    }
+  }
+
+  function syncRoutingViewMode() {
+    const mode = state.routing.ladder.viewMode;
+    const box = $("rtVizBox");
+    if (box) box.dataset.rtView = mode;
+    $("rtViewModeSeg")?.querySelectorAll("button[data-view]").forEach(btn => {
+      const active = btn.dataset.view === mode;
+      btn.classList.toggle("on", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+    if ($("rtLadderBox")) $("rtLadderBox").hidden = mode === "detail";
+  }
+
+  const RT_PILLARS = [
+    ["fast", "Fast", "L1 轻量"], ["code_l2", "L2 Code", "L2 工程"],
+    ["code_l3", "L3 Code", "L3 工程"], ["review", "Review", "L3 审查"], ["frontier_l4", "L4 Top", "L4 旗舰"],
+  ];
+  const ladderScore = value => finite(value) ? Math.max(0, Math.min(100, value)) : null;
+  const ladderScoreText = value => finite(value) ? value.toFixed(1) : "—";
+  const ladderSignedMoney = value => finite(value) ? `${value > 0 ? "+" : value < 0 ? "−" : ""}${fmtMoney(Math.abs(value))}` : "—";
+  const ladderRoleLabel = role => roleLabel({ ...role, role: role?.id });
+
+  function ladderEvidenceHtml(n, tier, compact = false) {
+    const count = finite(n) ? Math.max(0, n) : 0;
+    const prior = count === 0;
+    const sparse = !prior && tier === "sparse";
+    const symbol = prior ? "◌" : sparse ? "◐" : "●";
+    const label = prior ? tr("Prior", "先验") : tr(`${sparse ? "Sparse" : "Observed"} · n=${count}`, `${sparse ? "稀疏实测" : "实测"} · n=${count}`);
+    return `<span class="rt-evidence${prior ? " is-prior" : ""}" title="${esc(label)}"${compact ? ` aria-label="${esc(label)}"` : ""}>${symbol}${compact ? "" : prior ? ` ${esc(tr("Prior", "先验"))}` : ` n=${esc(count)}`}</span>`;
+  }
+
+  function ladderPriceHtml(c) {
+    if (!c) return "—";
+    const burn = finite(c.burn_credit) && c.burn_credit > 0.01;
+    return `<span class="rt-ladder-price tabular">${burn && finite(c.ec_base) ? `<del>${esc(fmtMoney(c.ec_base))}</del> ` : ""}<strong>${esc(finite(c.ec) ? fmtMoney(c.ec) : "—")}</strong>${burn ? ` <span class="rt-burn-tag" title="${esc(c.burn_reason || tr("Expiring-surplus credit", "临期剩余额度抵扣"))}">🔥</span>` : ""}</span>`;
+  }
+
+  function ladderSpotlightPill() {
+    const aid = state.routing.ladder.spotlightAgent;
+    return aid ? `<button type="button" class="rt-ladder-pill rt-spot-clear" data-ladder-clear title="${esc(t("Clear spotlight"))}">◎ <span class="mono">${esc(aid)}</span> × <span class="sr-only">${esc(t("Clear spotlight"))}</span></button>` : "";
+  }
+
+  function renderComprehensiveCards(data) {
+    const ld = state.routing.ladder;
+    const intrinsic = ld.scoreBasis === "intrinsic";
+    const scoreOf = a => ladderScore(intrinsic ? a.intrinsic_score : a.live_score);
+    const agents = data.agents.filter(a => !ld.observedOnly || a.total_n >= 1).slice()
+      .sort((a, b) => (scoreOf(b) ?? -1) - (scoreOf(a) ?? -1) || String(a.agent_id).localeCompare(String(b.agent_id)));
+    return `<div class="rt-comp-list">${agents.length ? agents.map((a, idx) => {
+      const score = scoreOf(a);
+      const boost = !intrinsic && finite(a.burn_boost) && a.burn_boost > 0;
+      const spotlight = a.agent_id === ld.spotlightAgent;
+      const pillars = RT_PILLARS.map(([id, en, zh]) => {
+        const p = (a.pillars || []).find(item => item.id === id);
+        const val = p?.eligible ? ladderScore(intrinsic ? p.intrinsic_score : p.score) : null;
+        const enabled = p?.eligible && p.drill_tier && p.drill_role;
+        const tip = enabled ? tr(`${en}: open ${p.drill_tier} · ${p.drill_role} ranking and winner delta`, `${zh}：查看 ${p.drill_tier} · ${p.drill_role} 排名与差价拆解`) : tr("Not eligible", "不符合条件");
+        return `<button type="button" class="rt-pillar rt-pillar-${id}${p?.eligible ? "" : " is-ineligible"}"${enabled ? ` data-ladder-tier="${esc(p.drill_tier)}" data-ladder-role="${esc(p.drill_role)}"` : " disabled"} title="${esc(tip)}" aria-label="${esc(tip)}">
+          <span class="rt-pillar-label">${esc(tr(en, zh))}</span>
+          <span class="rt-pillar-chart" aria-hidden="true"><span style="height:${val ?? 0}%"></span></span>
+          <span class="rt-pillar-bottom"><strong>${val == null ? "—" : Math.round(val)}</strong>${p?.eligible && finite(p.rank) ? `<span class="rt-pillar-rank${p.is_winner ? " is-winner" : ""}">${p.is_winner ? "★" : ""}#${esc(p.rank)}</span>` : ""}</span>
+          <span class="rt-pillar-signal">${p?.eligible ? `${!intrinsic && p.burn_credit > 0.01 ? "🔥 " : ""}${p.near_tie ? `<span title="${esc(t("Near tie"))}">≈</span>` : ""}${ladderEvidenceHtml(p.n, p.evidence_tier, true)}` : "—"}</span>
+        </button>`;
+      }).join("");
+      return `<article class="rt-comp-card${spotlight ? " is-spotlight" : ""}" data-ladder-card="${esc(a.agent_id)}">
+        <div class="rt-comp-head"><span class="rt-comp-rank">#${idx + 1}</span><button type="button" class="rt-agent-link mono" data-ladder-spotlight="${esc(a.agent_id)}" aria-pressed="${spotlight}">${esc(a.agent_id)}</button>
+          <span class="rt-comp-score ${score >= 85 ? "is-excellent" : score >= 75 ? "is-strong" : ""}" title="${esc(t("Comprehensive Score"))}">${esc(ladderScoreText(score))}<small>/100</small></span>
+        </div>
+        <div class="rt-comp-badges">${ladderEvidenceHtml(a.total_n, a.evidence_tier)}${boost ? `<span class="rt-ladder-pill rt-burn-tag" title="${esc(`${a.burn_reason || tr("Expiring surplus", "临期剩余额度")} · ${ladderScoreText(a.intrinsic_score)} → ${ladderScoreText(a.live_score)}`)}">🔥 +${esc(a.burn_boost.toFixed(1))}</span>` : ""}${a.is_specialist ? `<span class="rt-ladder-pill rt-specialist">${esc(tr(`Specialist ${Math.round(a.specialist_score || 0)}`, `专精 ${Math.round(a.specialist_score || 0)}`))}</span>` : ""}<span class="rt-wins">${esc(tr(`★ ${a.wins_count || 0} #1 · ${a.top2_count || 0} top-2`, `★ ${a.wins_count || 0} 项第一 · ${a.top2_count || 0} 项前二`))}</span></div>
+        <div class="rt-pillars">${pillars}</div>
+        <div class="rt-comp-foot">${esc(tr(`Coverage ${Math.round(a.coverage_pct || 0)}% · ${a.eligible_cells || 0}/${a.total_cells || 0} cells`, `覆盖率 ${Math.round(a.coverage_pct || 0)}% · ${a.eligible_cells || 0}/${a.total_cells || 0} 个单元`))}${spotlight ? `<span>◎ ${esc(t("Spotlight agent"))}</span>` : ""}</div>
+      </article>`;
+    }).join("") : `<div class="empty-state">${esc(tr("No models match this evidence filter.", "暂无符合此实测筛选条件的模型。"))}</div>`}</div>`;
+  }
+
+  function ladderCandidateRow(c, position, winner = false) {
+    if (!c) return `<div class="rt-grid-candidate">—</div>`;
+    const ld = state.routing.ladder;
+    const spot = c.agent_id === ld.spotlightAgent;
+    return `<div class="rt-grid-candidate${spot ? " is-spotlight" : ""}"><span class="rt-grid-medal" aria-hidden="true">${winner ? "♛" : position === 2 ? "②" : `#${position}`}</span><button type="button" class="rt-agent-link mono" data-ladder-spotlight="${esc(c.agent_id)}" aria-pressed="${spot}">${esc(c.agent_id)}</button>${ladderEvidenceHtml(c.n, c.evidence_tier, true)}
+      <span class="rt-grid-candidate-cost">${winner ? ladderPriceHtml(c) : esc(ladderSignedMoney(c.delta_to_winner))}</span>${!winner && c.near_tie ? `<span class="rt-near-tie">${esc(t("Near tie"))}</span>` : ""}</div>`;
+  }
+
+  function ladderCellHtml(data, tier, role) {
+    const cell = data.grid[tier]?.[role.id];
+    const label = ladderRoleLabel(role);
+    if (!cell?.applicable) return `<article class="rt-grid-cell is-unavailable"><div class="rt-grid-mobile-role">${esc(label)}</div><span>—</span><small>${esc(tr(`Floor ${cell?.role_floor || role.floor || "—"}`, `底线 ${cell?.role_floor || role.floor || "—"}`))}</small></article>`;
+    const ld = state.routing.ladder;
+    const selected = ld.selectedCell?.tier === tier && ld.selectedCell?.role === role.id;
+    const spotlight = (cell.candidates || []).find(c => c.agent_id === ld.spotlightAgent && c.rank >= 3);
+    return `<article class="rt-grid-cell${selected ? " is-selected" : ""}" data-ladder-cell-tier="${esc(tier)}" data-ladder-cell-role="${esc(role.id)}"><button type="button" class="rt-cell-open" data-ladder-tier="${esc(tier)}" data-ladder-role="${esc(role.id)}" aria-expanded="${selected}" aria-controls="rtLadderDetail" title="${esc(tr(`Open ${tier} · ${label} candidate ranking`, `查看 ${tier} · ${label} 候选排名`))}"><span>${esc(label)}</span><span>${esc(tier)} ↗</span></button>
+      ${ladderCandidateRow(cell.winner, 1, true)}${ladderCandidateRow(cell.runner_up, 2)}${spotlight ? ladderCandidateRow(spotlight, spotlight.rank) : ""}
+      ${cell.pinned ? `<span class="rt-ladder-pin">${esc(tr(`Pinned: ${cell.pinned}`, `已固定：${cell.pinned}`))}</span>` : ""}</article>`;
+  }
+
+  function ladderFootprint(data, tier, chips = false) {
+    const aid = state.routing.ladder.spotlightAgent;
+    if (!aid) return "";
+    const bits = data.roles.flatMap(role => {
+      const cell = data.grid[tier]?.[role.id];
+      if (cell?.applicable !== true) return [];
+      const c = (cell.candidates || []).find(item => item.agent_id === aid);
+      const shortLabels = { scout: tr("Scout", "侦察"), "fast-task": tr("Fast", "轻量"), "project-coding": tr("Code", "工程"), review: tr("Review", "审查"), advisor: tr("Advisor", "顾问") };
+      return c ? [`${c.rank === 1 ? "♛" : c.rank === 2 ? "②" : `#${c.rank}`} ${shortLabels[role.id] || ladderRoleLabel(role)}`] : [];
+    });
+    if (chips) return bits.map(bit => `<span class="rt-grid-footprint-chip" title="${esc(bit)}">${esc(bit)}</span>`).join("") || esc(tr("No eligible cells", "无可派单元"));
+    return bits.join(" · ") || tr("No eligible cells", "无可派单元");
+  }
+
+  function renderDispatchGrid(data) {
+    const ld = state.routing.ladder;
+    const tiers = ["L1", "L2", "L3", "L4"];
+    const cols = Math.max(1, data.roles.length);
+    const desktop = `<div class="rt-grid-matrix" style="--rt-role-count:${cols}"><div class="rt-grid-corner">${esc(tr("Tier / Role", "等级 / 职能"))}</div>${data.roles.map(r => `<div class="rt-grid-colhead">${esc(ladderRoleLabel(r))}</div>`).join("")}${tiers.map(tier => `<div class="rt-grid-rail rt-tier-${tier}${ld.activeTier === tier ? " is-active" : ""}"><strong>${tier}</strong><small>${ladderFootprint(data, tier, true)}</small></div>${data.roles.map(role => ladderCellHtml(data, tier, role)).join("")}`).join("")}</div>`;
+    const mobile = `<div class="rt-grid-bands">${tiers.map(tier => `<details class="rt-tier-band rt-tier-${tier}${ld.activeTier === tier ? " is-active" : ""}" data-ladder-band="${tier}"${(ld.openTiers || ["L2", "L3"]).includes(tier) ? " open" : ""}><summary><strong>${tier}</strong><span class="rt-tier-footprint">${esc(ld.spotlightAgent ? ladderFootprint(data, tier) : tr(`${data.roles.filter(r => data.grid[tier]?.[r.id]?.applicable).length} dispatch roles`, `${data.roles.filter(r => data.grid[tier]?.[r.id]?.applicable).length} 个可派职能`))}</span></summary><div class="rt-tier-cells">${data.roles.map(role => ladderCellHtml(data, tier, role)).join("")}</div></details>`).join("")}</div>`;
+    return desktop + mobile;
+  }
+
+  function ladderDeltaBreakdown(delta) {
+    const sum = (...vals) => vals.every(finite) ? vals.reduce((total, v) => total + v, 0) : null;
+    // All components are signed runner-up minus winner. Burn/trial are already
+    // signed by the server, not positive credits that need subtracting again.
+    const factors = [
+      [t("Quota / Cash (pre-burn)"), sum(delta.quota, delta.cash)],
+      [t("Wait / Timeout"), sum(delta.wait, delta.timeout)],
+      [t("Quality / Rework"), sum(delta.rework, delta.takeover)],
+      [t("Burn Credit"), delta.burn_credit],
+    ];
+    const hasTrial = finite(delta.trial_credit) && Math.abs(delta.trial_credit) >= 0.0005;
+    if (hasTrial) factors.push([t("Trial Credit"), delta.trial_credit]);
+    const targetNet = hasTrial && finite(delta.net_rank_ec) ? delta.net_rank_ec : delta.net_ec;
+    const netLabel = hasTrial ? tr("Net Rank EC", "净排序 EC") : t("Net EC");
+    const values = factors.map(([, value]) => value);
+    const reconciled = values.every(finite) && finite(targetNet) && Math.abs(sum(...values) - targetNet) < 1e-7;
+    // Keep four currency decimals for small deltas. Allocate only FX/display
+    // rounding (largest remainder), so the visible signed rows sum to visible Net.
+    // Never conceal an inconsistent server breakdown by altering its components.
+    const scale = 10000;
+    const rate = fxRateFor(state.routing.currency);
+    const raw = values.map(value => finite(value) ? value * rate * scale : null);
+    const units = raw.map(value => finite(value) ? Math.round(value) : null);
+    const netUnits = finite(targetNet) ? Math.round(targetNet * rate * scale) : null;
+    let remainder = reconciled && Number.isSafeInteger(netUnits) && units.every(Number.isSafeInteger)
+      ? netUnits - units.reduce((total, value) => total + value, 0) : 0;
+    while (remainder && Math.abs(remainder) <= units.length) {
+      const step = Math.sign(remainder);
+      const index = raw.reduce((best, value, i) => (value - units[i]) * step > (raw[best] - units[best]) * step ? i : best, 0);
+      units[index] += step;
+      remainder -= step;
+    }
+    const format = value => !finite(value) ? "—" : `${value > 0 ? "+" : value < 0 ? "−" : ""}${curSymOf()}${(Math.abs(value) / scale).toFixed(4).replace(/0+$/, "").replace(/\.$/, "")}`;
+    const displayReconciled = reconciled && Number.isSafeInteger(netUnits) && units.every(Number.isSafeInteger)
+      && units.reduce((total, value) => total + value, 0) === netUnits;
+    return { factors: factors.map(([label], i) => [label, format(units[i])]), net: format(netUnits), netLabel, reconciled: displayReconciled };
+  }
+
+  function renderLadderDetail(data) {
+    const ld = state.routing.ladder;
+    const panel = $("rtLadderDetail");
+    if (!panel) return;
+    const selected = ld.selectedCell;
+    const cell = selected && data?.grid?.[selected.tier]?.[selected.role];
+    panel.hidden = !cell?.applicable;
+    if (panel.hidden) { setHtml(panel, ""); return; }
+    const role = data.roles.find(r => r.id === selected.role);
+    const runner = cell.runner_up;
+    const delta = runner?.vs_winner_delta;
+    const breakdown = delta ? ladderDeltaBreakdown(delta) : null;
+    const factors = breakdown?.factors || [];
+    setHtml(panel, `<div class="rt-detail-heading"><h3>${esc(selected.tier)} · ${esc(ladderRoleLabel(role || { id: selected.role }))}</h3><button type="button" class="btn ghost sm" data-ladder-close>${esc(t("Close"))}</button></div>
+      <p class="rt-detail-hint">${esc(tr("Cell scores compare eligible candidates in this cell only. Prices show live EC and undiscounted EC; signed deltas are runner-up minus winner.", "单元评分仅对比此格内的可派候选。价格展示实时与抵扣前 EC；带符号差额为第二名减第一名。"))}</p>
+      ${runner ? `<div class="rt-why-card"><h4>${esc(t("Why #2 lost to #1"))}</h4><div class="rt-why-pairs mono">${esc(runner.agent_id)} → ${esc(cell.winner?.agent_id || "—")}</div>${delta ? `<div class="rt-delta-factors" style="--rt-delta-count:${factors.length + 1}" title="${esc(tr("Converted amounts are rounded together to reconcile with Net EC.", "换算金额统一舍入，使各项合计与净期望成本一致。"))}">${factors.map(([label, amount]) => `<div><span>${esc(label)}</span><strong class="tabular">${esc(amount)}</strong></div>`).join("")}<div class="rt-delta-net"><span>${esc(breakdown.netLabel)}</span><strong class="tabular">${esc(breakdown.net)}</strong></div></div>${breakdown.reconciled ? "" : `<p class="rt-delta-warning">${esc(tr("Server delta components do not reconcile with Net EC.", "服务端差额分项与净期望成本不一致。"))}</p>`}` : `<p>${esc(tr("Factor deltas are unavailable for this comparison.", "此对比暂无分项差额。"))}</p>`}${data.live_engine === "expected_loss" ? `<p>${esc(tr("Live dispatch uses Loss; EC deltas explain cost, not the Loss ranking.", "当前按 Loss 调度；EC 差额解释成本，不代表 Loss 排序依据。"))}</p>` : ""}${runner.near_tie ? `<span class="rt-near-tie">${esc(t("Near tie"))}</span>` : ""}</div>` : `<p>${esc(tr("No runner-up in this cell.", "此单元暂无第二名。"))}</p>`}
+      <ol class="rt-detail-candidates">${(cell.candidates || []).map(c => `<li class="rt-detail-candidate${c.agent_id === ld.spotlightAgent ? " is-spotlight" : ""}"><div class="rt-detail-agent"><strong>#${esc(c.rank)}</strong><button type="button" class="rt-agent-link mono" data-ladder-spotlight="${esc(c.agent_id)}" aria-pressed="${c.agent_id === ld.spotlightAgent}">${esc(c.agent_id)}</button>${ladderEvidenceHtml(c.n, c.evidence_tier)}${c.is_pinned ? `<span class="rt-ladder-pill">${esc(tr("Pinned", "已固定"))}</span>` : ""}</div><div class="rt-detail-metrics"><span>${esc(tr("Score", "评分"))} <strong>${esc(ladderScoreText(c.cell_score))}</strong> /100</span><span>${esc(t("Intrinsic"))} ${esc(ladderScoreText(c.cell_score_intrinsic))}</span><span>EC ${ladderPriceHtml(c)}</span><span>Δ ${esc(ladderSignedMoney(c.delta_to_winner))}</span><span>${esc(tr("Thinking", "思考"))}: ${esc(c.thinking || "—")}</span>${finite(c.loss) ? `<span>Loss ${esc(c.loss.toFixed(2))}</span>` : ""}${c.near_tie ? `<span class="rt-near-tie">${esc(t("Near tie"))}</span>` : ""}</div></li>`).join("")}</ol>
+      <button type="button" class="btn sm" data-ladder-classic>${esc(tr("Open classic EC / Loss / Compare", "打开经典 EC / Loss / 对比"))}</button>`);
+  }
+
+  function renderRoutingLadder() {
+    const rt = state.routing;
+    const ld = rt.ladder;
+    syncRoutingViewMode();
+    if (ld.viewMode === "detail") return;
+    const comp = ld.viewMode === "comprehensive";
+    const focused = document.activeElement;
+    const focusAttr = ["data-ladder-filter", "data-ladder-basis", "data-ladder-spotlight", "data-ladder-clear", "data-ladder-spotlight-select", "data-ladder-role", "data-ladder-close", "data-ladder-classic"].find(attr => focused?.hasAttribute(attr));
+    const focusValue = focusAttr ? focused.getAttribute(focusAttr) : "";
+    const focusTier = focused?.getAttribute("data-ladder-tier");
+    const focusCell = focused?.closest("[data-ladder-cell-tier][data-ladder-cell-role]");
+    const focusCard = focused?.closest("[data-ladder-card]");
+    const focusInDetail = Boolean(focused?.closest("#rtLadderDetail"));
+    const focusCellTier = focusCell?.getAttribute("data-ladder-cell-tier") || "";
+    const focusCellRole = focusCell?.getAttribute("data-ladder-cell-role") || "";
+    const focusCardAgent = focusCard?.getAttribute("data-ladder-card") || "";
+    const summaryTier = focused?.matches("summary") ? focused.parentElement?.dataset.ladderBand : "";
+    text("rtVizTitle", comp ? t("Comprehensive Score") : `${t("Dispatch Ladder")}${ld.activeTier ? ` · ${ld.activeTier}` : ""}`);
+    text("rtVizMeta", tr("Five pillars · evidence-aware scores · live dispatch footprint", "五维实力 · 实测证据 · 实时调度足迹") + (rt.dirty ? tr(" · Unsaved policy preview", " · 未保存策略预览") : "") + (rt.simulateNoBurn ? tr(" · Burn simulated off", " · 模拟关闭临期抵扣") : ""));
+    const status = $("rtLadderStatus");
+    if (status) {
+      status.classList.toggle("is-error", Boolean(ld.error));
+      status.setAttribute("aria-busy", String(ld.loading));
+      setHtml(status, ld.error ? `<span>${esc(tr(`Dispatch ladder unavailable: ${ld.error}. EC Breakdown is still available.`, `调度阶梯不可用：${ld.error}。仍可使用「明细拆解」。`))}</span><button type="button" class="btn sm" data-ladder-retry>${esc(t("Retry ladder"))}</button><button type="button" class="btn sm" data-ladder-fallback>${esc(t("EC Breakdown"))}</button>` : ld.loading && !ld.data ? esc(t("Loading dispatch ladder…")) : "");
+    }
+    if (!ld.data) {
+      setHtml($("rtLadderControls"), "");
+      setHtml($("rtLadderContent"), "");
+      renderLadderDetail(null);
+      return;
+    }
+    const data = ld.data;
+    setHtml($("rtLadderControls"), comp ? `<div class="hm-seg" role="group" aria-label="${esc(tr("Evidence filter", "证据筛选"))}">${[["all", t("All")], ["observed", t("Observed (n≥1)")]].map(([v, label]) => `<button type="button" data-ladder-filter="${v}" class="${ld.observedOnly === (v === "observed") ? "on" : ""}" aria-pressed="${ld.observedOnly === (v === "observed")}">${esc(label)}</button>`).join("")}</div><div class="hm-seg" role="group" aria-label="${esc(tr("Score basis", "评分口径"))}">${[["live", t("Live (+Burn)")], ["intrinsic", t("Intrinsic")]].map(([v, label]) => `<button type="button" data-ladder-basis="${v}" class="${ld.scoreBasis === v ? "on" : ""}" aria-pressed="${ld.scoreBasis === v}">${esc(label)}</button>`).join("")}</div>${ladderSpotlightPill()}`
+      : `<label class="rt-spotlight-label"><span>${esc(t("Spotlight agent"))}</span><select class="field" data-ladder-spotlight-select><option value="">${esc(tr("All", "全部模型"))}</option>${data.agents.map(a => `<option value="${esc(a.agent_id)}"${a.agent_id === ld.spotlightAgent ? " selected" : ""}>${esc(a.agent_id)}</option>`).join("")}</select></label>${ladderSpotlightPill()}<span class="rt-ladder-legend">${esc(tr("♛ #1 · ② #2 · ● Observed · ◐ Sparse · ◌ Prior · 🔥 Burn", "♛ 第一 · ② 第二 · ● 实测 · ◐ 稀疏 · ◌ 先验 · 🔥 临期"))}</span>`);
+    setHtml($("rtLadderContent"), comp ? renderComprehensiveCards(data) : renderDispatchGrid(data));
+    renderLadderDetail(data);
+    // Rebuilding ranked cards must not strand keyboard users on document.body.
+    if (focusAttr && !focused.isConnected) {
+      const matchesScope = el => {
+        if (focusInDetail) return Boolean(el.closest("#rtLadderDetail"));
+        if (focusCellTier && focusCellRole) {
+          const c = el.closest("[data-ladder-cell-tier][data-ladder-cell-role]");
+          return c?.getAttribute("data-ladder-cell-tier") === focusCellTier && c?.getAttribute("data-ladder-cell-role") === focusCellRole;
+        }
+        if (focusCardAgent) return el.closest("[data-ladder-card]")?.getAttribute("data-ladder-card") === focusCardAgent;
+        return true;
+      };
+      const candidates = Array.from($("rtLadderBox").querySelectorAll(`[${focusAttr}]`)).filter(el => el.getAttribute(focusAttr) === focusValue && (!focusTier || el.getAttribute("data-ladder-tier") === focusTier) && el.getClientRects().length);
+      const next = candidates.find(matchesScope) || candidates[0] || $("rtLadderControls")?.querySelector("button, select");
+      next?.focus({ preventScroll: true });
+    } else if (summaryTier && !focused.isConnected) {
+      Array.from($("rtLadderContent").querySelectorAll("details[data-ladder-band]")).find(el => el.dataset.ladderBand === summaryTier)?.querySelector("summary")?.focus({ preventScroll: true });
+    }
+  }
+
+  function handleRoutingLadderClick(event) {
+    const btn = event.target.closest("button") || event.target.closest(".rt-grid-cell")?.querySelector("button[data-ladder-role]");
+    if (!btn) return;
+    const rt = state.routing;
+    const ld = rt.ladder;
+    if (btn.hasAttribute("data-ladder-retry")) { void fetchRoutingLadder(); return; }
+    if (btn.hasAttribute("data-ladder-fallback")) { ld.viewMode = "detail"; renderRoutingViz(rt.data); return; }
+    if (btn.hasAttribute("data-ladder-spotlight")) {
+      ld.spotlightAgent = ld.spotlightAgent === btn.dataset.ladderSpotlight ? "" : btn.dataset.ladderSpotlight;
+    } else if (btn.hasAttribute("data-ladder-clear")) ld.spotlightAgent = "";
+    else if (btn.hasAttribute("data-ladder-filter")) ld.observedOnly = btn.dataset.ladderFilter === "observed";
+    else if (btn.hasAttribute("data-ladder-basis")) ld.scoreBasis = btn.dataset.ladderBasis === "intrinsic" ? "intrinsic" : "live";
+    else if (btn.hasAttribute("data-ladder-role")) {
+      ld.selectedCell = { tier: btn.dataset.ladderTier, role: btn.dataset.ladderRole };
+      ld.viewMode = "ladder";
+      ld.activeTier = btn.dataset.ladderTier;
+      ld.openTiers = Array.from(new Set([...(ld.openTiers || ["L2", "L3"]), btn.dataset.ladderTier]));
+      renderRoutingLadder();
+      $("rtLadderDetail")?.focus({ preventScroll: true });
+      $("rtLadderDetail")?.scrollIntoView({ behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "nearest" });
+      return;
+    } else if (btn.hasAttribute("data-ladder-close")) {
+      ld.selectedCell = null;
+      renderRoutingLadder();
+      $("rtViewModeSeg")?.querySelector('[data-view="ladder"]')?.focus();
+      return;
+    } else if (btn.hasAttribute("data-ladder-classic") && ld.selectedCell) {
+      rt.selectedRole = ld.selectedCell.role;
+      rt.complexityTier = ld.selectedCell.tier;
+      ld.viewMode = "detail";
+      invalidateRoutingTierSlice();
+      renderRouting();
+      void reloadRoutingControl();
+      return;
+    } else return;
+    renderRoutingLadder();
+  }
+
   function renderRoutingViz(pooledData) {
     const rt = state.routing;
+    syncRoutingViewMode();
+    if (rt.ladder.viewMode !== "detail") {
+      syncRoutingVizToolbar([]);
+      syncSeg("rtComplexitySeg", routingTierActive() ? rt.complexityTier : "all");
+      renderRoutingLadder();
+      renderInsights();
+      return;
+    }
     // Callers pass the pooled payload; the Control viz renders the active L1..L4 slice instead.
     const data = routingControlView(pooledData);
     const tierLbl = routingTierGateLabel();
@@ -7367,6 +7695,8 @@
     renderProposalsPanel(data);
     syncScheduleEditUI();
     if (!data) {
+      syncRoutingViewMode();
+      if (rt.ladder.viewMode !== "detail") renderRoutingLadder();
       text("rtSub", rt.error ? tr(`Routing unavailable: ${rt.error}`, `路由不可用：${rt.error}`) : tr("Loading multi-parameter routing evaluation…", "正在加载多参数路由评估…"));
       setHtml($("rtRoleRows"), `<tr><td colspan="6" class="empty-state">${esc(rt.error ? tr(`Routing unavailable: ${rt.error}`, `路由不可用：${rt.error}`) : tr("Loading routing roles…", "正在加载路由职能…"))}</td></tr>`);
       return;
@@ -7584,8 +7914,9 @@
     syncLiveTwBadges();
   }
 
-  async function loadRouting() {
+  async function loadRouting({ silent = false } = {}) {
     const rt = state.routing;
+    void fetchRoutingLadder({ silent });
     const seq = ++rt.seq;
     rt.started = true;
     rt.loading = true;
@@ -7646,6 +7977,7 @@
       } else if (res.policy) {
         rt.draft = cloneJson(res.policy);
       }
+      void fetchRoutingLadder();
       showToast(t("Routing policy saved"), "ok");
       renderRouting();
       if (rt.simulateNoBurn) void loadRouting();
@@ -7934,6 +8266,7 @@
       }
       ok = true;
       setScheduleErr("");
+      void fetchRoutingLadder();
       showToast(tr("Time window saved", "时间窗已保存"), "ok");
       renderRouting();
       syncLiveTwBadges();
@@ -8470,6 +8803,7 @@
           if (res.routing.policy) rt.draft = cloneJson(res.routing.policy);
         }
       }
+      void fetchRoutingLadder();
       renderProposalsPanel(rt.data);
       ok = true;
       showToast(tr(`Dismissed proposal ${p.id}`, `已忽略提案 ${p.id}`), "ok");
@@ -8570,6 +8904,7 @@
       }
     }
     if (rt.dirty) markRoutingDirty();
+    else void fetchRoutingLadder();
     renderRouting();
   }
 
@@ -17428,6 +17763,7 @@
         if (!role) return;
         // Re-clicking the active row toggles back to the All-Roles overview.
         state.routing.selectedRole = role === state.routing.selectedRole ? null : role;
+        state.routing.ladder.viewMode = "detail";
         renderRouting();
         return;
       }
@@ -17437,6 +17773,7 @@
         const role = drillNode.dataset.rtDrillRole;
         if (!role || role === state.routing.selectedRole) return;
         state.routing.selectedRole = role;
+        state.routing.ladder.viewMode = "detail";
         renderRouting();
         return;
       }
@@ -17534,7 +17871,7 @@
           d.usd_cny_rate = null;
           markRoutingDirty(0);
         } else {
-          await loadRouting();
+          await reloadRoutingControl();
         }
         const r = res?.fx?.rate;
         showToast(finite(r) ? tr(`Live FX updated: 1 USD = ¥${Number(r.toFixed(4))}`, `实时汇率已更新：1 USD = ¥${Number(r.toFixed(4))}`) : tr("Live FX updated", "实时汇率已更新"), "ok");
@@ -17651,10 +17988,30 @@
     on("rtPricingUnusedBody", "change", onPricingChange);
     on("rtPricingUnusedBody", "input", onPricingInput);
     on("rtPricingUnusedBody", "click", onPricingUnbundle);
+    on("rtViewModeSeg", "click", event => {
+      const btn = event.target.closest("button[data-view]");
+      if (!btn || !["comprehensive", "ladder", "detail"].includes(btn.dataset.view)) return;
+      state.routing.ladder.viewMode = btn.dataset.view;
+      renderRoutingViz(state.routing.data);
+      if (btn.dataset.view !== "detail" && !state.routing.ladder.data && !state.routing.ladder.loading && !state.routing.ladder.error) void fetchRoutingLadder();
+    });
+    on("rtLadderBox", "click", handleRoutingLadderClick);
+    on("rtLadderBox", "change", event => {
+      if (!event.target.matches("[data-ladder-spotlight-select]")) return;
+      state.routing.ladder.spotlightAgent = event.target.value;
+      renderRoutingLadder();
+    });
+    // toggle does not bubble. Capture it, and ignore events from nodes replaced by render.
+    $("rtLadderContent")?.addEventListener("toggle", event => {
+      const band = event.target;
+      if (!(band instanceof Element) || !band.matches("details[data-ladder-band]") || !band.isConnected) return;
+      state.routing.ladder.openTiers = Array.from($("rtLadderContent").querySelectorAll("details[data-ladder-band][open]"), el => el.dataset.ladderBand);
+    }, true);
     on("rtPreviewSeg", "click", event => {
       const btn = event.target.closest("button[data-val]");
-      if (!btn || btn.dataset.val === state.routing.preview) return;
+      if (!btn || (btn.dataset.val === state.routing.preview && state.routing.ladder.viewMode === "detail")) return;
       state.routing.preview = btn.dataset.val;
+      state.routing.ladder.viewMode = "detail";
       renderRoutingViz(state.routing.data);
     });
     // Control-only complexity slice; state.insights.complexityTier is never read or written here.
@@ -17663,7 +18020,12 @@
       if (!btn) return;
       const rt = state.routing;
       const next = RT_COMPLEXITY_TIERS.includes(btn.dataset.val) ? btn.dataset.val : "all";
-      if (next === rt.complexityTier) return;
+      if (rt.ladder.viewMode === "comprehensive" && next !== "all") rt.ladder.viewMode = "detail";
+      if (rt.ladder.viewMode === "ladder") {
+        rt.ladder.activeTier = next === "all" ? "" : next;
+        if (next !== "all") rt.ladder.openTiers = [next];
+      }
+      if (next === rt.complexityTier) { renderRouting(); return; }
       rt.complexityTier = next;
       // Never reuse a cached slice across a tier switch (L4 -> All -> edit -> L4 must refetch).
       invalidateRoutingTierSlice();
@@ -18202,7 +18564,7 @@
       if (state.usage.started && !state.usage.loading && Date.now() - state.usage.lastAttempt >= USAGE_POLL_MS) void loadUsage();
       if (state.heatmap.started && !state.heatmap.loading && Date.now() - state.heatmap.lastAttempt >= HEATMAP_POLL_MS) void loadHeatmap();
       if (state.matrix.started && !state.matrix.loading && Date.now() - state.matrix.lastAttempt >= HEATMAP_POLL_MS) void loadMatrix();
-      if (state.routing.started && !state.routing.loading && !state.routing.dirty && Date.now() - state.routing.lastAttempt >= HEATMAP_POLL_MS) void loadRouting();
+      if (state.routing.started && !state.routing.loading && !state.routing.dirty && Date.now() - state.routing.lastAttempt >= HEATMAP_POLL_MS) void loadRouting({ silent: true });
     });
     updateDirtyUI();
     void loadOverview().finally(() => {
@@ -18226,7 +18588,7 @@
         const m = state.matrix;
         if (m.started && !m.loading && Date.now() - m.lastAttempt >= HEATMAP_POLL_MS) void loadMatrix();
         const rt = state.routing;
-        if (rt.started && !rt.loading && !rt.dirty && Date.now() - rt.lastAttempt >= HEATMAP_POLL_MS) void loadRouting();
+        if (rt.started && !rt.loading && !rt.dirty && Date.now() - rt.lastAttempt >= HEATMAP_POLL_MS) void loadRouting({ silent: true });
       }
     }, 1000);
   }
