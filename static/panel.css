@@ -60,6 +60,7 @@
   --drawer-shadow: -24px 0 56px rgba(0, 0, 0, 0.50);
   --float-shadow: 0 14px 36px rgba(0, 0, 0, 0.52);
   --backdrop: rgba(5, 7, 11, 0.72);
+  --backdrop-solid: rgba(5, 7, 11, 0.86); /* expanded charts: opacity instead of blur() */
   --radius: 16px;
   --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
   --mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -145,6 +146,7 @@
   --drawer-shadow: -20px 0 48px rgba(15, 23, 42, 0.14);
   --float-shadow: 0 12px 32px rgba(15, 23, 42, 0.15);
   --backdrop: rgba(15, 23, 42, 0.42);
+  --backdrop-solid: rgba(15, 23, 42, 0.6);
   --hm-0: #e7edf6;
   --hm-0-ring: rgba(15, 23, 42, 0.07);
   --hm-tok-accent: #059669;
@@ -2873,6 +2875,22 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
 /* Touch-target size scale (applied inside the <=760px block only; desktop is unchanged) */
 :root { --tap: 40px; --tap-sm: 36px; --tap-xs: 32px; }
 
+/* Phones: single, tighter shadows. Large blur radii are re-rasterized for every card while scrolling. */
+@media (max-width: 760px) {
+  :root, :root[data-theme="dark"] {
+    --card-shadow: 0 1px 3px rgba(0, 0, 0, 0.34);
+    --card-hover-shadow: 0 2px 6px rgba(0, 0, 0, 0.38);
+    --drawer-shadow: -6px 0 18px rgba(0, 0, 0, 0.45);
+    --float-shadow: 0 6px 16px rgba(0, 0, 0, 0.48);
+  }
+  :root[data-theme="light"] {
+    --card-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+    --card-hover-shadow: 0 2px 6px rgba(15, 23, 42, 0.10);
+    --drawer-shadow: -6px 0 18px rgba(15, 23, 42, 0.14);
+    --float-shadow: 0 6px 16px rgba(15, 23, 42, 0.16);
+  }
+}
+
 /* <=760px: phones and small tablets */
 @media (max-width: 760px) {
   /* >=16px text in form controls prevents iOS Safari focus auto-zoom; !important so component rules cannot undo it */
@@ -3915,6 +3933,13 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
 .ins-card-head h2 { margin: 0; font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
 .ins-card-head .subcopy { margin-top: 2px; }
 .ins-card-body { padding: 18px 20px; min-width: 0; }
+/* Skip layout/paint of offscreen charts. Opt-in per card: tables with sticky cells (scorecards, combo paths) and the
+   measured combo flow canvas stay out, and an expanded card is never contained (sticky header, tooltips, modal scroll). */
+.ins-card:not(.is-expanded) > :is(#ins-body-pareto, #ins-body-expectation-delta, #ins-body-reliability, #ins-body-speed, #ins-body-slow-window, #ins-body-main-landscape, #ins-body-combo-chart) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 320px;
+}
+.ins-card.is-expanded > .ins-card-body { content-visibility: visible; contain-intrinsic-size: none; }
 .ins-upcoming {
   padding: 30px 20px;
   text-align: center;
@@ -4241,15 +4266,15 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
 .rt-pareto-wrap { position: relative; max-width: 100%; min-width: 0; }
 .rt-pareto-hover-tip {
   position: absolute;
+  top: 0;
+  left: 0;
   z-index: 10;
   min-width: 196px;
   max-width: min(320px, calc(100% - 16px));
   padding: 8px 10px;
   border-radius: 9px;
   border: 1px solid var(--border-strong);
-  background: rgba(255, 255, 255, 0.96);
-  background: color-mix(in srgb, var(--surface-solid) 96%, transparent);
-  backdrop-filter: blur(8px);
+  background: var(--surface-solid);
   box-shadow: var(--float-shadow);
   font-size: 11px;
   line-height: 1.38;
@@ -4257,17 +4282,14 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
   pointer-events: none;
   opacity: 0;
   visibility: hidden;
-  transform: translateY(4px);
-  transition: opacity 0.16s ease, transform 0.16s ease, visibility 0.16s;
-}
-[data-theme="dark"] .rt-pareto-hover-tip {
-  background: rgba(20, 24, 34, 0.96);
-  background: color-mix(in srgb, var(--surface-solid) 96%, transparent);
+  /* panel.js owns `transform` (placement, never animated); the entrance lift uses the separate `translate`. */
+  translate: 0 4px;
+  transition: opacity 0.16s ease, translate 0.16s ease, visibility 0.16s;
 }
 .rt-pareto-hover-tip.visible {
   opacity: 0.99;
   visibility: visible;
-  transform: translateY(0);
+  translate: 0 0;
 }
 @media (hover: hover) and (pointer: fine) {
   .rt-pareto-hover-tip.visible.is-sticky:hover { opacity: 1; }
@@ -4340,9 +4362,7 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
   position: fixed;
   inset: 0;
   z-index: 88;
-  background: var(--backdrop);
-  -webkit-backdrop-filter: blur(3px);
-  backdrop-filter: blur(3px);
+  background: var(--backdrop-solid);
   opacity: 0;
   visibility: hidden;
   transition: opacity 0.24s var(--ease-spring), visibility 0.24s;
@@ -4651,6 +4671,8 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
 #capHoverDot { fill: var(--text); stroke: var(--surface-solid); stroke-width: 1.5; }
 .cap-svg-tip {
   position: absolute;
+  top: 0;
+  left: 0; /* placed with transform by panel.js */
   z-index: 4;
   max-width: calc(100% - 16px);
   padding: 4px 8px;
@@ -5345,7 +5367,7 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
 #insightsGrid svg.rt-pareto-svg [data-family] {
   transform-box: fill-box;
   transform-origin: center;
-  transition: opacity 160ms ease, transform 160ms ease;
+  transition: opacity 160ms ease; /* the dim scale snaps: hundreds of simultaneous SVG transforms repaint the whole chart */
 }
 #insightsGrid svg.rt-pareto-svg [data-family].is-family-dim,
 #insightsGrid .rt-pareto-wrap .rt-pareto-dot-lbl.is-family-dim,
@@ -5736,7 +5758,7 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
   stroke-width: 1.5px;
   stroke-linecap: round;
   opacity: 1;
-  transition: stroke 150ms ease, opacity 150ms ease;
+  transition: opacity 150ms ease;
 }
 .combo-flow-edge.is-active .combo-flow-line {
   stroke: var(--accent);
@@ -5756,7 +5778,6 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
   stroke-linecap: round;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 150ms ease;
 }
 .combo-flow-edge.is-parallel-active .combo-flow-cord { opacity: 0.88; }
 .combo-flow-canvas.has-path-hover .combo-flow-edge:not(.is-path-hover) .combo-flow-line {

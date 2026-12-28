@@ -1848,7 +1848,11 @@
   })();
   const state = {
     tab: "budget",
+    tabReady: false, // false until the first selectTab(); afterwards re-selecting the active tab is a no-op.
+    dirtyTabs: new Set(["budget", "control", "insights", "agents", "workers"]), // Tabs whose hidden markup is older than cached state.
+    overviewSettled: false, // First /api/overview attempt finished (ok or not): below-the-fold datasets may start.
     overview: null,
+    registrySig: "", // agentRegistrySig() of the last rendered overview.
     reqSeq: 0,
     loading: 0,
     refreshing: false,
@@ -1900,7 +1904,7 @@
       data: null, liveTwStatus: null, liveTwRules: [], error: "", loading: false, saving: false, seq: 0, started: false,
       lastAttempt: 0, selectedRole: null, preview: "expected_cost",
       simulateNoBurn: false, showAllVariants: false, draft: null, dirty: false,
-      ladder: { data: null, loading: false, error: "", seq: 0, viewMode: "comprehensive", observedOnly: false, scoreBasis: "live", spotlightAgent: "", selectedCell: null },
+      ladder: { data: null, loading: false, error: "", stale: false, seq: 0, viewMode: "comprehensive", observedOnly: false, scoreBasis: "live", spotlightAgent: "", selectedCell: null },
       // Control-only complexity slice (all | L1..L4); never shared with state.insights.complexityTier.
       // `data` always stays the pooled payload (Insights/Workers read it); the L1..L4 slice lives in
       // `tierData`, paired by identity with the pooled `data` object it was fetched alongside (`tierBase`).
@@ -1990,10 +1994,11 @@
     const clean = Array.from(String(brand || "").replace(/[\r\n\t]/g, "").trim()).slice(0, 32).join("") || "YieldFleet";
     currentBrand = clean;
     const brandEl = $("brandName");
-    if (brandEl) brandEl.textContent = clean;
-    document.documentElement.dataset.brand = clean;
-    document.querySelector('meta[name="apple-mobile-web-app-title"]')?.setAttribute("content", clean);
-    document.title = `${clean} · ${t("Local control panel")}`;
+    setText(brandEl, clean);
+    setAttr(document.documentElement, "data-brand", clean);
+    setAttr(document.querySelector('meta[name="apple-mobile-web-app-title"]'), "content", clean);
+    const title = `${clean} · ${t("Local control panel")}`;
+    if (document.title !== title) document.title = title;
     if (hostLabel !== undefined || hostShort !== undefined) {
       currentHostLabel = String(hostLabel || "").trim();
       currentHostShort = String(hostShort || "").trim() || currentHostLabel;
@@ -2001,12 +2006,10 @@
     const pill = $("brandHost");
     if (pill) {
       pill.hidden = !currentHostLabel;
-      if (currentHostLabel) pill.setAttribute("title", `Running in ${currentHostLabel}`);
+      if (currentHostLabel) setAttr(pill, "title", `Running in ${currentHostLabel}`);
       else pill.removeAttribute("title");
-      const full = pill.querySelector(".brand-host-full");
-      const short = pill.querySelector(".brand-host-short");
-      if (full) full.textContent = currentHostLabel;
-      if (short) short.textContent = currentHostShort;
+      setText(pill.querySelector(".brand-host-full"), currentHostLabel);
+      setText(pill.querySelector(".brand-host-short"), currentHostShort);
     }
   }
   const tabs = ["budget", "control", "insights", "agents", "workers"];
@@ -2032,6 +2035,23 @@
     el._lastHtml = null;
     const next = String(value ?? "");
     if (el.textContent !== next) el.textContent = next;
+  }
+
+  // Write-if-changed: same-value attribute/text writes still queue mutation records and style work on every poll.
+  function setAttr(el, name, value) {
+    const next = String(value);
+    if (el && el.getAttribute(name) !== next) el.setAttribute(name, next);
+  }
+
+  function setText(el, value) {
+    const next = String(value ?? "");
+    if (el && el.textContent !== next) el.textContent = next;
+  }
+
+  // Paint a tab's section only while it is on screen; otherwise remember that selectTab() must repaint it.
+  function paintIn(tab, paint) {
+    if (state.tab === tab) paint();
+    else state.dirtyTabs.add(tab);
   }
 
   function fmtDuration(sec) {
@@ -2107,7 +2127,31 @@
     $("errBanner")?.classList.add("visible");
   }
 
-  async function api(path, options = {}) {
+  // Concurrent GETs for the exact same URL share one promise, so boot, polling and tab switches can never
+  // stack duplicate evaluations on the server. Requests carrying their own AbortSignal stay private: one
+  // consumer aborting must not reject the others.
+  const inflightGets = new Map();
+  // Preview / ladder POSTs only evaluate a draft; every other write makes in-flight reads pre-write snapshots.
+  const READ_ONLY_POSTS = /^\/api\/routing\/(?:preview|ladder)(?:\?|$)/;
+  function api(path, options = {}) {
+    const method = String(options.method || "GET").toUpperCase();
+    if (method !== "GET") {
+      if (method === "POST" && READ_ONLY_POSTS.test(path)) return apiRequest(path, options);
+      // Forget (never abort) reads that started before or during the write: the refresh that follows must hit the server.
+      inflightGets.clear();
+      return apiRequest(path, options).finally(() => inflightGets.clear());
+    }
+    if (options.signal || options.headers) return apiRequest(path, options);
+    const shared = inflightGets.get(path);
+    if (shared) return shared;
+    const request = apiRequest(path, options).finally(() => {
+      if (inflightGets.get(path) === request) inflightGets.delete(path);
+    });
+    inflightGets.set(path, request);
+    return request;
+  }
+
+  async function apiRequest(path, options = {}) {
     const { signal: externalSignal, ...fetchOpts } = options;
     const controller = new AbortController();
     if (externalSignal) {
@@ -2271,7 +2315,7 @@
       ? (b.stale ? tr("Stale · refreshing…", "已过期 · 刷新中…") : tr("Refreshing…", "刷新中…"))
       : b.stale ? tr(`Stale · ${fmtDuration(age)} old`, `已过期 · ${fmtDuration(age)} 前`) : tr(`Cached ${fmtDuration(age)} ago`, `缓存于 ${fmtDuration(age)} 前`));
     $("freshnessText")?.classList.toggle("stale", Boolean(b.stale));
-    $("freshnessText")?.classList.remove("offline");
+    $("freshnessText")?.classList.toggle("offline", false);
   }
 
   const GATE_POOL_LABELS = { pi: "gpt-pi", omp: "gpt-omp" };
@@ -2614,7 +2658,7 @@
       $(id)?.querySelectorAll("button").forEach(button => {
         const on = button.dataset.val === value;
         button.classList.toggle("on", on);
-        button.setAttribute("aria-pressed", String(on));
+        setAttr(button, "aria-pressed", on);
       });
     });
     if (!state.dirty.check) {
@@ -2631,13 +2675,13 @@
     $("focusModeSeg")?.querySelectorAll("button[data-val]").forEach(button => {
       const on = button.dataset.val === mode;
       button.classList.toggle("on", on);
-      button.setAttribute("aria-pressed", String(on));
+      setAttr(button, "aria-pressed", on);
     });
     const applyBtn = $("applyOnlyBtn");
     if (applyBtn) {
       const key = mode === "exclude" ? "Apply exclusion" : "Apply focus pool";
-      applyBtn.setAttribute("data-i18n", key);
-      applyBtn.textContent = t(key);
+      setAttr(applyBtn, "data-i18n", key);
+      setText(applyBtn, t(key));
     }
   }
 
@@ -3102,10 +3146,10 @@
       const val = btn.getAttribute("data-runs-scope");
       const on = val === state.runsScope;
       btn.classList.toggle("on", on);
-      btn.setAttribute("aria-pressed", String(on));
-      btn.textContent = btn.closest(".kpi-scope-seg")
+      setAttr(btn, "aria-pressed", on);
+      setText(btn, btn.closest(".kpi-scope-seg")
         ? (val === "all" ? tr("All", "全部") : tr("Fleet", "仅 Fleet"))
-        : (val === "all" ? tr("Fleet + Main", "全部（含主会话）") : tr("Fleet only", "仅 Fleet"));
+        : (val === "all" ? tr("Fleet + Main", "全部（含主会话）") : tr("Fleet only", "仅 Fleet")));
     });
   }
 
@@ -3114,10 +3158,11 @@
     try { localStorage.setItem(RUNS_SCOPE_KEY, state.runsScope); } catch (_) { /* Storage can be disabled. */ }
     syncRunsScopeUI();
     if (state.overview) {
-      renderBudget(state.overview);
-      renderWorkersAndLedger(state.overview);
+      renderTopMeta(state.overview);
+      paintIn("budget", () => renderBudget(state.overview));
+      paintIn("workers", () => renderWorkersAndLedger(state.overview));
     } else {
-      renderLedger();
+      paintIn("workers", renderLedger);
     }
   }
 
@@ -3232,8 +3277,8 @@
   function syncWorkersGroupBtn() {
     const btn = $("workersGroupBtn");
     if (!btn) return;
-    btn.textContent = tr("Group by session", "按会话分组");
-    btn.setAttribute("aria-pressed", String(state.workersGrouped));
+    setText(btn, tr("Group by session", "按会话分组"));
+    setAttr(btn, "aria-pressed", state.workersGrouped);
     btn.classList.toggle("is-on", state.workersGrouped);
   }
 
@@ -3273,9 +3318,9 @@
     return `<span class="wg-chev" aria-hidden="true">${g.collapsed ? "▸" : "▾"}</span><span class="mono wg-id"${g.key ? ` title="${esc(g.key)}"` : ""}>${label}</span>${g.hasMain ? `<span class="pill info">${esc(tr("Main", "主会话"))}</span>` : ""}<span class="pill">${esc(count)}</span>${g.running ? `<span class="pill ok">${esc(tr(`${g.running} running`, `${g.running} 运行中`))}</span>` : ""}`;
   }
 
-  function renderWorkersAndLedger(ov) {
-    const workers = ov.workers || [];
-    const running = workers.filter(worker => worker.state === "running").length;
+  // Header live-worker badge: visible on every tab, so it refreshes on every overview poll.
+  function renderTopMeta(ov) {
+    const running = (ov.workers || []).filter(worker => worker.state === "running").length;
     const idleMeta = canManageHost(ov) ? tr("Local control panel", "本机控制台") : tr("Paired device", "已配对设备");
     const mainSessions = mainSessionsOf(ov);
     const showMain = state.runsScope === "all";
@@ -3289,6 +3334,13 @@
     } else {
       text("topMeta", running ? tr(`${running} worker${running === 1 ? "" : "s"} running`, `${running} 个任务运行中`) : idleMeta);
     }
+  }
+
+  function renderWorkersAndLedger(ov) {
+    const workers = ov.workers || [];
+    const running = workers.filter(worker => worker.state === "running").length;
+    const mainSessions = mainSessionsOf(ov);
+    const showMain = state.runsScope === "all";
     syncRunsScopeUI();
     const tsOf = w => finite(w.updated_at) ? w.updated_at : finite(w.started_at) ? w.started_at : 0;
     const displayWorkers = showMain
@@ -3302,7 +3354,7 @@
     if (toggleBtn) {
       const hasMore = displayWorkers.length > maxCollapsed;
       toggleBtn.hidden = !hasMore;
-      if (hasMore) toggleBtn.textContent = state.workersExpanded ? tr("Show less", "收起") : tr(`Show all (${displayWorkers.length})`, `展开全部 (${displayWorkers.length})`);
+      if (hasMore) setText(toggleBtn, state.workersExpanded ? tr("Show less", "收起") : tr(`Show all (${displayWorkers.length})`, `展开全部 (${displayWorkers.length})`));
     }
     syncWorkersGroupBtn();
     const listItems = state.workersGrouped && visibleWorkers.length
@@ -3334,7 +3386,7 @@
         }, (row, worker) => {
           if (worker._hdr) {
             row.dataset.wgKey = worker.key;
-            row.setAttribute("aria-expanded", String(!worker.collapsed));
+            setAttr(row, "aria-expanded", !worker.collapsed);
             setHtml(row, workerGroupHeadHtml(worker));
             return;
           }
@@ -4137,7 +4189,7 @@
     } finally {
       if (seq === h.seq) {
         h.loading = false;
-        try { renderHeatmapDaily(); } catch (err) { h.error = err.message; text("hmSub", `Heatmap render failed: ${err.message}`); }
+        try { paintIn("budget", renderHeatmapDaily); } catch (err) { h.error = err.message; text("hmSub", `Heatmap render failed: ${err.message}`); }
       }
     }
   }
@@ -4364,7 +4416,7 @@
       if (seq === m.seq) {
         m.loading = false;
         if (state.heatmap.view === "matrix") {
-          try { renderMatrixModelCli(); } catch (err) { m.error = err.message; text("hmSub", `Matrix render failed: ${err.message}`); }
+          try { paintIn("budget", renderMatrixModelCli); } catch (err) { m.error = err.message; text("hmSub", `Matrix render failed: ${err.message}`); }
         }
       }
     }
@@ -6063,14 +6115,39 @@
       ${ecLine}${lossLine}${priceLine}`;
   }
 
+  // Tooltip placement is coalesced to one pass per frame: every geometry read happens before the single
+  // transform write, and the tooltip box is only re-measured when its markup or the wrap width changed.
+  const paretoTipPos = { frame: 0, wrap: null, target: null };
+  function scheduleParetoTip(wrap, target) {
+    paretoTipPos.wrap = wrap;
+    paretoTipPos.target = target;
+    if (!paretoTipPos.frame) paretoTipPos.frame = requestAnimationFrame(flushParetoTip);
+  }
+  function cancelParetoTip(wrap) {
+    if (paretoTipPos.wrap !== wrap) return;
+    cancelAnimationFrame(paretoTipPos.frame);
+    Object.assign(paretoTipPos, { frame: 0, wrap: null, target: null });
+  }
+  function flushParetoTip() {
+    const { frame, wrap, target } = paretoTipPos;
+    cancelAnimationFrame(frame);
+    Object.assign(paretoTipPos, { frame: 0, wrap: null, target: null });
+    if (wrap?.isConnected && target?.isConnected) positionParetoHover(wrap, target);
+  }
+
   function positionParetoHover(wrap, target) {
     const tip = wrap.querySelector(".rt-pareto-hover-tip");
-    if (!tip || !wrap) return;
+    if (!tip) return;
     const rect = wrap.getBoundingClientRect();
     const trect = target.getBoundingClientRect();
+    let box = tip._tipBox;
+    if (!box || box.html !== tip._lastHtml || box.wrapW !== rect.width) {
+      box = { html: tip._lastHtml, wrapW: rect.width, w: tip.offsetWidth, h: tip.offsetHeight };
+      if (box.w && box.h) tip._tipBox = box;
+    }
     const pad = 6;
-    const tipW = Math.min(tip.offsetWidth || 240, Math.max(120, rect.width - pad * 2));
-    const tipH = tip.offsetHeight || 100;
+    const tipW = Math.min(box.w || 240, Math.max(120, rect.width - pad * 2));
+    const tipH = box.h || 100;
     const cx = trect.left - rect.left + trect.width / 2;
     const cy = trect.top - rect.top + trect.height / 2;
     const rightSpace = rect.width - (trect.right - rect.left) - 10;
@@ -6099,8 +6176,11 @@
     const maxTop = Math.min(rect.height - tipH - pad, vpMaxTop);
     const minTop = maxTop < pad ? vpMinTop : Math.max(pad, vpMinTop);
     top = Math.max(minTop, Math.min(Math.max(minTop, maxTop), top));
-    tip.style.left = `${Math.round(left)}px`;
-    tip.style.top = `${Math.round(top)}px`;
+    const transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
+    if (tip._tipTransform !== transform) {
+      tip._tipTransform = transform;
+      tip.style.transform = transform;
+    }
   }
 
   const PARETO_REAL_DOT_SEL = "circle.rt-pareto-dot, polygon.rt-pareto-diamond, rect.rt-pareto-cooldown, polygon.rt-pareto-censored-pt";
@@ -6151,13 +6231,14 @@
     }
     tip.classList.add("visible");
     tip.classList.toggle("is-sticky", sticky);
-    tip.setAttribute("aria-hidden", "false");
-    positionParetoHover(wrap, dot);
+    setAttr(tip, "aria-hidden", "false");
+    scheduleParetoTip(wrap, dot);
     dot.classList.add("hover-ring");
     wrap.querySelectorAll(`[data-pareto-for="${CSS.escape(key)}"]`).forEach(el => el.classList.add("is-hover-active"));
   }
 
   function hideParetoTip(wrap) {
+    if (wrap) cancelParetoTip(wrap);
     const tip = wrap?.querySelector(".rt-pareto-hover-tip");
     if (tip) {
       tip.classList.remove("visible", "is-sticky");
@@ -6179,6 +6260,7 @@
       const dot = findParetoRealDot(wrap, key);
       if (dot) {
         showParetoTip(wrap, dot, { sticky: true });
+        flushParetoTip(); // Freshly rebuilt wrap: place it now so the new tooltip never paints at the origin first.
         return;
       }
     }
@@ -6847,10 +6929,27 @@
 
   // Ladder requests deliberately own their sequence and errors: a missing/newer endpoint
   // must never disable the existing EC/Loss preview or mutate a policy draft.
+  // Only the Control tab's Comprehensive / Dispatch Ladder views read this payload. Anywhere else the
+  // request is skipped and the snapshot marked stale; ensureRoutingLadder() revalidates on the way back in.
+  const routingLadderWanted = () => state.tab === "control" && state.routing.ladder.viewMode !== "detail";
+  function ensureRoutingLadder() {
+    const ld = state.routing.ladder;
+    // A pending debounced draft preview fetches the ladder itself.
+    if (!routingLadderWanted() || ld.loading || rtPreviewTimer) return;
+    if (ld.stale || (!ld.data && !ld.error)) void fetchRoutingLadder({ silent: true });
+  }
+
   async function fetchRoutingLadder({ silent = false } = {}) {
     const rt = state.routing;
     const ld = rt.ladder;
     const seq = ++ld.seq;
+    if (!routingLadderWanted()) {
+      ld.loading = false;
+      ld.stale = true;
+      if (!silent) { ld.data = null; ld.error = ""; }
+      return;
+    }
+    ld.stale = false;
     // Polls retain the mounted snapshot (including focus, expanded tiers and scroll).
     // Interactive policy/simulation changes still invalidate their previous ranking.
     const keepSnapshot = silent && Boolean(ld.data);
@@ -6873,7 +6972,8 @@
     } finally {
       if (seq === ld.seq) {
         ld.loading = false;
-        if (ld.viewMode !== "detail") {
+        if (state.tab !== "control") state.dirtyTabs.add("control");
+        else if (ld.viewMode !== "detail") {
           const scroll = keepSnapshot ? { left: window.scrollX, top: window.scrollY } : null;
           renderRoutingLadder();
           if (scroll) window.scrollTo({ ...scroll, behavior: "instant" });
@@ -6990,13 +7090,28 @@
     return bits.join(" · ") || tr("No eligible cells", "无可派单元");
   }
 
+  // Keep in sync with the .rt-grid-matrix / .rt-grid-bands swap in panel.css: only the layout that
+  // breakpoint shows is mounted (the other one used to double the ladder's DOM).
+  const LADDER_BANDS_QUERY = "(max-width: 959px)";
+  let ladderBandsMq = null;
+  function ladderUsesBands() {
+    if (!ladderBandsMq && typeof window.matchMedia === "function") {
+      ladderBandsMq = window.matchMedia(LADDER_BANDS_QUERY);
+      ladderBandsMq.addEventListener?.("change", () => {
+        if (state.routing.ladder.viewMode === "ladder") paintIn("control", renderRoutingLadder);
+      });
+    }
+    return ladderBandsMq ? ladderBandsMq.matches : window.innerWidth <= 959;
+  }
+
   function renderDispatchGrid(data) {
     const ld = state.routing.ladder;
     const tiers = ["L1", "L2", "L3", "L4"];
-    const cols = Math.max(1, data.roles.length);
-    const desktop = `<div class="rt-grid-matrix" style="--rt-role-count:${cols}"><div class="rt-grid-corner">${esc(tr("Tier / Role", "等级 / 职能"))}</div>${data.roles.map(r => `<div class="rt-grid-colhead">${esc(ladderRoleLabel(r))}</div>`).join("")}${tiers.map(tier => `<div class="rt-grid-rail rt-tier-${tier}${ld.activeTier === tier ? " is-active" : ""}"><strong>${tier}</strong><small>${ladderFootprint(data, tier, true)}</small></div>${data.roles.map(role => ladderCellHtml(data, tier, role)).join("")}`).join("")}</div>`;
-    const mobile = `<div class="rt-grid-bands">${tiers.map(tier => `<details class="rt-tier-band rt-tier-${tier}${ld.activeTier === tier ? " is-active" : ""}" data-ladder-band="${tier}"${(ld.openTiers || ["L2", "L3"]).includes(tier) ? " open" : ""}><summary><strong>${tier}</strong><span class="rt-tier-footprint">${esc(ld.spotlightAgent ? ladderFootprint(data, tier) : tr(`${data.roles.filter(r => data.grid[tier]?.[r.id]?.applicable).length} dispatch roles`, `${data.roles.filter(r => data.grid[tier]?.[r.id]?.applicable).length} 个可派职能`))}</span></summary><div class="rt-tier-cells">${data.roles.map(role => ladderCellHtml(data, tier, role)).join("")}</div></details>`).join("")}</div>`;
-    return desktop + mobile;
+    if (!ladderUsesBands()) {
+      const cols = Math.max(1, data.roles.length);
+      return `<div class="rt-grid-matrix" style="--rt-role-count:${cols}"><div class="rt-grid-corner">${esc(tr("Tier / Role", "等级 / 职能"))}</div>${data.roles.map(r => `<div class="rt-grid-colhead">${esc(ladderRoleLabel(r))}</div>`).join("")}${tiers.map(tier => `<div class="rt-grid-rail rt-tier-${tier}${ld.activeTier === tier ? " is-active" : ""}"><strong>${tier}</strong><small>${ladderFootprint(data, tier, true)}</small></div>${data.roles.map(role => ladderCellHtml(data, tier, role)).join("")}`).join("")}</div>`;
+    }
+    return `<div class="rt-grid-bands">${tiers.map(tier => `<details class="rt-tier-band rt-tier-${tier}${ld.activeTier === tier ? " is-active" : ""}" data-ladder-band="${tier}"${(ld.openTiers || ["L2", "L3"]).includes(tier) ? " open" : ""}><summary><strong>${tier}</strong><span class="rt-tier-footprint">${esc(ld.spotlightAgent ? ladderFootprint(data, tier) : tr(`${data.roles.filter(r => data.grid[tier]?.[r.id]?.applicable).length} dispatch roles`, `${data.roles.filter(r => data.grid[tier]?.[r.id]?.applicable).length} 个可派职能`))}</span></summary><div class="rt-tier-cells">${data.roles.map(role => ladderCellHtml(data, tier, role)).join("")}</div></details>`).join("")}</div>`;
   }
 
   function ladderDeltaBreakdown(delta) {
@@ -7060,6 +7175,7 @@
   function renderRoutingLadder() {
     const rt = state.routing;
     const ld = rt.ladder;
+    if (state.tab !== "control") { state.dirtyTabs.add("control"); return; }
     syncRoutingViewMode();
     if (ld.viewMode === "detail") return;
     const comp = ld.viewMode === "comprehensive";
@@ -7152,6 +7268,7 @@
 
   function renderRoutingViz(pooledData) {
     const rt = state.routing;
+    if (state.tab !== "control") { state.dirtyTabs.add("control"); renderInsights(); return; }
     syncRoutingViewMode();
     if (rt.ladder.viewMode !== "detail") {
       syncRoutingVizToolbar([]);
@@ -7795,6 +7912,16 @@
     const rt = state.routing;
     const data = rt.data;
     syncRoutingDirtyUI();
+    if (state.tab !== "control") {
+      state.dirtyTabs.add("control");
+      if (!data) return;
+      const visibleDraft = routingPolicyDraft() || data.policy;
+      paintIn("budget", () => renderPricingPanel(data, visibleDraft));
+      syncLiveTwBadges();
+      // Main / Combos insights never read routing data.
+      if (state.tab === "insights" && state.insights.scope === "workers") renderInsights();
+      return;
+    }
     renderProposalsPanel(data);
     syncScheduleEditUI();
     if (!data) {
@@ -8025,8 +8152,9 @@
     rt.loading = true;
     rt.lastAttempt = Date.now();
     const qs = rt.simulateNoBurn ? "?simulate_no_burn=1" : "";
-    // Control L1..L4 slice rides along with the pooled payload under the same seq guard.
-    const tier = routingTierActive() ? rt.complexityTier : "";
+    // Control L1..L4 slice rides along with the pooled payload under the same seq guard. Background polls
+    // on other tabs skip it; ensureRoutingTierSlice() refetches when Control renders again.
+    const tier = routingTierActive() && (!silent || state.tab === "control") ? rt.complexityTier : "";
     const tierQs = new URLSearchParams({ complexity_tier: tier });
     if (rt.simulateNoBurn) tierQs.set("simulate_no_burn", "1");
     try {
@@ -8702,8 +8830,8 @@
   function syncLiveTwBadges() {
     if (!state.overview) return;
     const sig = twLiveSigNow();
-    if (sig !== twBudgetSig) renderBudget(state.overview);
-    if (sig !== twAgentsSig) renderAgents(state.overview);
+    if (sig !== twBudgetSig) paintIn("budget", () => renderBudget(state.overview));
+    if (sig !== twAgentsSig) paintIn("agents", () => renderAgents(state.overview));
   }
 
   // ---- Custom roles & task specialties (Control tab, host only) ----
@@ -9104,7 +9232,7 @@
     $(id)?.querySelectorAll("button[data-val]").forEach(button => {
       const on = button.dataset.val === String(value);
       button.classList.toggle("on", on);
-      button.setAttribute("aria-pressed", String(on));
+      setAttr(button, "aria-pressed", on);
     });
   }
 
@@ -9952,7 +10080,8 @@
     const ins = state.insights;
     const cardEl = cardId ? $(`ins-card-${cardId}`) : null;
     if (!cardEl) return;
-    const wasOpen = Boolean(ins.expandedCard);
+    const prevId = ins.expandedCard;
+    const wasOpen = Boolean(prevId);
     ins.expandedCard = cardId;
     ins.expandedFacetRole = facetRole || null;
     ins.expandedFromInline = Boolean(opts?.fromInline);
@@ -9964,12 +10093,14 @@
     }
     syncInsightsExpandUi();
     if (!wasOpen) cardEl.scrollTop = 0;
-    renderInsights();
+    if (prevId && prevId !== cardId) renderInsightCard(prevId);
+    renderInsightCard(cardId);
+    const drawnWidth = insightsBodyEl(cardId)?.clientWidth;
     if (cardId === "combo-flow") comboFlowRelayout();
-    // Re-measure after layout settles so SVG charts redraw at the expanded width/height.
+    // The .is-expanded geometry is already final above; redraw only if settling (scrollbar, fonts) changed the width.
     requestAnimationFrame(() => {
       if (state.insights.expandedCard !== cardId) return;
-      renderInsights();
+      if (insightsBodyEl(cardId)?.clientWidth !== drawnWidth) renderInsightCard(cardId);
       if (!wasOpen) {
         // Always open the modal at the top (Row 1 must not start scrolled under the sticky header) and never scroll on focus.
         const openEl = $(`ins-card-${cardId}`);
@@ -9996,12 +10127,13 @@
       if (grid) grid.style.minHeight = "";
     });
     syncInsightsExpandUi();
-    renderInsights();
+    renderInsightCard(id);
+    const drawnWidth = insightsBodyEl(id)?.clientWidth;
     if (id === "combo-flow") comboFlowRelayout();
     if (!restoreFocus) return;
     requestAnimationFrame(() => {
       if (state.insights.expandedCard) return;
-      renderInsights();
+      if (insightsBodyEl(id)?.clientWidth !== drawnWidth) renderInsightCard(id);
       const cardEl = $(`ins-card-${id}`);
       // Opened from the in-chart button: return focus there (not the header, which would scroll the page up).
       const inlineBtn = fromInline ? cardEl?.querySelector(".chart-inline-expand-btn") : null;
@@ -10010,17 +10142,54 @@
     });
   }
 
+  function insightsRenderCtx(scope) {
+    if (scope === "workers") {
+      const globalData = state.usage.data;
+      return { globalData, routingData: state.routing.data, rows: insightsStatRows(globalData, false).rows };
+    }
+    const mi = state.mainInsights;
+    return { data: mi.data, loading: mi.loading, error: mi.error, scope };
+  }
+
+  function renderInsightChart(chart, ctx) {
+    const body = insightsBodyEl(chart.id);
+    if (!body) return;
+    const hidden = state.insights.hidden.has(chart.id);
+    $(`ins-card-${chart.id}`)?.classList.toggle("hidden", hidden);
+    if (hidden) return;
+    try {
+      chart.render(body, ctx);
+    } catch (err) {
+      setHtml(body, `<div class="empty-state">${esc(t("Widget render failed: {error}", { error: err.message }))}</div>`);
+    }
+  }
+
+  // Redraw exactly one widget (expand / collapse); every other chart keeps its DOM.
+  function renderInsightCard(id) {
+    const chart = insightChartById(id);
+    const scope = state.insights.scope;
+    if (state.tab !== "insights" || !chart || chartScope(chart) !== scope) return;
+    renderInsightChart(chart, insightsRenderCtx(scope));
+    if (scope === "combos") comboHoverRefresh();
+    // In-chart expand buttons and family dimming live inside the markup that was just rebuilt.
+    syncInsightsExpandUi();
+    if (scope === "workers" || state.insights.agentPopOpen) applyInsightsFamilyFilterInPlace();
+  }
+
   function renderInsights() {
-    if (state.tab !== "insights") return;
+    if (state.tab !== "insights") { state.dirtyTabs.add("insights"); return; }
     const ins = state.insights;
     const scope = INSIGHTS_SCOPES.includes(ins.scope) ? ins.scope : "workers";
     ins.scope = scope;
+    if (ins.renderedScope !== scope) {
+      ins.renderedScope = scope;
+      ensureTabData({ entering: true }); // Main / Combos skip the worker datasets until this scope needs them.
+    }
     if (ins.expandedCard) {
       const openChart = insightChartById(ins.expandedCard);
       if (!openChart || chartScope(openChart) !== scope || ins.hidden.has(ins.expandedCard)) {
         // Keep keyboard focus on the clicked scope button / widget toggle; only close foreign-scope cards.
         closeInsightsExpand({ restoreFocus: false });
-        return;
       }
     }
     mountInsightCards();
@@ -10037,19 +10206,8 @@
         void loadMainInsights(false);
       }
       if (scope === "combos") comboSliceEnsure();
-      const ctx = { data: mi.data, loading: mi.loading, error: mi.error, scope };
-      INSIGHTS_REGISTRY.filter(c => chartScope(c) === scope).forEach(chart => {
-        const body = insightsBodyEl(chart.id);
-        if (!body) return;
-        const card = $(`ins-card-${chart.id}`);
-        if (card) card.classList.toggle("hidden", ins.hidden.has(chart.id));
-        if (ins.hidden.has(chart.id)) return;
-        try {
-          chart.render(body, ctx);
-        } catch (err) {
-          setHtml(body, `<div class="empty-state">${esc(t("Widget render failed: {error}", { error: err.message }))}</div>`);
-        }
-      });
+      const ctx = insightsRenderCtx(scope);
+      INSIGHTS_REGISTRY.filter(c => chartScope(c) === scope).forEach(chart => renderInsightChart(chart, ctx));
       if (scope === "combos") comboHoverRefresh();
       ensureMainChartsResizeObserver();
       syncInsightsExpandUi();
@@ -10065,23 +10223,8 @@
       && !ins.paretoSpecLoading && !(ins.paretoSpecError && ins.paretoSpecReqKey === insightsParetoSpecKey())) {
       void loadInsightsParetoSpecialty();
     }
-    const ctx = {
-      globalData,
-      routingData: state.routing.data,
-      rows: insightsStatRows(globalData, false).rows,
-    };
-    INSIGHTS_REGISTRY.filter(c => chartScope(c) === "workers").forEach(chart => {
-      const body = insightsBodyEl(chart.id);
-      if (!body) return;
-      const card = $(`ins-card-${chart.id}`);
-      if (card) card.classList.toggle("hidden", ins.hidden.has(chart.id));
-      if (ins.hidden.has(chart.id)) return;
-      try {
-        chart.render(body, ctx);
-      } catch (err) {
-        setHtml(body, `<div class="empty-state">${esc(t("Widget render failed: {error}", { error: err.message }))}</div>`);
-      }
-    });
+    const ctx = insightsRenderCtx("workers");
+    INSIGHTS_REGISTRY.filter(c => chartScope(c) === "workers").forEach(chart => renderInsightChart(chart, ctx));
     syncInsightsExpandUi();
     // Re-stamp family/agent dimming on whatever this pass (re)built: persists across tab switches, tier/role toggles and live polls.
     applyInsightsFamilyFilterInPlace();
@@ -10828,11 +10971,21 @@
     return parts.join(" ");
   }
 
+  // 65-point prior/posterior densities of the curve on screen, shared by painting and hover.
+  let capCurveMemo = { key: "", curves: null };
+  function capCurvesOf(m) {
+    const key = `${m.alpha0}|${m.beta0}|${m.alpha}|${m.beta}`;
+    if (capCurveMemo.key !== key) {
+      const prior = normalizedBetaPdf(m.alpha0, m.beta0, 65);
+      const post = normalizedBetaPdf(m.alpha, m.beta, 65);
+      capCurveMemo = { key, curves: { prior, post, sharedPeak: Math.max(prior.peak, post.peak) } };
+    }
+    return capCurveMemo.curves;
+  }
+
   function paintCapCurve(svg, m) {
     if (!svg || !m) return;
-    const prior = normalizedBetaPdf(m.alpha0, m.beta0, 65);
-    const post = normalizedBetaPdf(m.alpha, m.beta, 65);
-    const sharedPeak = Math.max(prior.peak, post.peak);
+    const { prior, post, sharedPeak } = capCurvesOf(m);
     const areaD = capCurvePath(post.pts, sharedPeak, true);
     svg.querySelector("#capPriorPath")?.setAttribute("d", capCurvePath(prior.pts, sharedPeak, false));
     svg.querySelector("#capPostArea")?.setAttribute("d", areaD);
@@ -11288,41 +11441,56 @@
     }
   }
 
+  // pointermove only records the cursor; one frame does all geometry reads, then all writes.
   function handleCapabilitySvgHover(event, bodyEl) {
+    const st = bodyEl?._capState;
+    if (!st) return;
+    st.hoverX = event.clientX;
+    if (!st.hoverFrame) st.hoverFrame = requestAnimationFrame(() => { st.hoverFrame = 0; paintCapabilityHover(bodyEl); });
+  }
+
+  function paintCapabilityHover(bodyEl) {
     const st = bodyEl?._capState;
     const model = st?.displayedModel;
     const svg = st?.refs?.svg;
-    if (!svg || !model) return;
+    if (!svg || !model || !svg.isConnected) return;
+    const tip = st.refs.tip;
+    const wrap = svg.parentElement;
+    // Reads. The tip is monospace on one line, so its width depends only on the text length: the frame after a
+    // new length first shows measures it, and every later frame reuses that.
     const rect = svg.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
+    const viewL = wrap?.scrollLeft || 0, viewW = wrap?.clientWidth || rect.width;
+    const widths = st.tipWidths || (st.tipWidths = new Map());
+    const shownLen = tip && !tip.hidden ? tip.textContent.length : 0;
+    if (shownLen && !widths.has(shownLen)) widths.set(shownLen, tip.offsetWidth || 210);
+
     const scale = Math.min(rect.width / 640, rect.height / 222);
     const offsetX = (rect.width - 640 * scale) / 2;
     const offsetY = (rect.height - 222 * scale) / 2;
-    const sx = (event.clientX - rect.left - offsetX) / scale;
+    const sx = (st.hoverX - rect.left - offsetX) / scale;
     if (sx < CAP_SVG.x0 - 6 || sx > CAP_SVG.x1 + 6) { hideCapabilitySvgHover(bodyEl); return; }
     const p = Math.max(0, Math.min(1, (sx - CAP_SVG.x0) / (CAP_SVG.x1 - CAP_SVG.x0)));
-    const prior = normalizedBetaPdf(model.alpha0, model.beta0, 65);
-    const post = normalizedBetaPdf(model.alpha, model.beta, 65);
-    const sharedPeak = Math.max(prior.peak, post.peak);
+    const { prior, post, sharedPeak } = capCurvesOf(model);
     const nearestY = nearestPdfAt(post.pts, p);
     const y = CAP_SVG.yBase - Math.max(0, Math.min(1, nearestY / sharedPeak)) * CAP_SVG.maxH;
-    const hover = svg.querySelector("#capHoverG");
-    hover?.setAttribute("visibility", "visible");
+
+    // Writes.
+    setAttr(svg.querySelector("#capHoverG"), "visibility", "visible");
     const hl = svg.querySelector("#capHoverLine");
     if (hl) { hl.setAttribute("x1", sx.toFixed(2)); hl.setAttribute("x2", sx.toFixed(2)); }
     const hd = svg.querySelector("#capHoverDot");
     if (hd) { hd.setAttribute("cx", sx.toFixed(2)); hd.setAttribute("cy", y.toFixed(2)); }
-    const tip = st.refs.tip;
-    if (tip) {
-      tip.hidden = false;
-      tip.textContent = `P = ${(p * 100).toFixed(1)}% · ${t("Prior")} f(x)=${nearestPdfAt(prior.pts, p).toFixed(2)} · ${t("Posterior")} f(x)=${nearestY.toFixed(2)}`;
-      const wrap = tip.offsetParent || svg.parentElement;
-      const viewL = wrap?.scrollLeft || 0, viewW = wrap?.clientWidth || rect.width, tipW = tip.offsetWidth || 210;
-      const px = Math.max(viewL + 8, Math.min(viewL + viewW - tipW - 8, event.clientX - rect.left + 14));
-      const py = Math.max(4, offsetY + y * scale - 30);
-      tip.style.left = `${px}px`;
-      tip.style.top = `${py}px`;
-    }
+    if (!tip) return;
+    const label = `P = ${(p * 100).toFixed(1)}% · ${t("Prior")} f(x)=${nearestPdfAt(prior.pts, p).toFixed(2)} · ${t("Posterior")} f(x)=${nearestY.toFixed(2)}`;
+    tip.hidden = false;
+    setText(tip, label);
+    const tipW = widths.get(label.length) || 210;
+    const px = Math.max(viewL + 8, Math.min(viewL + viewW - tipW - 8, st.hoverX - rect.left + 14));
+    const py = Math.max(4, offsetY + y * scale - 30);
+    tip.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0)`;
+    // First time at this text length: settle once more with the measured width.
+    if (!widths.has(label.length) && !st.hoverFrame) st.hoverFrame = requestAnimationFrame(() => { st.hoverFrame = 0; paintCapabilityHover(bodyEl); });
   }
 
   function nearestPdfAt(pts, p) {
@@ -11332,8 +11500,9 @@
 
   function hideCapabilitySvgHover(bodyEl) {
     const st = bodyEl?._capState;
-    st?.refs?.svg?.querySelector("#capHoverG")?.setAttribute("visibility", "hidden");
-    if (st?.refs?.tip) st.refs.tip.hidden = true;
+    if (st?.hoverFrame) { cancelAnimationFrame(st.hoverFrame); st.hoverFrame = 0; }
+    setAttr(st?.refs?.svg?.querySelector("#capHoverG"), "visibility", "hidden");
+    if (st?.refs?.tip && !st.refs.tip.hidden) st.refs.tip.hidden = true;
   }
 
   function selectCapabilityRow(key) {
@@ -13482,14 +13651,22 @@
   }
 
   // ---- Desktop Bezier overlay (calm fixed widths via CSS; never scaled by volume) ----
-  let comboFlowRO = null, comboFlowFrame = 0, comboFlowCanvasEl = null, comboFlowData = null, comboHoverKey = null, comboPivotTimer = null;
+  let comboFlowRO = null, comboFlowROTarget = null, comboFlowFrame = 0, comboFlowCanvasEl = null, comboFlowData = null, comboFlowDataSig = "", comboHoverKey = null, comboPivotTimer = null;
   function comboFlowBind(canvas, data) {
     comboFlowCanvasEl = canvas;
     comboFlowData = data;
+    // Everything the drawn SVG depends on besides geometry (tooltips are localized, hence the language).
+    comboFlowDataSig = JSON.stringify([language, data.active,
+      data.edges.map(e => [e.g, e.aSt, e.a, e.bSt, e.b, e.live > 0, Boolean(e.parallel), e.total]),
+      data.knots.map(k => [k.key, k.active, k.ep])]);
     if (typeof ResizeObserver !== "undefined") {
       if (!comboFlowRO) comboFlowRO = new ResizeObserver(() => comboFlowSchedule());
-      comboFlowRO.disconnect();
-      comboFlowRO.observe(canvas);
+      // Stay attached across redraws; re-target only when a re-render replaced the canvas element.
+      if (comboFlowROTarget !== canvas) {
+        if (comboFlowROTarget) comboFlowRO.unobserve(comboFlowROTarget);
+        comboFlowRO.observe(canvas);
+        comboFlowROTarget = canvas;
+      }
     }
     comboFlowSchedule();
   }
@@ -13544,18 +13721,26 @@
     if (!canvas || !data || !canvas.isConnected) return;
     const svg = canvas.querySelector(".combo-flow-svg");
     if (!svg) return;
+    // Read batch: all rects before any SVG write.
     const cr = canvas.getBoundingClientRect();
-    if (cr.width < 2 || cr.height < 2) { svg.setAttribute("hidden", ""); svg.textContent = ""; return; }
+    if (cr.width < 2 || cr.height < 2) { svg.setAttribute("hidden", ""); svg.textContent = ""; svg._flowSig = ""; return; }
     const horizontal = comboFlowUseHorizontal(canvas);
-    svg.removeAttribute("hidden");
-    svg.classList.toggle("is-vertical", !horizontal);
-    svg.setAttribute("viewBox", `0 0 ${cr.width.toFixed(1)} ${cr.height.toFixed(1)}`);
+    const f = v => v.toFixed(1);
     const anchors = new Map();
+    let sig = `${horizontal ? "h" : "v"}|${f(cr.width)}x${f(cr.height)}`;
     canvas.querySelectorAll(".combo-node[data-combo-node]").forEach(el => {
       const r = el.getBoundingClientRect();
-      anchors.set(`${el.dataset.comboNode}|${el.dataset.comboModel}`, { l: r.left - cr.left, r: r.right - cr.left, y: r.top - cr.top + r.height / 2 });
+      const key = `${el.dataset.comboNode}|${el.dataset.comboModel}`;
+      const a = { l: r.left - cr.left, r: r.right - cr.left, y: r.top - cr.top + r.height / 2 };
+      anchors.set(key, a);
+      sig += `;${key}@${f(a.l)},${f(a.r)},${f(a.y)}`;
     });
-    const f = v => v.toFixed(1);
+    sig += `#${comboFlowDataSig}`;
+    if (svg._flowSig === sig) return; // Same geometry and data: the drawn edges (and their hover classes) still stand.
+    svg._flowSig = sig;
+    svg.removeAttribute("hidden");
+    svg.classList.toggle("is-vertical", !horizontal);
+    svg.setAttribute("viewBox", `0 0 ${f(cr.width)} ${f(cr.height)}`);
     if (!horizontal) { svg.innerHTML = comboFlowRailsSvg(data, anchors, f); return; }
     const bez = (x1, y1, x2, y2, dy = 0) => { const dx = (x2 - x1) * 0.5; return `M${f(x1)} ${f(y1 + dy)} C${f(x1 + dx)} ${f(y1 + dy)} ${f(x2 - dx)} ${f(y2 + dy)} ${f(x2)} ${f(y2 + dy)}`; };
     const rank = e => (data.active ? (e.live > 0 ? 2 : 0) : 1);
@@ -13580,10 +13765,10 @@
     svg.innerHTML = parts.join("");
   }
   // Bidirectional hover sync: pure class toggles, SVG ribbons are never rebuilt.
-  function comboSetPathHover(key) {
+  function comboSetPathHover(key, force = false) {
     key = key || null;
-    // Clearing is unconditional: a live refresh that kept the DOM (setHtml skip) must never leave stuck dimming.
-    if (key !== null && comboHoverKey === key) return;
+    // comboHoverRefresh() forces the clear: a live refresh that kept the DOM (setHtml skip) must never leave stuck dimming.
+    if (!force && comboHoverKey === key) return;
     comboHoverKey = key;
     const root = $("insightsComboGrid");
     if (!root) return;
@@ -13616,8 +13801,8 @@
     const key = comboHoverKey;
     comboHoverKey = null;
     const root = $("insightsComboGrid");
-    if (key && root && [...root.querySelectorAll("[data-combo-pt-key]")].some(el => el.dataset.comboPtKey === key)) comboSetPathHover(key);
-    else comboSetPathHover(null);
+    if (key && root && [...root.querySelectorAll("[data-combo-pt-key]")].some(el => el.dataset.comboPtKey === key)) comboSetPathHover(key, true);
+    else comboSetPathHover(null, true);
   }
   const comboHoverIndexCache = new WeakMap();
   function comboHoverIndexOf(comp) {
@@ -14707,17 +14892,16 @@
       ${misses ? `<span class="pills">${misses}</span>` : ""}`);
   }
 
+  function renderUsageCacheBar() {
+    if (state.usage.data) renderCacheSummary(state.usage.data);
+    else setHtml($("cacheSummaryBar"), "");
+  }
+
   function renderUsage() {
-    const data = state.usage.data;
-    if (data) {
-      renderCacheSummary(data);
-      renderScorecard(data);
-    } else {
-      setHtml($("cacheSummaryBar"), "");
-      renderScorecard(null);
-    }
-    if (state.overview) renderBudget(state.overview);
-    renderInsights();
+    paintIn("workers", renderUsageCacheBar);
+    if (state.overview) paintIn("budget", () => renderBudget(state.overview));
+    // The scorecard is a Workers-scope widget, so renderInsights() paints it. Main / Combos never read worker usage.
+    if (state.tab !== "insights" || state.insights.scope === "workers") renderInsights();
   }
 
   // ---- Dispatch ledger ----
@@ -15007,23 +15191,23 @@
     };
     const ledgerDecorate = (trEl, w) => {
       if (w.kind === "run") {
-        trEl.classList.add("clickable");
-        trEl.classList.remove("is-main-row");
-        trEl.dataset.runId = w.row.run_id;
+        trEl.classList.toggle("clickable", true);
+        trEl.classList.toggle("is-main-row", false);
+        setAttr(trEl, "data-run-id", w.row.run_id);
         delete trEl.dataset.mainConvId;
-        trEl.tabIndex = 0;
-        trEl.setAttribute("role", "button");
-        trEl.setAttribute("aria-label", tr(`Run details: ${w.row.agent_id} ${fmtTime(w.row.ts)}`, `运行详情：${w.row.agent_id} ${fmtTime(w.row.ts)}`));
+        setAttr(trEl, "tabindex", 0);
+        setAttr(trEl, "role", "button");
+        setAttr(trEl, "aria-label", tr(`Run details: ${w.row.agent_id} ${fmtTime(w.row.ts)}`, `运行详情：${w.row.agent_id} ${fmtTime(w.row.ts)}`));
       } else if (w.kind === "main") {
         const convId = mainConvIdOf(w.row);
         delete trEl.dataset.runId;
-        trEl.classList.add("is-main-row");
+        trEl.classList.toggle("is-main-row", true);
         if (convId) {
-          trEl.classList.add("clickable");
-          trEl.dataset.mainConvId = convId;
-          trEl.tabIndex = 0;
-          trEl.setAttribute("role", "button");
-          trEl.setAttribute("aria-label", tr(`Main session details: ${w.row.model_short || w.row.model || "agy-main"} ${fmtTime(w.row.updated_at)}`, `主会话详情：${w.row.model_short || w.row.model || "agy-main"} ${fmtTime(w.row.updated_at)}`));
+          trEl.classList.toggle("clickable", true);
+          setAttr(trEl, "data-main-conv-id", convId);
+          setAttr(trEl, "tabindex", 0);
+          setAttr(trEl, "role", "button");
+          setAttr(trEl, "aria-label", tr(`Main session details: ${w.row.model_short || w.row.model || "agy-main"} ${fmtTime(w.row.updated_at)}`, `主会话详情：${w.row.model_short || w.row.model || "agy-main"} ${fmtTime(w.row.updated_at)}`));
         } else {
           trEl.classList.remove("clickable");
           delete trEl.dataset.mainConvId;
@@ -15090,7 +15274,7 @@
     } finally {
       if (seq === u.seq) {
         u.loading = false;
-        try { renderUsage(); renderLedger(); } catch (err) { u.error = err.message; text("usageStatus", `Usage render failed: ${err.message}`); }
+        try { renderUsage(); paintIn("workers", renderLedger); } catch (err) { u.error = err.message; text("usageStatus", `Usage render failed: ${err.message}`); }
       }
     }
   }
@@ -15571,7 +15755,7 @@
       btn.hidden = !showPhone;
       if (showPhone) {
         const count = Number(lan.devices || 0);
-        btn.textContent = count > 0 ? tr(`Phone (${count})`, `手机 (${count})`) : tr("Phone", "手机");
+        setText(btn, count > 0 ? tr(`Phone (${count})`, `手机 (${count})`) : tr("Phone", "手机"));
       }
     }
     if (!showPhone && state.phoneOpen) {
@@ -15790,12 +15974,36 @@
     }
   }
 
+  // Registry fields the routing controls render (exclusion, deny, preference, authority, schedule targets).
+  // "" means no overview yet, so an empty registry ("[]") still counts as a first arrival.
+  function agentRegistrySig(overview) {
+    if (!overview) return "";
+    const agents = overview.agents?.registry?.agents || {};
+    return JSON.stringify(Object.keys(agents).sort().map(id => {
+      const a = agents[id] || {};
+      return [id, a.pool, a.route, a.model];
+    }));
+  }
+
   function renderAll(overview) {
+    const registrySig = agentRegistrySig(overview);
+    const registryChanged = registrySig !== state.registrySig;
+    state.registrySig = registrySig;
     state.overview = overview;
-    renderBudget(overview);
-    renderControl(overview);
-    renderAgents(overview);
-    renderWorkersAndLedger(overview);
+    // Header (live-worker badge, freshness, phone) on every tab; tab bodies only while visible.
+    renderTopMeta(overview);
+    updateFreshness();
+    if (!state.dirty.pools) state.focusMode = overview.gate?.active_focus?.mode === "exclude" ? "exclude" : "only";
+    if (state.drawerOpen && !canManageAgents(overview)) closeDrawer(true);
+    paintIn("budget", () => renderBudget(overview));
+    paintIn("control", () => {
+      renderControl(overview);
+      // /api/routing can land before the first overview; repaint its registry-backed selectors from the cached
+      // payload (no refetch). renderRouting() reads the policy draft, so unsaved edits survive.
+      if (registryChanged && state.routing.data) renderRouting();
+    });
+    paintIn("agents", () => renderAgents(overview));
+    paintIn("workers", () => renderWorkersAndLedger(overview));
     renderPhoneUI(overview);
     if (state.run.open && state.run.kind === "main" && state.run.convId) {
       const freshMain = mainSessionsOf(overview).find(m => mainConvIdOf(m) === state.run.convId);
@@ -15818,7 +16026,7 @@
       if (sequence !== state.reqSeq) return false;
       state.offline = false;
       state.receivedAt = Date.now();
-      $("errBanner")?.classList.remove("visible");
+      $("errBanner")?.classList.toggle("visible", false);
       if (overview?.brand) applyBrand(overview.brand, overview.host_label, overview.host_short);
       renderAll(overview);
       return true;
@@ -15850,9 +16058,10 @@
       revokePhonesBtn: state.phoneBusy,
     };
     Object.entries(controls).forEach(([id, disabled]) => {
-      if ($(id)) $(id).disabled = disabled;
+      const el = $(id);
+      if (el && el.disabled !== disabled) el.disabled = disabled;
     });
-    document.querySelectorAll("#segEnabled button, #segCjk button, #focusModeSeg button, [data-burn-pool], [data-edit-agent], [data-del-agent], [data-confirm-agent], [data-dc-del], [data-confirm-stale-agent], [data-kill-worker], [data-confirm-worker], [data-cancel-confirm], [data-clear-session-lock]").forEach(button => { button.disabled = busy; });
+    document.querySelectorAll("#segEnabled button, #segCjk button, #focusModeSeg button, [data-burn-pool], [data-edit-agent], [data-del-agent], [data-confirm-agent], [data-dc-del], [data-confirm-stale-agent], [data-kill-worker], [data-confirm-worker], [data-cancel-confirm], [data-clear-session-lock]").forEach(button => { if (button.disabled !== busy) button.disabled = busy; });
   }
 
   async function mutate(path, method, payload, onSaved, message) {
@@ -16524,10 +16733,81 @@
     updateBusyUI();
   }
 
+  // ---- Tab-aware data ----
+  // Datasets each tab actually shows. /api/overview (3s, header + live workers) and the ladder
+  // (ensureRoutingLadder) are handled separately; everything else is fetched and polled only while needed.
+  const TAB_DATASETS = {
+    usage: { every: USAGE_POLL_MS, store: () => state.usage, load: () => loadUsage() },
+    heatmap: { every: HEATMAP_POLL_MS, store: () => state.heatmap, load: () => loadHeatmap() },
+    matrix: { every: HEATMAP_POLL_MS, store: () => state.matrix, load: () => loadMatrix() },
+    // A dirty draft owns the routing payload: background refreshes must never replace its preview.
+    routing: { every: HEATMAP_POLL_MS, store: () => state.routing, load: () => loadRouting({ silent: true }), blocked: () => state.routing.dirty },
+  };
+
+  function activeTabDatasets() {
+    switch (state.tab) {
+      // Below-the-fold cards wait for the first overview so it is never queued behind heavier requests.
+      case "budget": return state.overviewSettled ? ["usage", state.heatmap.view === "matrix" ? "matrix" : "heatmap", "routing"] : [];
+      case "agents": return state.overviewSettled ? ["routing"] : []; // Time-window badges.
+      case "control": return ["routing"];
+      case "insights": return state.insights.scope === "workers" ? ["usage", "routing"] : []; // Main / Combos self-load.
+      case "workers": return ["usage"];
+      default: return [];
+    }
+  }
+
+  // Start whatever the active tab still misses and refresh what has aged out. In-flight loads are left alone,
+  // so boot, tab switches and the 1s tick can all call this without stacking requests.
+  function ensureTabData({ entering = false } = {}) {
+    if (state.reloadingAuth) return;
+    activeTabDatasets().forEach(name => {
+      const { every, store, load, blocked } = TAB_DATASETS[name];
+      const ds = store();
+      if (ds.loading || blocked?.()) return;
+      if (!ds.started || (entering && !ds.data) || Date.now() - ds.lastAttempt >= every) void load();
+    });
+    ensureRoutingLadder();
+  }
+
+  // Repaint one tab from cached state (language switch, or data that changed while it was hidden).
+  function renderTab(tab) {
+    const ov = state.overview;
+    state.dirtyTabs.delete(tab);
+    if (tab === "budget") {
+      if (ov) renderBudget(ov);
+      renderHeatmapDaily();
+      const rt = state.routing;
+      if (rt.data) renderPricingPanel(rt.data, routingPolicyDraft() || rt.data.policy);
+    } else if (tab === "control") {
+      if (ov) renderControl(ov);
+      renderRouting();
+    } else if (tab === "agents") {
+      if (ov) renderAgents(ov);
+      else renderDiscover();
+    } else if (tab === "workers") {
+      renderUsageCacheBar();
+      if (ov) renderWorkersAndLedger(ov);
+      else renderLedger();
+    } else if (tab === "insights") {
+      renderInsights();
+    }
+    updateBusyUI();
+  }
+
   function selectTab(tab, writeHash = true, focus = false) {
     if (tab === "runs") tab = "workers";
+    const next = tabs.includes(tab) ? tab : "budget";
     const prevTab = state.tab;
-    state.tab = tabs.includes(tab) ? tab : "budget";
+    if (state.tabReady && next === prevTab) {
+      // Re-selecting the active tab, including the hashchange echo of our own location.hash write below.
+      if (writeHash && location.hash !== `#${next}`) location.hash = next;
+      if (focus) $(`tab-${next}`)?.focus();
+      // "Open Main Scorecard" jumps may retarget the Insights scope without leaving the tab.
+      if (next === "insights" && state.insights.renderedScope !== state.insights.scope) renderInsights();
+      return;
+    }
+    state.tabReady = true;
+    state.tab = next;
     if (prevTab !== state.tab) dismissParetoActiveTip();
     if (prevTab !== state.tab && state.insights.agentPopOpen) setInsightsAgentPop(false);
     if (prevTab !== state.tab && state.tab !== "insights") stopCapabilityPlayback(true);
@@ -16545,12 +16825,9 @@
       if (view) view.hidden = name !== state.tab;
     });
     if (writeHash && location.hash !== `#${state.tab}`) location.hash = state.tab;
-    if ((state.tab === "budget" || state.tab === "control") && !state.routing.data && !state.routing.loading) void loadRouting();
-    if (state.tab === "insights") {
-      if (!state.usage.data && !state.usage.loading) void loadUsage();
-      if (!state.routing.data && !state.routing.loading) void loadRouting();
-      renderInsights();
-    }
+    ensureTabData({ entering: true });
+    // Insights charts depend on the viewport, which may have changed while hidden, so they always re-measure on entry.
+    if (state.tab === "insights" || state.dirtyTabs.has(state.tab)) renderTab(state.tab);
     maybeLoadDiscover();
   }
 
@@ -16616,13 +16893,13 @@
     syncWorkersGroupBtn();
     updateFreshness();
     updateDirtyUI();
-    if (state.overview) renderAll(state.overview);
-    renderUsage();
+    tabs.forEach(name => state.dirtyTabs.add(name));
+    if (state.overview) {
+      renderTopMeta(state.overview);
+      renderPhoneUI(state.overview);
+    }
     if (state.bl && state.drawerOpen) renderBaselineSet();
-    renderHeatmapDaily();
-    renderRouting();
-    renderInsights();
-    renderDiscover();
+    renderTab(state.tab);
     if (state.run.open) {
       if (state.run.kind === "main") renderMainSheet();
       else renderRunSheet();
@@ -16652,6 +16929,8 @@
     const updateHeader = () => document.querySelector(".topbar")?.classList.toggle("scrolled", window.scrollY > 4);
     window.addEventListener("scroll", updateHeader, { passive: true });
     updateHeader();
+    // Must precede the first selectTab(), which may already request /api/usage for this window.
+    state.usage.days = window.matchMedia?.("(max-width: 640px)").matches ? 7 : 14;
     selectTab(location.hash.slice(1), false);
     window.addEventListener("hashchange", () => selectTab(location.hash.slice(1), false));
     document.querySelectorAll(".nav-tab[data-tab]").forEach(button => {
@@ -17468,7 +17747,6 @@
       updateConfirmActions();
     });
     // Phase 1 observability: 16-week Daily heatmap + Matrix usage card, ledger rows, run sheet.
-    state.usage.days = window.matchMedia?.("(max-width: 640px)").matches ? 7 : 14;
     on("hmViewTabs", "click", event => {
       const btn = event.target.closest("button[data-hm-view]");
       if (!btn || btn.dataset.hmView === state.heatmap.view) return;
@@ -18144,8 +18422,8 @@
       const btn = event.target.closest("button[data-view]");
       if (!btn || !["comprehensive", "ladder", "detail"].includes(btn.dataset.view)) return;
       state.routing.ladder.viewMode = btn.dataset.view;
+      ensureRoutingLadder();
       renderRoutingViz(state.routing.data);
-      if (btn.dataset.view !== "detail" && !state.routing.ladder.data && !state.routing.ladder.loading && !state.routing.ladder.error) void fetchRoutingLadder();
     });
     on("rtLadderBox", "click", handleRoutingLadderClick);
     on("rtLadderBox", "change", event => {
@@ -18670,9 +18948,10 @@
     appRoot?.addEventListener("scroll", event => {
       if (!event.target.classList?.contains("rt-pareto-scroll") || !state.routing.paretoActiveTip) return;
       const wrap = event.target.closest(".rt-pareto-wrap");
+      if (paretoTipPos.frame && paretoTipPos.wrap === wrap) return; // Already repositioning this frame.
       if (!wrap?.querySelector(".rt-pareto-hover-tip.is-sticky.visible")) return;
       const dot = findParetoRealDot(wrap, state.routing.paretoActiveTip);
-      if (dot) positionParetoHover(wrap, dot);
+      if (dot) scheduleParetoTip(wrap, dot);
     }, true);
     on("rtSimBurnBtn", "click", () => {
       state.routing.simulateNoBurn = !state.routing.simulateNoBurn;
@@ -18684,9 +18963,6 @@
       state.routing.showAllVariants = !state.routing.showAllVariants;
       renderRoutingViz(state.routing.data);
     });
-    renderUsage();
-    renderHeatmapDaily();
-    renderRouting();
     document.addEventListener("keydown", event => {
       if (event.key === "Escape") {
         if (state.guide.open) { event.preventDefault(); closeGuideDrawer(); }
@@ -18713,35 +18989,22 @@
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) return;
       void loadOverview();
-      if (state.usage.started && !state.usage.loading && Date.now() - state.usage.lastAttempt >= USAGE_POLL_MS) void loadUsage();
-      if (state.heatmap.started && !state.heatmap.loading && Date.now() - state.heatmap.lastAttempt >= HEATMAP_POLL_MS) void loadHeatmap();
-      if (state.matrix.started && !state.matrix.loading && Date.now() - state.matrix.lastAttempt >= HEATMAP_POLL_MS) void loadMatrix();
-      if (state.routing.started && !state.routing.loading && !state.routing.dirty && Date.now() - state.routing.lastAttempt >= HEATMAP_POLL_MS) void loadRouting({ silent: true });
+      ensureTabData();
     });
     updateDirtyUI();
+    // selectTab() above already started the active tab's primary datasets; this only adds what is still missing.
     void loadOverview().finally(() => {
-      if (!state.reloadingAuth) {
-        void loadUsage();
-        void loadHeatmap();
-        void loadRouting();
-      }
+      state.overviewSettled = true;
+      ensureTabData();
     });
     state.pollTimer = setInterval(() => {
       if (!document.hidden && !state.mutating && !state.refreshing && !state.loading) void loadOverview();
     }, 3000);
     setInterval(() => {
-      if (!document.hidden) {
-        updateFreshness();
-        updatePairCodeCountdown();
-        const u = state.usage;
-        if (u.started && !u.loading && Date.now() - u.lastAttempt >= USAGE_POLL_MS) void loadUsage();
-        const h = state.heatmap;
-        if (h.started && !h.loading && Date.now() - h.lastAttempt >= HEATMAP_POLL_MS) void loadHeatmap();
-        const m = state.matrix;
-        if (m.started && !m.loading && Date.now() - m.lastAttempt >= HEATMAP_POLL_MS) void loadMatrix();
-        const rt = state.routing;
-        if (rt.started && !rt.loading && !rt.dirty && Date.now() - rt.lastAttempt >= HEATMAP_POLL_MS) void loadRouting({ silent: true });
-      }
+      if (document.hidden) return;
+      updateFreshness();
+      updatePairCodeCountdown();
+      ensureTabData();
     }, 1000);
   }
 

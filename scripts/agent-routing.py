@@ -2099,21 +2099,58 @@ def _burn_inspector(executor, candidates, reviewers, role, override, review_over
     return result
 
 
-def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None, now=None, role_overrides=None,
-                     conv_id=None, live_fx=None, only_roles=None, observed_30d_api_usd=None, complexity_tier='',
-                     observed_30d_main_api_usd=None):
-    if complexity_tier not in ('', 'all', *fleet_metrics.COMPLEXITY_TIERS):
-        raise ValueError('Invalid complexity_tier')
-    tier_filter = complexity_tier if complexity_tier in fleet_metrics.COMPLEXITY_TIERS else ''
+def prepare_routing_inputs(budget_mod, reg_mod, *, policy=None, conv_id=None, now=None, live_fx=None,
+                           observed_30d_api_usd=None, observed_30d_main_api_usd=None):
+    """Load every input evaluate_routing needs exactly once, for reuse across evaluations.
+
+    The result is an immutable snapshot: evaluate_routing(_prepared=...) only reads it, so
+    callers may share one dict across complexity tiers but must not mutate it either.
+    """
     cur = time.time() if now is None else now
-    if not _number(cur) or type(simulate_no_burn) is not bool:
+    if not _number(cur):
         raise ValueError('Invalid now or simulate_no_burn')
-    defaults, registry = _defaults(), _registry(reg_mod)
+    registry = _registry(reg_mod)
     if policy is None:
         policy = load_policy(reg_mod, registry=registry)
     else:
         _validate_patch(policy, check_billing_graph=False)
-        policy = _normalize_overrides(_merge(_default_policy(defaults), policy))
+        policy = _normalize_overrides(_merge(_default_policy(), policy))
+    view = budget_mod if callable(getattr(budget_mod, 'evaluate_budget', None)) else _LegacyReadOnlyBudget(budget_mod, reg_mod, registry)
+    snap = view.get_snapshot(refresh=False, now=cur)
+    ev = view.evaluate_budget(snap, now=cur, **({'conv_id': conv_id} if conv_id is not None else {}))
+    return dict(now=cur, reg_data=registry, policy=policy, snapshot=snap, budget_ev=ev,
+                runs=budget_mod.load_runs(limit=None, days=None, now=cur),
+                outcomes=budget_mod.load_outcomes(), prices=budget_mod.load_prices(),
+                live_fx=live_fx, observed_30d_api_usd=observed_30d_api_usd,
+                observed_30d_main_api_usd=observed_30d_main_api_usd, validate_json=True)
+
+
+def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None, now=None, role_overrides=None,
+                     conv_id=None, live_fx=None, only_roles=None, observed_30d_api_usd=None, complexity_tier='',
+                     observed_30d_main_api_usd=None, _prepared=None):
+    """Score every role from one input snapshot.
+
+    _prepared (from prepare_routing_inputs) replaces all loading and is authoritative for
+    policy, conv_id, FX and observed spend; validate_json=False skips the output check for
+    callers that validate their own final payload.
+    """
+    if complexity_tier not in ('', 'all', *fleet_metrics.COMPLEXITY_TIERS):
+        raise ValueError('Invalid complexity_tier')
+    tier_filter = complexity_tier if complexity_tier in fleet_metrics.COMPLEXITY_TIERS else ''
+    if now is None:
+        now = time.time() if _prepared is None else _prepared['now']
+    cur = now
+    if not _number(cur) or type(simulate_no_burn) is not bool:
+        raise ValueError('Invalid now or simulate_no_burn')
+    prepared = _prepared if _prepared is not None else prepare_routing_inputs(
+        budget_mod, reg_mod, policy=policy, conv_id=conv_id, now=cur, live_fx=live_fx,
+        observed_30d_api_usd=observed_30d_api_usd, observed_30d_main_api_usd=observed_30d_main_api_usd)
+    defaults, registry = _defaults(), prepared['reg_data']
+    # The policy is echoed in the result, so a shared snapshot needs its own copy.
+    policy = prepared['policy'] if _prepared is None else copy.deepcopy(prepared['policy'])
+    live_fx = prepared['live_fx']
+    observed_30d_api_usd = prepared['observed_30d_api_usd']
+    observed_30d_main_api_usd = prepared['observed_30d_main_api_usd']
     if role_overrides is not None:
         request_patch = {'role_overrides': role_overrides}
         _validate_patch(request_patch, context=policy)
@@ -2127,12 +2164,8 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
         # Review's blind-spot gate depends on the planned project-coding writer.
         if 'review' in only_roles and policy['blind_spot_review']:
             only_roles.add('project-coding')
-    view = budget_mod if callable(getattr(budget_mod, 'evaluate_budget', None)) else _LegacyReadOnlyBudget(budget_mod, reg_mod, registry)
-    snap = view.get_snapshot(refresh=False, now=cur)
-    ev = view.evaluate_budget(snap, now=cur, **({'conv_id': conv_id} if conv_id is not None else {}))
-    runs = budget_mod.load_runs(limit=None, days=None, now=cur)
-    outcomes = budget_mod.load_outcomes()
-    prices = budget_mod.load_prices()
+    snap, ev = prepared['snapshot'], prepared['budget_ev']
+    runs, outcomes, prices = prepared['runs'], prepared['outcomes'], prepared['prices']
     # A rolling 30-day window; role aliases map only to their own action role.
     # Unknown/empty roles remain separate, as does unknown thinking effort.
     runs = [row for row in runs if _number(row.get('ts')) and cur - 30 * 86400 <= row['ts'] <= cur]
@@ -2726,7 +2759,8 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
                               stale=bool(ev.get('stale', True)), focus_pool=focus, focus_rule=focus_rule))
     if tier_filter:
         result['complexity_tier'] = tier_filter
-    json.dumps(result, allow_nan=False)
+    if prepared.get('validate_json', True):
+        json.dumps(result, allow_nan=False)
     return result
 
 
@@ -2794,11 +2828,13 @@ def build_dispatch_ladder(budget_mod, reg_mod, *, policy=None, simulate_no_burn=
     common = dict(policy=policy, conv_id=conv_id, now=cur, live_fx=live_fx,
                   observed_30d_api_usd=observed_30d_api_usd,
                   observed_30d_main_api_usd=observed_30d_main_api_usd)
+    # One ledger/registry/budget load serves all tiers; only the final payload is validated.
+    prepared = dict(prepare_routing_inputs(budget_mod, reg_mod, **common), validate_json=False)
     live_by_tier = {}
     for t in _LADDER_TIERS:
         tid = t['id']
         live_by_tier[tid] = evaluate_routing(budget_mod, reg_mod, simulate_no_burn=simulate_no_burn,
-                                             complexity_tier=tid, **common)
+                                             complexity_tier=tid, _prepared=prepared, **common)
 
     first = live_by_tier['L1']
     live_engine = first['live_engine']
@@ -8194,6 +8230,76 @@ def run_self_tests():
                   and all(a['coverage_pct'] == round(100.0 * sum(lad_cust['weights'][k] for k in a['cells']), 1)
                           for a in lad_cust['agents'])
                   and got_loss_agents == expected_loss_agents)
+
+            # Shared prepared inputs: one load, bit-identical output, untouched snapshot.
+            def unprepared_eval(*args, _prepared=None, **kw):
+                return orig_eval_routing(*args, **kw)
+
+            l_counts = {}
+
+            def counted(name):
+                loader = getattr(l_budget, name)
+
+                def load(*args, **kw):
+                    l_counts[name] = l_counts.get(name, 0) + 1
+                    return loader(*args, **kw)
+                return load
+
+            l_loaders = ('get_snapshot', 'evaluate_budget', 'load_runs', 'load_outcomes', 'load_prices')
+            l_counting = SimpleNamespace(**{name: counted(name) for name in l_loaders})
+            prep_pol = _merge(l_custom_pol, {'mode': 'manual', 'blind_spot_review': True, 'usd_cny_rate': None,
+                                             'role_overrides': {'project-coding': {'pin': pin_pair}}})
+            prep_inputs = dict(conv_id='prep-conv', now=now, live_fx={'rate': 7.1, 'source': 'fixture'},
+                               observed_30d_api_usd={'p_sonnet': 900.0},
+                               observed_30d_main_api_usd={'p_opus': 40.0})
+            prep_same, prep_counts, eager_counts = [], [], []
+            l_snap['pools']['p_sonnet']['state'] = 'EXPIRING_SURPLUS'
+            try:
+                for _pol, _sim in ((l_base_pol, False), (l_base_pol, True), (prep_pol, False), (asym_pol, False)):
+                    l_counts.clear()
+                    shared = build_dispatch_ladder(l_counting, reg, policy=_pol, simulate_no_burn=_sim, **prep_inputs)
+                    prep_counts.append(dict(l_counts))
+                    l_counts.clear()
+                    with patch.dict(globals(), {'evaluate_routing': unprepared_eval}):
+                        eager = build_dispatch_ladder(l_counting, reg, policy=_pol, simulate_no_burn=_sim, **prep_inputs)
+                    eager_counts.append(dict(l_counts))
+                    prep_same.append(json.dumps(shared) == json.dumps(eager))
+                snapshot_inputs = prepare_routing_inputs(l_budget, reg, policy=prep_pol, **prep_inputs)
+                frozen_inputs = copy.deepcopy(snapshot_inputs)
+                tier_same = []
+                for _tier in ('', 'L1', 'L2', 'L3', 'L4'):
+                    for _extra in ({}, {'role_overrides': {'review': {'deadline_s': 77}}}):
+                        via_prepared = evaluate_routing(l_budget, reg, complexity_tier=_tier,
+                                                        _prepared=snapshot_inputs, **_extra)
+                        direct = evaluate_routing(l_budget, reg, policy=prep_pol, complexity_tier=_tier,
+                                                  **prep_inputs, **_extra)
+                        tier_same.append(json.dumps(via_prepared) == json.dumps(direct))
+                        via_prepared['policy']['role_overrides'].clear()
+            finally:
+                l_snap['pools']['p_sonnet']['state'] = 'NORMAL'
+            check('ladder: shared prepared inputs are bit-identical to loading every tier separately',
+                  len(prep_same) == 4 and all(prep_same))
+            check('ladder: prepared inputs load ledger, outcomes, prices and budget exactly once for all tiers',
+                  all(counts == dict.fromkeys(l_loaders, 1) for counts in prep_counts)
+                  and all(counts == dict.fromkeys(l_loaders, 5) for counts in eager_counts))
+            check('evaluate_routing: _prepared matches a direct call per tier and never mutates the shared snapshot',
+                  len(tier_same) == 10 and all(tier_same) and snapshot_inputs == frozen_inputs)
+
+            with patch.object(json, 'dumps', wraps=json.dumps) as dumps_spy:
+                def strict_checks(key):
+                    # 'role_order' marks an evaluation payload, 'grid' the finished ladder.
+                    return sum(isinstance(c.args[0], dict) and key in c.args[0] and c.kwargs == {'allow_nan': False}
+                               for c in dumps_spy.call_args_list)
+
+                evaluate_routing(l_budget, reg, _prepared=dict(snapshot_inputs, validate_json=False))
+                skipped = strict_checks('role_order')
+                evaluate_routing(l_budget, reg, _prepared=snapshot_inputs)
+                validated = strict_checks('role_order')
+                dumps_spy.reset_mock()
+                build_dispatch_ladder(l_budget, reg, policy=l_base_pol, now=now)
+                ladder_checks = strict_checks('role_order'), strict_checks('grid')
+            check('ladder: per-tier JSON validation is skipped while the final payload is still checked',
+                  skipped == 0 and validated == 1 and ladder_checks == (0, 1))
 
         check('all routing self-tests make zero network/subprocess calls', all(not guard.called for guard in guards))
     for name, ok in tests:

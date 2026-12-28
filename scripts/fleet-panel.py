@@ -20,6 +20,7 @@ from collections import OrderedDict
 import copy
 from contextlib import contextmanager, nullcontext
 import datetime
+import gzip
 import shlex
 try:
     import fcntl
@@ -69,6 +70,12 @@ DEVICE_ACCESS_SEC = 30 * 86400.0
 MAX_PAIRED_DEVICES = 16
 FX_TTL_SEC = 6 * 3600.0
 NATIVE_STALE_SEC = 7200.0
+GZIP_MIN_BYTES = 1024
+RESPONSE_TTL_SEC = 15.0
+OVERVIEW_TTL_SEC = 1.5
+# POST endpoints that evaluate drafts without persisting anything; every other
+# POST/PUT/DELETE drops the response cache before its reply is written.
+READ_ONLY_POSTS = frozenset(('/api/routing', '/api/routing/preview', '/api/routing/ladder'))
 _INTERFACE_CACHE: Optional[Tuple[float, List[Tuple[str, str]]]] = None
 _INTERFACE_LOCK = threading.Lock()
 
@@ -1518,6 +1525,144 @@ def _with_run_context(budget_mod, runs: List[Dict[str, Any]]) -> List[Dict[str, 
     return result
 
 
+def _file_revision(path: Any) -> Tuple[int, int]:
+    try:
+        info = os.stat(path)
+    except (OSError, ValueError, TypeError):
+        return (0, 0)
+    return (info.st_mtime_ns, info.st_size)
+
+
+def _data_revision(budget_mod, reg_mod, gate_mod) -> Tuple[Tuple[str, int, int], ...]:
+    """Cheap stat-only token that changes whenever any file behind the cached GETs changes.
+
+    Paths are part of the token, so re-pointed config/budget directories never share entries.
+    """
+    budget_dir = budget_mod._budget_dir()
+    prices = os.environ.get('AGY_PRICES_FILE') or os.environ.get('AGY_PRICES_CATALOG')
+    paths = (
+        budget_mod._ledger_path(),
+        os.path.join(budget_dir, 'outcomes.jsonl'),
+        os.path.join(budget_dir, 'main_outcomes.jsonl'),
+        budget_mod._overrides_path(),
+        budget_mod._snapshot_path(),
+        os.path.join(budget_dir, 'cli-history-cache.json'),
+        os.environ.get('AGY_TAXONOMY_PROPOSALS') or os.path.join(budget_dir, 'taxonomy-proposals.json'),
+        os.path.expanduser(prices) if prices else budget_mod._config_path('prices.json', 'AGY_PRICES_FILE'),
+        reg_mod._config_path('agents.json', 'AGY_AGENTS_REGISTRY', fallback=True),
+        reg_mod._config_path('routing.json', 'AGY_ROUTING_CONFIG', fallback=False),
+        gate_mod._config_path('english-gate.json', 'AGY_FLEET_CONFIG'),
+    )
+    return tuple((path, *_file_revision(path)) for path in paths)
+
+
+def _workers_revision() -> Tuple[int, int]:
+    """(count, digest) over worker status files; any write, add or removal changes it."""
+    found = []
+    try:
+        with os.scandir(_workers_dir()) as entries:
+            for entry in entries:
+                if entry.name.endswith('.json'):
+                    try:
+                        info = entry.stat()
+                    except OSError:
+                        continue
+                    found.append((entry.name, info.st_mtime_ns, info.st_size))
+    except OSError:
+        return (0, 0)
+    return (len(found), hash(tuple(sorted(found))))
+
+
+class _CachedBody:
+    """Serialized response bytes plus their lazily compressed twin."""
+
+    def __init__(self, raw: bytes) -> None:
+        self.raw = raw
+        self.stored_at = 0.0
+        self.ttl = 0.0
+        self._gzipped: Optional[bytes] = None
+
+    def gzipped(self) -> bytes:
+        if self._gzipped is None:  # A racing duplicate compression is harmless.
+            self._gzipped = _gzip_bytes(self.raw)
+        return self._gzipped
+
+
+class _Flight:
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.body: Optional[_CachedBody] = None
+        self.error: Optional[BaseException] = None
+
+
+class _ResponseCache:
+    """Bounded TTL cache of response bytes with one computation per concurrently requested key."""
+
+    WAIT_SEC = 60.0
+
+    def __init__(self, max_entries: int = 24) -> None:
+        self.max_entries = max_entries
+        self._lock = threading.Lock()
+        self._generation = 0
+        self._entries: "OrderedDict[Any, _CachedBody]" = OrderedDict()
+        self._flights: Dict[Any, _Flight] = {}
+
+    def clear(self) -> None:
+        """Forget everything, including results still being computed from pre-clear state."""
+        with self._lock:
+            self._generation += 1
+            self._entries.clear()
+            self._flights.clear()
+
+    def get(self, key: Any, ttl: float, compute: Callable[[], bytes]) -> _CachedBody:
+        with self._lock:
+            entry = self._entries.get(key)
+            # A wall clock stepped backwards counts as expired rather than extending the TTL.
+            if entry is not None and 0 <= time.time() - entry.stored_at < entry.ttl:
+                self._entries.move_to_end(key)
+                return entry
+            flight = self._flights.get(key)
+            leader = flight is None
+            if leader:
+                flight = self._flights[key] = _Flight()
+            generation = self._generation
+        if not leader:
+            if not flight.done.wait(self.WAIT_SEC):
+                return _CachedBody(compute())  # Never let one stuck leader wedge its followers.
+            if flight.error is not None:
+                raise flight.error
+            return flight.body
+        try:
+            body = _CachedBody(compute())
+            body.stored_at, body.ttl = time.time(), ttl
+            flight.body = body
+        except BaseException as exc:
+            flight.error = exc if isinstance(exc, Exception) else RuntimeError('response computation aborted')
+            raise
+        finally:
+            with self._lock:
+                if self._flights.get(key) is flight:
+                    del self._flights[key]
+                if flight.body is not None and generation == self._generation:
+                    self._store(key, flight.body)
+            flight.done.set()
+        return body
+
+    def _store(self, key: Any, body: _CachedBody) -> None:
+        # Caller holds _lock. Superseded revisions expire here instead of piling up.
+        now = time.time()
+        for old in [k for k, e in self._entries.items() if not 0 <= now - e.stored_at < e.ttl]:
+            del self._entries[old]
+        self._entries[key] = body
+        self._entries.move_to_end(key)
+        while len(self._entries) > self.max_entries:
+            self._entries.popitem(last=False)
+
+
+def _gzip_bytes(raw: bytes) -> bytes:
+    return gzip.compress(raw, compresslevel=5, mtime=0)
+
+
 def _evaluate_budget_payload(
     budget_mod,
     reg_data: Dict[str, Any],
@@ -1913,6 +2058,12 @@ class FleetHTTPServer(ThreadingHTTPServer):
         self._heatmap_expires = 0.0
         self._heatmap_day = None
         self._heatmap_responses = {}
+        self._heatmap_rev = 0  # Bumped per completed scan; part of the routing cache key.
+        self._heatmap_refresh_lock = threading.Lock()
+        self._heatmap_refresh_in_flight = False
+        self._heatmap_retry_mono = 0.0
+        self._heatmap_thread: Optional[threading.Thread] = None
+        self.response_cache = _ResponseCache()
         self.write_lock = threading.Lock()
         self.refresh_lock = threading.Lock()
         self.refresh_state_lock = threading.Lock()
@@ -1981,7 +2132,51 @@ class FleetHTTPServer(ThreadingHTTPServer):
             self._heatmap_responses.clear()
             self._heatmap_day = day
             self._heatmap_expires = time.monotonic() + 30.0
+            self._heatmap_rev += 1  # Last, so a reader of the new revision also sees the new buckets.
         return self._heatmap_buckets
+
+    def maybe_refresh_heatmap_async(self, now: Optional[float] = None) -> bool:
+        """Start one background history scan if the buckets are missing or expired; never blocks.
+
+        Routing prices observed spend from these buckets, so its polls must keep them fresh
+        even while no client requests /api/heatmap. Returns True only when a scan was started.
+        """
+        if not self.auto_refresh:
+            return False
+        cur = time.time() if now is None else now
+        day = time.strftime('%Y-%m-%d', time.localtime(cur))
+        mono = time.monotonic()
+        if self._heatmap_buckets is None:
+            if self.history_roots is not None and not self.history_roots:
+                return False  # Explicitly empty roots: there is no history to warm up.
+        elif mono < self._heatmap_expires and day == self._heatmap_day:
+            return False
+        with self._heatmap_refresh_lock:
+            if self.stop_event.is_set() or self._heatmap_refresh_in_flight or mono < self._heatmap_retry_mono:
+                return False
+            self._heatmap_refresh_in_flight = True
+            worker = threading.Thread(target=self._bg_refresh_heatmap, name="fleet-heatmap-refresh", daemon=True)
+            self._heatmap_thread = worker
+            try:
+                worker.start()
+            except Exception:
+                self._heatmap_refresh_in_flight = False
+                self._heatmap_thread = None
+                return False
+        return True
+
+    def _bg_refresh_heatmap(self) -> None:
+        try:
+            with self.heatmap_lock:
+                if not self.stop_event.is_set():
+                    self._ensure_heatmap_buckets(time.time())
+        except Exception:
+            # Keep serving the last buckets; without a delay every poll would rescan.
+            with self._heatmap_refresh_lock:
+                self._heatmap_retry_mono = time.monotonic() + 30.0
+        finally:
+            with self._heatmap_refresh_lock:
+                self._heatmap_refresh_in_flight = False
 
     def heatmap_json(self, *, weeks=16, metric='tokens', provider='', model='', source='',
                      include_agy=False, agy_scope=None, history_scope='all') -> bytes:
@@ -2057,13 +2252,10 @@ class FleetHTTPServer(ThreadingHTTPServer):
             return provider
 
         try:
-            buckets = None
-            if self.heatmap_lock.acquire(blocking=False):
-                try:
-                    if self._heatmap_buckets is not None:
-                        buckets = list(self._heatmap_buckets)
-                finally:
-                    self.heatmap_lock.release()
+            # Scans replace this list and never mutate it, so no lock is needed; taking it would
+            # drop to the coarser disk cache for as long as a background scan runs.
+            cached = self._heatmap_buckets
+            buckets = list(cached) if cached is not None else None
             warm = buckets is not None
             if buckets is None:
                 buckets = []
@@ -2178,13 +2370,10 @@ class FleetHTTPServer(ThreadingHTTPServer):
         cutoff = time.strftime('%Y-%m-%d', time.localtime(now_ts - 29 * 86400))
         by_provider: Dict[str, float] = {}
         try:
-            buckets = None
-            if self.heatmap_lock.acquire(blocking=False):
-                try:
-                    if self._heatmap_buckets is not None:
-                        buckets = list(self._heatmap_buckets)
-                finally:
-                    self.heatmap_lock.release()
+            # Scans replace this list and never mutate it, so no lock is needed; taking it would
+            # drop to the coarser disk cache for as long as a background scan runs.
+            cached = self._heatmap_buckets
+            buckets = list(cached) if cached is not None else None
             if buckets is None:
                 cache_path = os.path.join(self.budget_mod._budget_dir(), 'cli-history-cache.json')
                 cached_files = self.history_mod._read_cache(cache_path)
@@ -2289,6 +2478,8 @@ class FleetHTTPServer(ThreadingHTTPServer):
             scheduler = self._scheduler_thread
         with self.fx_lock:
             fx_worker = self._fx_thread
+        with self._heatmap_refresh_lock:
+            heatmap_worker = self._heatmap_thread
         # Never hold the state lock while the collector's finally block drains.
         if scheduler and scheduler is not threading.current_thread() and scheduler.is_alive():
             scheduler.join(timeout=2.0)
@@ -2296,6 +2487,8 @@ class FleetHTTPServer(ThreadingHTTPServer):
             worker.join(timeout=2.0)
         if fx_worker and fx_worker is not threading.current_thread() and fx_worker.is_alive():
             fx_worker.join(timeout=2.0)
+        if heatmap_worker and heatmap_worker is not threading.current_thread() and heatmap_worker.is_alive():
+            heatmap_worker.join(timeout=2.0)
 
     def _valid_fx_rec(self, rec: Any) -> Optional[Dict[str, Any]]:
         if not isinstance(rec, dict):
@@ -2625,17 +2818,64 @@ class FleetHTTPServer(ThreadingHTTPServer):
         finally:
             self._finish_refresh_job()
 
+    def clear_response_cache(self) -> None:
+        self.response_cache.clear()
+
+    def encode_json(self, payload: Any) -> bytes:
+        safe = self.budget_mod._sanitize_telemetry(payload)
+        return json.dumps(safe, ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+    def cached_json(self, name: str, params: Any, compute: Callable[[], Any], *,
+                    ttl: float = RESPONSE_TTL_SEC) -> _CachedBody:
+        """Serialized compute() result, shared while the data revision and params are unchanged."""
+        history_rev = None
+        if name.startswith('/api/routing'):
+            # Routing consumes scanned history: keep it fresh and miss as soon as a scan lands.
+            self.maybe_refresh_heatmap_async()
+            history_rev = self._heatmap_rev
+        key = (name, id(self.budget_mod), _data_revision(self.budget_mod, self.reg_mod, self.gate_mod),
+               history_rev, params)
+        return self.response_cache.get(key, ttl, lambda: self.encode_json(compute()))
+
+    def observed_spend_kwargs(self) -> Dict[str, Any]:
+        """Observed-spend arguments shared by the cached routing GETs."""
+        return dict(observed_30d_api_usd=self.observed_30d_api_eq(),
+                    observed_30d_main_api_usd=self.observed_30d_main_api_eq())
+
+    def _overview_payload(self, snap: Any, now: float) -> Dict[str, Any]:
+        return build_overview(
+            self.budget_mod, self.reg_mod, self.gate_mod, snapshot=snap, now=now,
+            history_mod=self.history_mod, agy_sessions_dir=self.agy_sessions_dir, routing_mod=self.routing_mod,
+        )
+
     def overview(self) -> Dict[str, Any]:
         now = time.time()
         snap = self._cached_snapshot()
         self.maybe_auto_refresh(snap, now=now)
-        ov = build_overview(
-            self.budget_mod, self.reg_mod, self.gate_mod, snapshot=snap, now=now,
-            history_mod=self.history_mod, agy_sessions_dir=self.agy_sessions_dir, routing_mod=self.routing_mod,
-        )
+        ov = self._overview_payload(snap, now)
         with self.refresh_state_lock:
             ov["budget"]["refreshing"] = self.refresh_in_flight
         return ov
+
+    def overview_body(self) -> _CachedBody:
+        """Viewer-independent overview bytes; every poll still drives the auto-refresh check."""
+        # Read revisions before the data: a write in between then costs a miss, never a stale hit.
+        workers = _workers_revision()
+        revision = _data_revision(self.budget_mod, self.reg_mod, self.gate_mod)
+        now = time.time()
+        snap = self._cached_snapshot()
+        self.maybe_auto_refresh(snap, now=now)
+        with self.refresh_state_lock:
+            refreshing = self.refresh_in_flight
+
+        def compute() -> bytes:
+            ov = self._overview_payload(snap, now)
+            ov["budget"]["refreshing"] = refreshing
+            return self.encode_json(ov)
+
+        key = ('overview', id(self.budget_mod), revision, workers, refreshing,
+               tuple(sorted(resolve_panel_brand().items())))
+        return self.response_cache.get(key, OVERVIEW_TTL_SEC, compute)
 
 
 def _json_errors(method):
@@ -2659,35 +2899,83 @@ class FleetHandler(BaseHTTPRequestHandler):
 
     timeout = 10.0
     server: FleetHTTPServer  # type: ignore[assignment]
+    _mutating = False  # Set per authorized write; its reply drops the response cache.
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return
 
     def _send_json(self, code: int, payload: Any, headers: Optional[Dict[str, str]] = None) -> None:
-        safe = self.server.budget_mod._sanitize_telemetry(payload)
-        raw = json.dumps(safe, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        self._send_json_bytes(code, raw, headers)
+        self._send_json_bytes(code, self.server.encode_json(payload), headers)
 
     def _send_json_bytes(self, code: int, raw: bytes, headers: Optional[Dict[str, str]] = None) -> None:
-        self._responded = True
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        for name, value in (headers or {}).items():
-            self.send_header(name, value)
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(raw)
+        self._send_body(code, "application/json; charset=utf-8", raw, headers)
+
+    def _send_cached_json(self, body: _CachedBody) -> None:
+        self._send_body(200, "application/json; charset=utf-8", body.raw, compress=body.gzipped)
 
     def _send_html(self, code: int, html: str) -> None:
-        raw = html.encode("utf-8")
+        self._send_body(code, "text/html; charset=utf-8", html.encode("utf-8"))
+
+    def _accepts_gzip(self) -> bool:
+        for part in ",".join(self.headers.get_all("Accept-Encoding") or ()).split(","):
+            coding, _, params = part.partition(";")
+            if coding.strip().lower() == "gzip":
+                return re.fullmatch(r"\s*q\s*=\s*0(?:\.0*)?\s*", params, flags=re.I) is None
+        return False
+
+    def _send_body(self, code: int, content_type: str, raw: bytes, headers: Optional[Dict[str, str]] = None, *,
+                   cache_control: str = "no-store", compress: Optional[Callable[[], bytes]] = None) -> None:
+        """Write one text response, gzip-encoded when the client accepts it and the size justifies it."""
+        if self._mutating:
+            # Before the reply, so the client's next GET can never see pre-write bytes.
+            self.server.clear_response_cache()
+        compressible = len(raw) >= GZIP_MIN_BYTES
+        encoded = compressible and self.command != "HEAD" and self._accepts_gzip()
+        body = (compress() if compress is not None else _gzip_bytes(raw)) if encoded else raw
         self._responded = True
         self.send_response(code)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Type", content_type)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        if compressible:
+            self.send_header("Vary", "Accept-Encoding")
+        if encoded:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache_control)
         self.end_headers()
-        self.wfile.write(raw)
+        self.wfile.write(body)
+
+    def _send_static(self, path: str, content_type: str, *, variant: str = "",
+                     render: Optional[Callable[[bytes], bytes]] = None) -> None:
+        """Serve a file with a revalidating ETag; variant covers inputs other than the file itself."""
+        with open(path, "rb") as f:
+            # Stat before reading: a concurrent edit yields a stale tag, so the next load refetches.
+            info = os.fstat(f.fileno())
+            tag = f"{info.st_mtime_ns:x}-{info.st_size:x}"
+            if variant:
+                tag += "-" + hashlib.sha256(variant.encode("utf-8")).hexdigest()[:12]
+            # Weak: identity and gzip bodies share one validator.
+            etag = f'W/"{tag}"'
+            if self._etag_matches(etag):
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Vary", "Accept-Encoding")
+                self.end_headers()
+                return
+            raw = f.read()
+        self._send_body(200, content_type, render(raw) if render is not None else raw,
+                        {"ETag": etag}, cache_control="no-cache")
+
+    def _etag_matches(self, etag: str) -> bool:
+        def opaque(tag: str) -> str:
+            tag = tag.strip()
+            return tag[2:] if tag.startswith("W/") else tag
+
+        wanted = self.headers.get("If-None-Match")
+        return wanted is not None and any(
+            tag.strip() == "*" or opaque(tag) == opaque(etag) for tag in wanted.split(","))
 
     def read_cookie(self, name: str) -> Optional[str]:
         for part in (self.headers.get("Cookie") or "").split(";"):
@@ -2871,9 +3159,12 @@ class FleetHandler(BaseHTTPRequestHandler):
             html_path = os.path.join(PLUGIN_ROOT, "static", "panel.html")
             if os.path.isfile(html_path):
                 brand_info = resolve_panel_brand()
-                with open(html_path, "r", encoding="utf-8") as f:
-                    self._send_html(200, _render_branded_html(
-                        f.read(), brand_info["brand"], brand_info["host_label"], brand_info["host_short"]))
+                self._send_static(
+                    html_path, "text/html; charset=utf-8",
+                    variant=json.dumps([APP_VERSION, brand_info], sort_keys=True),
+                    render=lambda raw: _render_branded_html(
+                        raw.decode("utf-8"), brand_info["brand"], brand_info["host_label"],
+                        brand_info["host_short"]).encode("utf-8"))
             else:
                 self._send_html(200, "<!doctype html><title>agy-fleet</title><h1>agy-fleet panel</h1>")
             return
@@ -2885,14 +3176,7 @@ class FleetHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"ok": False, "error": f"Static asset not found: {fname}"})
                 return
             ctype = "text/css; charset=utf-8" if fname.endswith(".css") else "application/javascript; charset=utf-8"
-            with open(fpath, "rb") as f:
-                raw = f.read()
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(raw)
+            self._send_static(fpath, ctype)
             return
 
         if path == "/api/health":
@@ -2913,19 +3197,21 @@ class FleetHandler(BaseHTTPRequestHandler):
 
         if path == "/api/overview":
             try:
-                overview = self.server.overview()
-                overview["viewer"] = {"local": self.is_local_client, "trusted_local": self.is_trusted_local,
-                                      "can_manage_agents": bool(self.is_trusted_local or self.device is not None)}
+                base = self.server.overview_body().raw
+                # Viewer and pairing state differ per request, so they never enter the shared bytes.
+                personal: Dict[str, Any] = {"viewer": {
+                    "local": self.is_local_client, "trusted_local": self.is_trusted_local,
+                    "can_manage_agents": bool(self.is_trusted_local or self.device is not None)}}
                 if self.device is not None:
-                    overview["viewer"]["access_expires_at"] = self.device["expires_at"]
+                    personal["viewer"]["access_expires_at"] = self.device["expires_at"]
                 if self.is_trusted_local:
-                    overview["lan"] = {"enabled": bool(self.server.lan),
+                    personal["lan"] = {"enabled": bool(self.server.lan),
                                        "urls": self.server.lan_urls() if self.server.lan else [],
                                        "networks": (list(self.server.lan_networks) if self.server.lan
                                                     else read_lan_settings()["networks"]),
                                        "devices": self.server.device_count(),
                                        "pairing": self.server.pairing_status()}
-                self._send_json(200, overview)
+                self._send_json_bytes(200, base[:-1] + b", " + self.server.encode_json(personal)[1:])
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
             return
@@ -2939,12 +3225,17 @@ class FleetHandler(BaseHTTPRequestHandler):
             sim = (qs.get('simulate_no_burn') or [''])[0] in ('1', 'true')
             conv_id = (qs.get('conv_id') or [''])[0].strip()[:200]
             try:
-                payload = self.server.routing_mod.evaluate_routing(
-                    self.server.budget_mod, self.server.reg_mod,
-                    simulate_no_burn=sim, conv_id=conv_id or None, live_fx=self.server.get_live_fx(),
-                    observed_30d_api_usd=self.server.observed_30d_api_eq(),
-                    observed_30d_main_api_usd=self.server.observed_30d_main_api_eq(), **tier_kwargs)
-                self._send_json(200, {'ok': True, 'routing': payload} if path.endswith('/preview') else payload)
+                live_fx = self.server.get_live_fx()
+
+                def compute_routing():
+                    payload = self.server.routing_mod.evaluate_routing(
+                        self.server.budget_mod, self.server.reg_mod,
+                        simulate_no_burn=sim, conv_id=conv_id or None, live_fx=live_fx,
+                        **self.server.observed_spend_kwargs(), **tier_kwargs)
+                    return {'ok': True, 'routing': payload} if path.endswith('/preview') else payload
+
+                self._send_cached_json(self.server.cached_json(
+                    path, (sim, conv_id, tier_kwargs.get('complexity_tier', ''), repr(live_fx)), compute_routing))
             except Exception as exc:
                 self._send_json(500, {'ok': False, 'error': str(exc)})
             return
@@ -2953,13 +3244,12 @@ class FleetHandler(BaseHTTPRequestHandler):
             sim = (qs.get('simulate_no_burn') or [''])[0] in ('1', 'true')
             conv_id = (qs.get('conv_id') or [''])[0].strip()[:200]
             try:
-                payload = self.server.routing_mod.build_dispatch_ladder(
-                    self.server.budget_mod, self.server.reg_mod,
-                    simulate_no_burn=sim, conv_id=conv_id or None,
-                    live_fx=self.server.get_live_fx(),
-                    observed_30d_api_usd=self.server.observed_30d_api_eq(),
-                    observed_30d_main_api_usd=self.server.observed_30d_main_api_eq())
-                self._send_json(200, payload)
+                live_fx = self.server.get_live_fx()
+                self._send_cached_json(self.server.cached_json(
+                    path, (sim, conv_id, repr(live_fx)),
+                    lambda: self.server.routing_mod.build_dispatch_ladder(
+                        self.server.budget_mod, self.server.reg_mod, simulate_no_burn=sim,
+                        conv_id=conv_id or None, live_fx=live_fx, **self.server.observed_spend_kwargs())))
             except ValueError as exc:
                 self._send_json(400, {'ok': False, 'error': str(exc)})
             except Exception as exc:
@@ -3074,15 +3364,20 @@ class FleetHandler(BaseHTTPRequestHandler):
                 filters = {k: (qs.get(k) or [''])[0] for k in ('pool', 'role', 'specialty', 'mode', 'outcome', 'agent', 'date')}
                 if complexity_tier in ('L1', 'L2', 'L3', 'L4'):
                     filters['complexity_tier'] = complexity_tier
-                reg = self.server.reg_mod
-                reg_data = reg.load_registry(reg._config_path('agents.json', 'AGY_AGENTS_REGISTRY', fallback=True))
-                budget = self.server.budget_mod
-                snap = _load_json_safe(budget._snapshot_path(), {'pools': {}})
-                now = time.time()
-                payload = budget.build_usage_report(snap, days=days, metric=metric, reg_data=reg_data, now=now, **filters)
-                payload['runs'] = _with_run_context(budget, payload.get('runs') or [])
-                payload.setdefault('ok', True)
-                self._send_json(200, payload)
+
+                def compute_usage():
+                    reg = self.server.reg_mod
+                    reg_data = reg.load_registry(reg._config_path('agents.json', 'AGY_AGENTS_REGISTRY', fallback=True))
+                    budget = self.server.budget_mod
+                    snap = _load_json_safe(budget._snapshot_path(), {'pools': {}})
+                    payload = budget.build_usage_report(snap, days=days, metric=metric, reg_data=reg_data,
+                                                        now=time.time(), **filters)
+                    payload['runs'] = _with_run_context(budget, payload.get('runs') or [])
+                    payload.setdefault('ok', True)
+                    return payload
+
+                self._send_cached_json(self.server.cached_json(
+                    path, (days, metric, tuple(sorted(filters.items()))), compute_usage))
             except Exception as exc:
                 self._send_json(500, {'ok': False, 'error': str(exc)})
             return
@@ -3171,6 +3466,7 @@ class FleetHandler(BaseHTTPRequestHandler):
         path = parsed.path
         if not self._authorize(path):
             return
+        self._mutating = path not in READ_ONLY_POSTS
         if path in ("/api/pair/code", "/api/pair/revoke"):
             if not self.server.lan:
                 self._send_json(409, {"ok": False, "error": "Phone access is off. Start it with /fleet lan."})
@@ -3566,6 +3862,7 @@ class FleetHandler(BaseHTTPRequestHandler):
         path = parsed.path
         if not self._authorize(path):
             return
+        self._mutating = True
         for collection in ('roles', 'specialties'):
             prefix = '/api/routing/' + collection + '/'
             if path.startswith(prefix):
@@ -4362,8 +4659,9 @@ def run_self_tests() -> int:
         def sendall(self, raw):
             self.output.extend(raw)
 
-    def http_req(url: str, method: str = "GET", body: Any = None, headers: Optional[Dict[str, str]] = None,
-                 *, server=None, client_ip="127.0.0.1", local_ip=None, with_headers=False):
+    def wire_req(url: str, method: str = "GET", body: Any = None, headers: Optional[Dict[str, str]] = None,
+                 *, server=None, client_ip="127.0.0.1", local_ip=None):
+        """(status, headers, undecoded body) of one in-memory request."""
         parsed = urllib.parse.urlsplit(url)
         hdrs = dict(headers or {})
         hdrs.setdefault("Host", parsed.netloc)
@@ -4377,9 +4675,12 @@ def run_self_tests() -> int:
         FleetHandler(conn, (client_ip, 12345), srv if server is None else server)
         response_head, payload = bytes(conn.output).split(b"\r\n\r\n", 1)
         status = int(response_head.split(b" ", 2)[1])
+        return status, dict(line.decode("latin-1").split(": ", 1) for line in response_head.split(b"\r\n")[1:]), payload
+
+    def http_req(*args, with_headers=False, **kwargs):
+        status, response_headers, payload = wire_req(*args, **kwargs)
         txt = payload.decode("utf-8")
-        result = (status, json.loads(txt) if b"application/json" in response_head else txt)
-        response_headers = dict(line.decode("latin-1").split(": ", 1) for line in response_head.split(b"\r\n")[1:])
+        result = (status, json.loads(txt) if "application/json" in response_headers.get("Content-Type", "") else txt)
         return (*result, response_headers) if with_headers else result
 
     with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or "/tmp") as raw_td, ExitStack() as offline:
@@ -4479,6 +4780,9 @@ def run_self_tests() -> int:
                               history_roots=history_roots,
                               fx_fetch_fn=lambda: {"rate": 6.6806, "source": "mock-fx", "fetched_at": fixed_now})
         rules_sync = isolate_rules(srv)
+        # Routing requests would otherwise scan in the background under unrelated patches;
+        # section 7f exercises the real helper on its own server.
+        offline.enter_context(patch.object(srv, "maybe_refresh_heatmap_async", return_value=False))
         port = srv.server_address[1]
         base = f"http://127.0.0.1:{port}"
         try:
@@ -4834,6 +5138,7 @@ def run_self_tests() -> int:
                                   and not os.path.islink(os.path.join(main_dir, name))]
                 before_main = {path: (os.stat(path).st_mtime_ns, _load_json_safe(path, None))
                                for path in snapshot_files}
+                srv.clear_response_cache()  # Session files are bounded by the TTL, and this clock is frozen.
                 with patch.object(srv, "agy_sessions_dir", main_dir):
                     c_main_ov, main_ov = http_req(base + "/api/overview")
                 tests.append(("GET overview adds main sessions and score summary without changing workers or ledger",
@@ -5052,6 +5357,7 @@ def run_self_tests() -> int:
                               and merged['brain-idle']['turns'] == 1 and merged['brain-done']['tokens'] == 5))
                 tests.append(('Wave-1 main transcript reads do not modify source files',
                               before_hudless == {path: os.stat(path).st_mtime_ns for path in brain_paths}))
+                srv.clear_response_cache()
                 with patch.object(srv, 'agy_sessions_dir', hudless_sessions):
                     c_hudless, hudless_ov = http_req(base + '/api/overview')
                 tests.append(('Wave-1 overview exposes merged transcript main sessions', c_hudless == 200
@@ -5369,6 +5675,7 @@ def run_self_tests() -> int:
                     default_kwargs = None
                     for value in ('', 'all', 'L1', 'L2', 'L3', 'L4'):
                         spy.reset_mock()
+                        srv.clear_response_cache()  # '' and 'all' normalize to one cached reply.
                         if method == 'GET':
                             status, _ = http_req(base + endpoint + '?complexity_tier=' + value)
                         else:
@@ -5392,6 +5699,7 @@ def run_self_tests() -> int:
                     tests.append((f'{method} {endpoint} rejects invalid complexity tiers before evaluation',
                                   all(status == 400 and reply == {'ok': False, 'error': 'Invalid complexity_tier'}
                                       for status, reply in bad_replies) and not spy.called))
+            srv.clear_response_cache()  # Drop replies computed by the spies above.
 
             # Comprehensive dispatch ladder HTTP API (GET/POST /api/routing/ladder).
             with patch.object(srv.budget_mod, 'collect_live_snapshot',
@@ -6216,6 +6524,7 @@ def run_self_tests() -> int:
                           c_usage == 200 and not [key for key in usage if 'hygiene' in key]))
             for query in ('days=7&pool=kimi&agent=k3&role=scout&outcome=fail', 'days=14', 'days=30',
                           'days=30&complexity_tier=L1', 'days=30&complexity_tier=all'):
+                srv.clear_response_cache()
                 with patch.object(srv.budget_mod, 'get_snapshot', side_effect=AssertionError('no collectors')), \
                      patch.object(srv.routing_mod, 'evaluate_routing', side_effect=AssertionError('usage must not evaluate routing')), \
                      patch.object(srv.budget_mod, 'build_usage_report', wraps=srv.budget_mod.build_usage_report) as report_spy:
@@ -6617,6 +6926,7 @@ def run_self_tests() -> int:
                 routing_before_native = http_req(base + '/api/routing')[1]
                 with patch.object(srv, '_heatmap_buckets', native_heavy):
                     observed_after_native = srv.observed_30d_api_eq(now=fixed_now)
+                    srv.clear_response_cache()  # Force a real re-evaluation against the patched buckets.
                     routing_after_native = http_req(base + '/api/routing')[1]
                 tests.append(('agy-native heatmap spend never leaks into observed_30d_api_eq or routing economics',
                               observed_after_native == observed_before_native
@@ -8354,6 +8664,348 @@ def run_self_tests() -> int:
             finally:
                 with open(cfg_path, "wb") as gf:
                     gf.write(gate_bytes_saved_ov)
+
+            # 7e. Transport: gzip, validators, and the revision-keyed single-flight response cache.
+            gz_hdr = {"Accept-Encoding": "br, gzip;q=0.8, deflate"}
+            gz_ok = []
+            for gz_path in ("/api/routing", "/api/overview", "/", "/static/panel.js", "/static/panel.css"):
+                c_id, h_id, b_id = wire_req(base + gz_path)
+                c_gz, h_gz, b_gz = wire_req(base + gz_path, headers=gz_hdr)
+                gz_ok.append(c_id == c_gz == 200 and "Content-Encoding" not in h_id
+                             and h_gz.get("Content-Encoding") == "gzip"
+                             and h_id.get("Vary") == h_gz.get("Vary") == "Accept-Encoding"
+                             and int(h_id["Content-Length"]) == len(b_id) >= GZIP_MIN_BYTES
+                             and int(h_gz["Content-Length"]) == len(b_gz) < len(b_id)
+                             and gzip.decompress(b_gz) == b_id)
+            tests.append(("gzip replies carry Content-Encoding, Vary and exact compressed Content-Length", all(gz_ok)))
+            c_tiny, h_tiny, b_tiny = wire_req(base + "/api/health", headers=gz_hdr)
+            refused = [wire_req(base + "/api/routing", headers={"Accept-Encoding": value})[1]
+                       for value in ("gzip;q=0", "gzip; Q=0.000", "identity", "br", "")]
+            tests.append(("tiny replies and clients refusing gzip stay uncompressed",
+                          c_tiny == 200 and len(b_tiny) < GZIP_MIN_BYTES and "Content-Encoding" not in h_tiny
+                          and json.loads(b_tiny)["app"] == APP_ID
+                          and all("Content-Encoding" not in h for h in refused)))
+
+            etag_ok = []
+            for asset in ("/", "/index.html", "/static/panel.js", "/static/panel.css"):
+                _, h_full, b_full = wire_req(base + asset)
+                tag = h_full.get("ETag", "")
+                fresh = [wire_req(base + asset, headers={"If-None-Match": value, **gz_hdr})
+                         for value in (tag, tag[2:], '"other", ' + tag, "*")]
+                c_diff, _, b_diff = wire_req(base + asset, headers={"If-None-Match": 'W/"other"'})
+                etag_ok.append(tag.startswith('W/"') and h_full["Cache-Control"] == "no-cache" and b_full
+                               and all(c == 304 and b == b"" and h["ETag"] == tag and h["Cache-Control"] == "no-cache"
+                                       for c, h, b in fresh)
+                               and c_diff == 200 and b_diff == b_full)
+            tests.append(("static assets and panel HTML revalidate with ETag and 304 Not Modified", all(etag_ok)))
+            with patch.dict(os.environ, {"FLEET_APP_NAME": "Etag Brand"}):
+                c_brand, _, b_brand = wire_req(base + "/", headers={"If-None-Match": wire_req(base + "/")[1]["ETag"]})
+            c_rebrand, _, b_rebrand = wire_req(base + "/", headers={"If-None-Match": 'W/"stale"'})
+            with patch.dict(os.environ, {"FLEET_APP_NAME": "Etag Brand"}):
+                brand_tag = wire_req(base + "/")[1]["ETag"]
+            asset_root = os.path.join(td, "etag-root")
+            os.makedirs(os.path.join(asset_root, "static"))
+            asset_file = os.path.join(asset_root, "static", "panel.js")
+            with patch(__name__ + ".PLUGIN_ROOT", asset_root):
+                with open(asset_file, "w", encoding="utf-8") as stream:
+                    stream.write("let v = 1;")
+                os.utime(asset_file, ns=(10**18, 10**18))
+                old_tag = wire_req(base + "/static/panel.js")[1]["ETag"]
+                with open(asset_file, "w", encoding="utf-8") as stream:
+                    stream.write("let v = 2;")
+                os.utime(asset_file, ns=(10**18 + 1, 10**18 + 1))
+                c_edit, h_edit, b_edit = wire_req(base + "/static/panel.js", headers={"If-None-Match": old_tag})
+            tests.append(("ETags change immediately with file edits and with the rendered brand",
+                          c_brand == 304 and b_brand == b"" and c_rebrand == 200 and b"Etag Brand" not in b_rebrand
+                          and brand_tag != wire_req(base + "/")[1]["ETag"]
+                          and c_edit == 200 and b_edit == b"let v = 2;" and h_edit["ETag"] != old_tag))
+
+            cache_targets = (
+                ("/api/routing", srv.routing_mod, "evaluate_routing"),
+                ("/api/routing/preview", srv.routing_mod, "evaluate_routing"),
+                ("/api/routing/ladder", srv.routing_mod, "build_dispatch_ladder"),
+                ("/api/usage", srv.budget_mod, "build_usage_report"),
+                ("/api/overview", sys.modules[__name__], "build_overview"),
+            )
+            ledger_file = srv.budget_mod._ledger_path()
+            ledger_saved = None
+            if os.path.isfile(ledger_file):
+                with open(ledger_file, "rb") as stream:
+                    ledger_saved = stream.read()
+            files_saved = {}
+            for state_file in (cfg_path, routing_path):
+                files_saved[state_file] = None
+                if os.path.isfile(state_file):
+                    with open(state_file, "rb") as stream:
+                        files_saved[state_file] = stream.read()
+            auto_saved, srv.auto_refresh = srv.auto_refresh, False
+            try:
+                for target, owner, func in cache_targets:
+                    ttl = OVERVIEW_TTL_SEC if target == "/api/overview" else RESPONSE_TTL_SEC
+                    srv.clear_response_cache()
+                    clock.return_value = fixed_now
+                    with patch.object(owner, func, wraps=getattr(owner, func)) as computed, \
+                            patch.object(srv.budget_mod, "_sanitize_telemetry",
+                                         wraps=srv.budget_mod._sanitize_telemetry) as sanitized:
+                        first = wire_req(base + target)
+                        sanitized.reset_mock()
+                        repeats = [wire_req(base + target) for _ in range(3)]
+                        after_repeats, sanitized_big = computed.call_count, sum(
+                            len(c.args) == 1 and isinstance(c.args[0], dict) and "ok" in c.args[0]
+                            for c in sanitized.call_args_list)
+                        clock.return_value = fixed_now + ttl - 0.1
+                        wire_req(base + target)
+                        before_expiry = computed.call_count
+                        clock.return_value = fixed_now + ttl
+                        wire_req(base + target)
+                        after_expiry = computed.call_count
+                        with open(ledger_file, "ab") as stream:
+                            stream.write(b"\n")
+                        wire_req(base + target)
+                        after_write = computed.call_count
+                    tests.append((f"GET {target} reuses serialized bytes until its TTL or the data revision changes",
+                                  first[0] == 200 and all(r[0] == 200 and r[2] == first[2] for r in repeats)
+                                  and after_repeats == before_expiry == 1 and sanitized_big == 0
+                                  and after_expiry == 2 and after_write == 3))
+                clock.return_value = fixed_now
+                srv.clear_response_cache()
+                with patch.object(srv.routing_mod, "evaluate_routing",
+                                  wraps=srv.routing_mod.evaluate_routing) as computed:
+                    variants = ["", "?simulate_no_burn=1", "?complexity_tier=L2", "?conv_id=cache-a", "?conv_id=cache-b"]
+                    for _ in range(2):
+                        for query in variants + ["?complexity_tier=all", "?simulate_no_burn=0"]:
+                            wire_req(base + "/api/routing" + query)
+                    distinct = computed.call_count
+                    with patch.object(srv, "get_live_fx", return_value={"rate": 9.0, "source": "moved"}):
+                        moved = http_req(base + "/api/routing")[1]
+                tests.append(("response cache separates every query parameter and FX rate but shares equivalent ones",
+                              distinct == len(variants) and moved["economics"]["fx_spot_rate"] == 9.0))
+
+                srv.clear_response_cache()
+                shared_overview = json.loads(srv.overview_body().raw)
+                _, viewer_ov = http_req(base + "/api/overview")
+                worker_file = os.path.join(wdir, "cache-probe.json")
+                try:
+                    _atomic_write_json(worker_file, {"state": "done", "kind": "external", "label": "cache-probe"})
+                    _, worker_ov = http_req(base + "/api/overview")
+                finally:
+                    os.unlink(worker_file)
+                tests.append(("overview shares only viewer-independent bytes and reflects worker writes at once",
+                              not {"viewer", "lan"} & set(shared_overview) and viewer_ov["viewer"]["trusted_local"] is True
+                              and "pairing" in viewer_ov["lan"]
+                              and {k: v for k, v in viewer_ov.items() if k not in ("viewer", "lan")} == shared_overview
+                              and any(w.get("label") == "cache-probe" for w in worker_ov["workers"])
+                              and not any(w.get("label") == "cache-probe" for w in viewer_ov["workers"])))
+
+                # A frozen revision proves the explicit clear, not the file stat, exposes each edit.
+                with patch(__name__ + "._data_revision", return_value=()):
+                    srv.clear_response_cache()
+                    _, gate_before = http_req(base + "/api/overview")
+                    http_req(base + "/api/gate", "POST", {"action": "set_only", "agents": ["muse"], "duration": "24h"},
+                             {"Origin": base})
+                    _, gate_after = http_req(base + "/api/overview")
+                    engine_before = http_req(base + "/api/routing")[1]["live_engine"]
+                    engine_new = "expected_loss" if engine_before == "expected_cost" else "expected_cost"
+                    c_config, _ = http_req(base + "/api/routing/config", "POST", {"live_engine": engine_new}, {"Origin": base})
+                    engine_after = http_req(base + "/api/routing")[1]["live_engine"]
+                    ladder_after = http_req(base + "/api/routing/ladder")[1]["live_engine"]
+                    kept = len(srv.response_cache._entries)
+                    http_req(base + "/api/routing/preview", "POST", {"policy": {"live_engine": engine_before}}, {"Origin": base})
+                    http_req(base + "/api/routing/config", "POST", {}, {"Origin": "https://evil.example"})
+                    kept_after_reads = len(srv.response_cache._entries)
+                    cleared = []
+                    for method, target, body in (
+                            ("POST", "/api/budget/refresh", {}), ("POST", "/api/fx/refresh", {}),
+                            ("POST", "/api/outcomes", {"run_id": "missing", "label": "clean"}),
+                            ("PUT", "/api/agents/k3", {"id": "mismatch"}), ("DELETE", "/api/agents/cache-missing", None),
+                            ("DELETE", "/api/routing/roles/cache-missing", None)):
+                        wire_req(base + "/api/routing")
+                        warm_entries = len(srv.response_cache._entries)
+                        wire_req(base + target, method, body, {"Origin": base})
+                        cleared.append(warm_entries > 0 and not srv.response_cache._entries)
+                tests.append(("mutating endpoints clear the response cache before replying",
+                              (gate_before["gate"]["active_focus"] or {}).get("agents") != ["muse"]
+                              and gate_after["gate"]["active_focus"]["agents"] == ["muse"]
+                              and c_config == 200 and engine_after == ladder_after == engine_new
+                              and len(cleared) == 6 and all(cleared)))
+                tests.append(("draft previews and rejected cross-origin writes keep the response cache warm",
+                              kept_after_reads == kept > 0))
+            finally:
+                srv.auto_refresh = auto_saved
+                clock.return_value = fixed_now
+                for state_file, saved_bytes in {**files_saved, ledger_file: ledger_saved}.items():
+                    if saved_bytes is not None:
+                        with open(state_file, "wb") as stream:
+                            stream.write(saved_bytes)
+                    elif os.path.exists(state_file):
+                        os.unlink(state_file)
+                srv.clear_response_cache()
+
+            # Single flight: followers are observed waiting before the leader is released.
+            def run_flight(cache, compute, followers=3, before_release=None):
+                entered, gate_open, waiting = threading.Event(), threading.Event(), threading.Semaphore(0)
+                results = []
+
+                def leader_compute():
+                    entered.set()
+                    assert gate_open.wait(5), "flight leader was not released"
+                    return compute()
+
+                def request(fn):
+                    try:
+                        results.append(cache.get("k", 60.0, fn))
+                    except Exception as exc:
+                        results.append(exc)
+
+                threads = [threading.Thread(target=request, args=(leader_compute,))]
+                threads[0].start()
+                assert entered.wait(5), "flight leader never started"
+                done = cache._flights["k"].done
+                real_wait = done.wait
+
+                def observed_wait(timeout=None):
+                    waiting.release()
+                    return real_wait(timeout)
+
+                done.wait = observed_wait
+                extra_calls = []
+                for _ in range(followers):
+                    threads.append(threading.Thread(target=request, args=(lambda: extra_calls.append(1) or b"dup",)))
+                    threads[-1].start()
+                joined = all(waiting.acquire(timeout=5) for _ in range(followers))
+                if before_release:
+                    before_release()
+                gate_open.set()
+                for thread in threads:
+                    thread.join(5)
+                return joined and not extra_calls, results
+
+            flight_cache = _ResponseCache(max_entries=2)
+            waited, shared_bodies = run_flight(flight_cache, lambda: b"payload")
+            hit = flight_cache.get("k", 60.0, lambda: b"recomputed")
+            tests.append(("concurrent requests for one uncached key share a single computation",
+                          waited and len(shared_bodies) == 4 and all(b is hit for b in shared_bodies)
+                          and hit.raw == b"payload" and not flight_cache._flights))
+            flight_cache.clear()
+
+            def flight_failure():
+                raise ValueError("bad draft")
+
+            waited, failures = run_flight(flight_cache, flight_failure)
+            tests.append(("a failed shared computation reaches every waiter and is never cached",
+                          waited and len(failures) == 4 and all(isinstance(e, ValueError) for e in failures)
+                          and flight_cache.get("k", 60.0, lambda: b"recovered").raw == b"recovered"))
+            flight_cache.clear()
+            during = []
+
+            def clear_mid_flight():
+                flight_cache.clear()
+                during.append(flight_cache.get("k", 60.0, lambda: b"post-write").raw)
+
+            waited, stale_bodies = run_flight(flight_cache, lambda: b"pre-write", before_release=clear_mid_flight)
+            tests.append(("invalidation during a computation prevents its pre-write result from being cached",
+                          waited and all(b.raw == b"pre-write" for b in stale_bodies) and during == [b"post-write"]
+                          and flight_cache.get("k", 60.0, lambda: b"wrong").raw == b"post-write"))
+            for extra_key in ("a", "b", "c"):
+                flight_cache.get(extra_key, 60.0, lambda: b"x")
+            clock.return_value = fixed_now - 5
+            backwards = flight_cache.get("c", 60.0, lambda: b"y").raw
+            clock.return_value = fixed_now
+            tests.append(("response cache stays bounded and treats a backwards clock as expired",
+                          len(flight_cache._entries) <= 2 and backwards == b"y"))
+
+            # 7f. Routing keeps its history-derived spend fresh without any /api/heatmap traffic.
+            hist_dir = os.path.join(td, "history-budget")
+            os.makedirs(hist_dir)
+            hist_srv = FleetHTTPServer(("127.0.0.1", DEFAULT_PORT), FleetHandler, bind_and_activate=False,
+                                       auto_refresh_poll_sec=0, history_roots=history_roots, fx_fetch_fn=None)
+            hist_day = time.strftime('%Y-%m-%d', time.localtime(fixed_now))
+            hist_cost = [10.0]
+            hist_entered, hist_release = threading.Event(), threading.Event()
+            hist_release.set()
+
+            def hist_scan(*_args, **_kwargs):
+                hist_entered.set()
+                assert hist_release.wait(5), "history scan was not released"
+                if hist_cost[0] is None:
+                    raise OSError("history unavailable")
+                return [dict(source='kimi-code', provider='kimi', date=hist_day, cost=hist_cost[0]),
+                        dict(source='agy-main', provider='agy', date=hist_day, cost=hist_cost[0] * 2)]
+
+            def hist_spend():
+                status, reply = http_req(base + "/api/routing", server=hist_srv)
+                pools = reply["economics"]["pools"]
+                return status, pools["kimi"]["observed_30d_api_usd"], pools["agy"]["observed_30d_main_api_usd"]
+
+            try:
+                with patch.dict(os.environ, {"AGY_BUDGET_DIR": hist_dir}), \
+                        patch.object(hist_srv.history_mod, "scan_history", side_effect=hist_scan) as hist_scans, \
+                        patch.object(hist_srv.history_mod, "scan_fleet_history", return_value=[]):
+                    with patch.object(hist_srv, "maybe_refresh_heatmap_async", return_value=False), \
+                            patch.object(hist_srv.routing_mod, "evaluate_routing",
+                                         wraps=hist_srv.routing_mod.evaluate_routing) as hist_eval, \
+                            patch.object(hist_srv.budget_mod, "build_usage_report",
+                                         wraps=hist_srv.budget_mod.build_usage_report) as hist_usage:
+                        def hist_counts():
+                            wire_req(base + "/api/routing", server=hist_srv)
+                            wire_req(base + "/api/usage", server=hist_srv)
+                            return hist_eval.call_count, hist_usage.call_count
+
+                        rev_counts = [hist_counts(), hist_counts()]
+                        hist_srv._heatmap_rev += 1
+                        rev_counts += [hist_counts(), hist_counts()]
+                        _atomic_write_json(os.path.join(hist_dir, "cli-history-cache.json"), {})
+                        rev_counts += [hist_counts(), hist_counts()]
+                    tests.append(("routing cache misses on a new heatmap revision or a changed cli-history-cache.json",
+                                  rev_counts == [(1, 1), (1, 1), (2, 1), (2, 1), (3, 2), (3, 2)]))
+
+                    with hist_srv.heatmap_lock:
+                        hist_srv._ensure_heatmap_buckets(fixed_now)
+                    warm_rev = hist_srv._heatmap_rev
+                    warm_spend = hist_spend()
+                    warm_scans = hist_scans.call_count
+                    hist_cost[0] = 20.0
+                    hist_entered.clear()
+                    hist_release.clear()
+                    mono_clock.return_value = fixed_mono + 30.0
+                    during_spend = hist_spend()  # Returns although the scan it started cannot finish yet.
+                    hist_worker = hist_srv._heatmap_thread
+                    assert hist_entered.wait(5), "routing never started the history scan"
+                    hist_srv.clear_response_cache()
+                    mid_scan_spend = hist_spend()  # Recomputed while the scan holds heatmap_lock.
+                    blocked = hist_worker.is_alive() and not hist_release.is_set()
+                    coalesced = hist_srv._heatmap_thread is hist_worker and hist_srv._heatmap_rev == warm_rev
+                    hist_release.set()
+                    hist_worker.join(5)
+                    fresh_spend = hist_spend()
+                    tests.append(("expired heatmap buckets refresh behind routing polls and reach the next request",
+                                  warm_spend == (200, 10.0, 20.0) and warm_scans == 1
+                                  and during_spend == mid_scan_spend == warm_spend and blocked and coalesced
+                                  and fresh_spend == (200, 20.0, 40.0) and hist_scans.call_count == 2
+                                  and hist_srv._heatmap_rev == warm_rev + 1
+                                  and not hist_srv._heatmap_refresh_in_flight))
+
+                    hist_cost[0] = None
+                    mono_clock.return_value = fixed_mono + 60.0
+                    failed_started = hist_srv.maybe_refresh_heatmap_async()
+                    hist_srv._heatmap_thread.join(5)
+                    backed_off = not hist_srv.maybe_refresh_heatmap_async() and hist_spend() == fresh_spend
+                    mono_clock.return_value = fixed_mono + 90.0
+                    hist_release.clear()
+                    retried = hist_srv.maybe_refresh_heatmap_async()
+                    last_worker = hist_srv._heatmap_thread
+                    hist_srv.stop_event.set()
+                    refused = not hist_srv.maybe_refresh_heatmap_async()
+                    hist_release.set()
+                    hist_srv.server_close()
+                    tests.append(("failed history scans keep old spend and back off, and shutdown joins the scan thread",
+                                  failed_started and backed_off and retried and refused and not last_worker.is_alive()
+                                  and not hist_srv._heatmap_refresh_in_flight
+                                  and not hist_srv.maybe_refresh_heatmap_async()))
+            finally:
+                hist_release.set()
+                hist_srv.server_close()
+                mono_clock.return_value = fixed_mono
 
             # 8. Demand-driven refresh: fixed clock and gated collectors, no sleeps or live I/O.
             fixture = _load_json_safe(os.path.join(bdir, "snapshot.json"), {})
