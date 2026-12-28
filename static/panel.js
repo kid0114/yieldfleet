@@ -4,7 +4,6 @@
 
   // English phrases are stable translation keys; placeholders keep identifiers untouched.
   const I18N = { zh: {
-    "agy-fleet · Local control panel": "agy-fleet · 本地控制台",
     "Local control panel": "本地控制台", "Fleet sections": "控制台分区",
     "Overall Score": "综合评分", "Comprehensive Score": "综合评分", "Dispatch Ladder": "阶梯网格", "EC Breakdown": "明细拆解",
     "Routing visualization": "路由可视化", "Routing rankings": "路由评分排名",
@@ -1985,14 +1984,30 @@
   const LEDGER_PAGE_SIZE = 25;
   const $ = id => document.getElementById(id);
   let currentBrand = document.documentElement.dataset.brand || $("brandName")?.textContent?.trim() || "YieldFleet";
-  function applyBrand(brand) {
-    const clean = String(brand || "").replace(/[\r\n\t]/g, "").trim().slice(0, 32) || "YieldFleet";
+  let currentHostLabel = $("brandHost")?.querySelector(".brand-host-full")?.textContent?.trim() || "";
+  let currentHostShort = $("brandHost")?.querySelector(".brand-host-short")?.textContent?.trim() || currentHostLabel;
+  function applyBrand(brand, hostLabel, hostShort) {
+    const clean = Array.from(String(brand || "").replace(/[\r\n\t]/g, "").trim()).slice(0, 32).join("") || "YieldFleet";
     currentBrand = clean;
     const brandEl = $("brandName");
     if (brandEl) brandEl.textContent = clean;
     document.documentElement.dataset.brand = clean;
     document.querySelector('meta[name="apple-mobile-web-app-title"]')?.setAttribute("content", clean);
     document.title = `${clean} · ${t("Local control panel")}`;
+    if (hostLabel !== undefined || hostShort !== undefined) {
+      currentHostLabel = String(hostLabel || "").trim();
+      currentHostShort = String(hostShort || "").trim() || currentHostLabel;
+    }
+    const pill = $("brandHost");
+    if (pill) {
+      pill.hidden = !currentHostLabel;
+      if (currentHostLabel) pill.setAttribute("title", `Running in ${currentHostLabel}`);
+      else pill.removeAttribute("title");
+      const full = pill.querySelector(".brand-host-full");
+      const short = pill.querySelector(".brand-host-short");
+      if (full) full.textContent = currentHostLabel;
+      if (short) short.textContent = currentHostShort;
+    }
   }
   const tabs = ["budget", "control", "insights", "agents", "workers"];
   const formIds = ["fId", "fRoute", "fPool", "fModel", "fWeight", "fLevels",
@@ -15679,7 +15694,7 @@
       state.offline = false;
       state.receivedAt = Date.now();
       $("errBanner")?.classList.remove("visible");
-      if (overview?.brand) applyBrand(overview.brand);
+      if (overview?.brand) applyBrand(overview.brand, overview.host_label, overview.host_short);
       renderAll(overview);
       return true;
     } catch (error) {
