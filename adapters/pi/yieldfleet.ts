@@ -55,8 +55,9 @@ function syncSessionEnv(ctx?: SessionCtx): void {
 }
 
 function sessionEnv(ctx?: SessionCtx): NodeJS.ProcessEnv {
-	if (externalConvId) return { ANTIGRAVITY_CONVERSATION_ID: process.env.ANTIGRAVITY_CONVERSATION_ID };
-	return { ANTIGRAVITY_CONVERSATION_ID: ctx?.sessionManager?.getSessionId?.() || ownedConvId || "" };
+	const fleetHost = process.env.FLEET_HOST || "pi";
+	if (externalConvId) return { ANTIGRAVITY_CONVERSATION_ID: process.env.ANTIGRAVITY_CONVERSATION_ID, FLEET_HOST: fleetHost };
+	return { ANTIGRAVITY_CONVERSATION_ID: ctx?.sessionManager?.getSessionId?.() || ownedConvId || "", FLEET_HOST: fleetHost };
 }
 
 /** Extract markdown from fleet-gate.py --mode slash JSON output. */
@@ -91,7 +92,7 @@ export default function yieldfleet(pi: ExtensionAPI): void {
 			lastUserInput: prompt, hookEventName: "PreInvocation", invocationNum: 1,
 			conversationId: sessionEnv(ctx).ANTIGRAVITY_CONVERSATION_ID || "",
 		});
-		const res = await run("python3", [gateScript, "--mode", "slash"], payload, 30_000);
+		const res = await run("python3", [gateScript, "--mode", "slash"], payload, 30_000, { ...sessionEnv(ctx), FLEET_HOST: process.env.FLEET_HOST || "pi" });
 		return res.ok && res.out ? { ...res, out: slashMarkdown(res.out) } : res;
 	};
 

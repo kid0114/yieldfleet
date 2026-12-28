@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-brand="YieldFleet">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -7,8 +7,8 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="apple-mobile-web-app-title" content="agy-fleet">
-  <title>agy-fleet · Pair this device</title>
+  <meta name="apple-mobile-web-app-title" content="YieldFleet">
+  <title>YieldFleet · Pair this device</title>
   <style>
     :root {
       color-scheme: dark;
@@ -209,7 +209,7 @@
       const STR = {
         en: {
           title: "Pair this device",
-          docTitle: "agy-fleet · Pair this device",
+          docTitle: "YieldFleet · Pair this device",
           desc: 'On the computer running agy, type <code>/fleet lan</code> (or open the local panel and tap <b>Phone</b>), then enter the 6-digit code shown there.',
           aria: "Pairing code",
           btn: "Pair",
@@ -222,7 +222,7 @@
         },
         zh: {
           title: "配对此设备",
-          docTitle: "agy-fleet · 配对设备",
+          docTitle: "YieldFleet · 配对设备",
           desc: '在运行 agy 的电脑上执行 <code>/fleet lan</code>（或打开本地面板点击<b>手机</b>），然后输入显示的 6 位配对码。',
           aria: "6 位配对码",
           btn: "配对",
@@ -256,7 +256,10 @@
         if (persist) { try { localStorage.setItem("agy-fleet-lang", lang); } catch (_) {} }
         const d = STR[lang];
         document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
-        document.title = d.docTitle;
+        const brand = document.documentElement.dataset.brand || "YieldFleet";
+        const docSuffix = d.docTitle.includes(" · ") ? d.docTitle.split(" · ").slice(1).join(" · ") : d.title;
+        document.title = `${brand} · ${docSuffix}`;
+        document.querySelector('meta[name="apple-mobile-web-app-title"]')?.setAttribute("content", brand);
         document.getElementById("pairTitle").textContent = d.title;
         document.getElementById("pairDesc").innerHTML = d.desc;
         input.setAttribute("aria-label", d.aria);

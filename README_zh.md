@@ -7,6 +7,7 @@
 [![Python 3.9+ stdlib](https://img.shields.io/badge/Python-3.9%2B%20stdlib-blue.svg)](#快速开始)
 [![macOS & Linux](https://img.shields.io/badge/Platforms-macOS%20%26%20Linux-lightgrey.svg)](#快速开始)
 [![Zero External Deps](https://img.shields.io/badge/Dependencies-Zero%20External-brightgreen.svg)](#主要功能)
+[![LINUX DO](https://img.shields.io/badge/LINUX-DO-e5a00d?style=flat-square)](https://linux.do)
 
 YieldFleet 是一个本地运行的编程 Agent 路由器与多 Agent 编排工具，支持 Claude Code、OpenAI Codex CLI、Kimi、OMP、Muse、Pi 和 Google Antigravity。它按任务类型持续统计各模型及多 Agent 工作流（编排 → 执行 → 审查）在质量、延迟与成本上的实测表现，并据此动态更新路由——无需手写静态模型分配表，高档模型额度留给真正需要的任务。
 
@@ -24,12 +25,23 @@ YieldFleet 是一个本地运行的编程 Agent 路由器与多 Agent 编排工�
 
 ## 主要功能
 
-- **动态最优模型与多智能体组合追踪（帕累托前沿）**
-  在本地账本中按角色/专长及“编排器—执行者—审查者”组合持续监测单位延迟与配额成本下的边际质量收益（对应 WebUI 中的 `Pareto` 与 `Combos` 视图），并基于初始先验与自动试探机制，在任意 2 个以上订阅池（或单个 Antigravity 环境）中从首次运行起在线自适应更新。
-  通过量化不同模型搭配的组合优势，在较轻量或临近过期的池能达到相近效果时避免消耗高阶模型配额，在不依赖人工逐项微调的前提下节省整体模型用量。
+- **多维单 Agent 评估与组合追踪（拒绝单一黑盒分数）**
+  YieldFleet 的单 Agent 评估是**显式的多维评估，而非一个不透明的综合黑盒分数**。系统不把质量、速度与成本之间的取舍压缩进一个数字里，而是并列提供可逐项核查的观测视图：耗时与干净完成率的帕累托关系、期望成本构成、分层能力画像，以及相对先验的贝叶斯偏移；同时追踪本地账本中的“编排器—执行者—审查者”组合表现（对应 WebUI 的 `Control`、`Insights`、`Pareto` 与 `Combos` 视图）。
+  所有模型均可按三个可切换的二维帕累托平面和五个能力支柱分别查看，分数旁直接标注实测样本量与覆盖率。初始先验与自动试探从第 1 次运行起生效（支持任意 2 个以上订阅池或单个 Antigravity 环境），并随实测结果在线更新，在较轻量或临近过期的池能达到相近前沿表现时节省高阶模型配额。
 
-  ![角色 × 专长帕累托效率前沿](docs/images/pareto-zh.png)
-  *单模型「角色 × 专长」帕累托效率前沿：直观对比不同角色下的质量、耗时与配额成本。*
+  ![角色 × 专长多维帕累托前沿：三轴可切换散点平面与时限截断线](docs/images/pareto-zh.png)
+  *多维「角色 × 专长」帕累托散点图（当前展示 Speed × Quality 速度 × 质量平面）：Project Coding 与 Review 的实测样本门槛（`n≥5`）前沿曲线与 `1.0×` 有效截止时限线，可一键切换 Speed × Quality、Cost × Quality、Cost × Speed 三种平面。*
+
+  ![五支柱仅实测综合评分卡：分层得分、排名、样本量与覆盖率](docs/images/overall-score-zh.png)
+  *五支柱综合评分卡（Observed-only 仅实测视图）：按 Fast / L2 Code / L3 Code / Review / L4 Top 五个层级拆解模型能力，逐柱展示得分与名次、实测样本量（`n`）、证据密度标记及单元格覆盖率（如 `7/11` 格、`80%`），而非只看右上角总分。*
+
+  <details>
+  <summary>展开查看贝叶斯先验 → 后验曲线与三轴期望偏移（Expectation Delta）</summary>
+
+  ![贝叶斯先验到后验演化曲线与三轴多维期望偏移](docs/images/insights-bayesian-zh.png)
+  *贝叶斯能力与期望偏移（Bayesian Capability & Expectation Δ）：可交互的先验 → 后验成功率曲线（Prior 92% → Posterior 98.9%，含 90% 置信区间）与逐次运行回放（Step replay），并对比各模型在执行（Execution）、时效（Timeliness）和质量（Quality）三个维度相对先验期望的零中心偏移（含 90% 可信须线与效率倍率）。*
+
+  </details>
 
   ![多智能体工作流三阶段分支流向图](docs/images/combos-zh.png)
   *基于本地运行历史在线追踪的「主编排 → 执行器 → 审查器」三阶段组合流向图。*
@@ -41,14 +53,37 @@ YieldFleet 是一个本地运行的编程 Agent 路由器与多 Agent 编排工�
 
   </details>
 
+  <details>
+  <summary>展开查看主编排器记分卡（Workflow Engineering Utility 与会话杠杆）</summary>
+
+  ![主编排器记分卡：工程效用 v2 散点图与独立会话杠杆指标](docs/images/insights-main-zh.png)
+  *主编排器（Main Orchestrator）分析视图：工程效用 v2（Workflow Engineering Utility v2）相对已闭环工作流数的散点与 95% 置信区间，以及独立会话记分卡（编排占比、Worker 杠杆中位数与已知成本）。*
+
+  </details>
+
 - **滚动 5h/7d 额度窗口调度（`yf plan`）**
   跟踪各池的 5 小时短时余量、7 天到期额度、重置信用额度及共享账号别名，优先消化临近重置的周期余量，并在接近 5 小时冷却上限前跨池分流。
 
-  ![自动路由推荐、优先消耗池与英文门控策略面板](docs/images/control-zh.png)
-  *按角色与专长实时生成的自动路由推荐、优先消耗池聚焦以及可选的英文提示词门控开关。*
+  ![4×5 L1–L4 调度阶梯：能力下限门控、实时烧额折扣、近似平局标签与证据来源标记](docs/images/control-zh.png)
+  *L1–L4 四个层级 × 五类角色的调度阶梯（Dispatch Ladder）：能力下限门控（Floor L1–L3）、实时烧额折扣（划线原价与火焰折扣标记）、近似平局（Near tie）标签，以及实测 / 稀疏 / 先验（Observed / Sparse / Prior）证据来源标记与手动锁定状态。*
+
+  <details>
+  <summary>展开查看五分量期望成本（EC）拆解与 #1 胜出原因</summary>
+
+  ![单 Agent 五分量期望成本拆解条形图](docs/images/ec-breakdown-zh.png)
+  *期望成本（Expected Cost）拆解：将 project-coding 等角色下的候选模型成本逐项分解为配额等价成本（Quota eq.）、等待时间（Wait time）、超时截断（Timeout clip）、返工/升级（Rework / Esc.）和接管兜底（Takeover）五个分量，并用一行通俗结论解释第 1 名为何优于第 2 名。*
+
+  </details>
+
+- **定时时间窗与可选的智能体间英文门控**
+  定时时间窗（Scheduled time windows）支持按星期、具体时段与时区对指定配额池或 Agent 设置“时段内禁止”或“仅时段内允许”调度。可选的零 Token 智能体间英文门控（`/fleet gate on|off`，默认关闭）让你与主对话保持偏好的自然语言，同时将 Agent 间任务简报切换为自然英文——贴合以英文为主的推理链（CoT）、技术文档与论文语料，提升指令遵循保真度并降低非 ASCII Token 开销。
+
+  ![定时时间窗、优先消耗池与英文门控策略面板](docs/images/guardrails-zh.png)
+  *护栏与控制面板：按星期/时段/时区配置配额池或 Agent 的定时时间窗规则、优先消耗池聚焦、英文门控开关与 `--allow-cjk` 策略，以及运行中检查节奏设置。*
 
 - **多服务商协作（不绑定单一厂商或客户端）**
   多数工具默认假定单一服务商、单一模型与单一客户端。YieldFleet 允许日常保留 Google Antigravity / Gemini 用于对话与任务规划，同时将编码和审查任务分派给 Claude Code、OpenAI Codex CLI、Kimi、OMP、Muse 与 Pi，使日常用量在已有订阅之间保持均衡。
+  **使用环境与品牌标识说明：** YieldFleet 主要在 Google Antigravity 作为主编排线程的环境中构建并长期实测（将编码与审查子任务委派给 Claude Code、Codex CLI、Kimi、Pi、OMP 和 Muse），因此本文实时截图左上角显示 `agy-yfleet` 品牌、编排视图中出现 Gemini 模型。WebUI 左上角品牌会随你的运行宿主自动适配：Antigravity 下为 `agy-yfleet`，Pi 下为 `pi-yfleet`，设置 `FLEET_HOST` 时为 `<host>-yfleet`，独立 CLI 模式下则显示 `YieldFleet`。
 
 - **轻量无依赖、实时状态同步与原生 Antigravity 集成**
   与独立的 Electron 或桌面工作树应用（如 Orca、T3 Code）不同，YieldFleet 不额外引入桌面外壳或外部运行时依赖；相比通常需要按智能体或工作树手动配置固定模型的工具（如 `omp`、T3 Code 以及大部分场景下的 Orca），它无需静态手动绑定模型即可自动调整候选池。
@@ -65,6 +100,9 @@ YieldFleet 是一个本地运行的编程 Agent 路由器与多 Agent 编排工�
 
   ![在途 Worker 实时步骤流、动态超时续期与按会话分组的运行账本](docs/images/runs-zh.png)
   *实时同步的 Worker 步骤流、动态超时续期状态、按会话分组的历史运行记录、热缓存命中率与结果评分。*
+
+  ![按模型与推理档位统计的执行可靠性与速度/思考深度面板](docs/images/insights-reliability-zh.png)
+  *按模型与推理档位拆分的执行可靠性（Execution Reliability：按时完成 vs 超时续期后成功 vs 运行中超时或停滞超时）与速度及推理深度（Speed & Reasoning Depth：净输出 TPS p50、首 Token 延迟 TTFT p50、思考占比中位数）。*
 
 - **本地 WebUI 与可选钩子（`yf panel`、`/fleet gate`）**
   内置纯标准库实现的本地状态面板（`http://127.0.0.1:18920`，含 `Pareto` 前沿、`Combos` 组合、实时预算与运行账本视图），支持可选的手机局域网配对（`yf panel pair`）、原生推理档位探测（`yf discover`），以及默认关闭的零 Token 智能体间英文提示词门控（`/fleet gate on|off`）。
@@ -100,7 +138,7 @@ yf budget --brief
 
 请将 `~/.local/bin` 加入 `PATH`（`aw` 会作为 `yf` 的简短别名一并安装）。独立模式使用 XDG 目录（`~/.config/yieldfleet`），不会创建 `~/.gemini`。
 
-YieldFleet 可 100% 独立运行、零外部依赖：按需通过官方 `agy usage --json` 命令原生读取 Antigravity 5h/7d 额度进度条（仅限当前登录的单个活跃账号，零 LLM Token 消耗、无后台轮询、无需额外配套工具，并支持可选缓存回退），且绝不探测私有 OAuth 令牌。
+YieldFleet 可 100% 独立运行、零外部依赖：任务执行直接调用本机已安装的官方 CLI，不经任何 API 中转或流量转发。额度采集在官方提供查询命令时优先使用官方 CLI（例如通过 `agy usage --json` 按需读取 Antigravity 5h/7d 额度进度条：仅限当前登录的单个活跃账号、零 LLM Token 消耗、无后台轮询、无需额外配套工具）；对于没有官方额度子命令的服务商（如 Codex/Pi），仅在本机读取其 CLI 已保存的本地凭据（Codex `auth.json` 中的访问令牌或通过 `pi auth` 获取的 Bearer 令牌），并严格用于从本机直接向该服务商官方用量接口发起查询——凭据绝不转发给任何第三方服务器，也绝不写入运行账本。自动化查询与使用须遵守各服务商的服务条款。
 
 可选的容器环境检查（在断网 Docker 容器中验证离线命令、XDG 路径隔离与卸载流程）：
 
@@ -155,8 +193,8 @@ pi install https://github.com/kid0114/yieldfleet.git
   - **已有 WireGuard / ZeroTier TUN 组网：** 同理放行你自己的内网段（例如 `--networks 10.66.0.0/24`），无需也不建议将 `18920` 端口直接暴露到公网。
 - **仅临时远程查看（不装组网工具）：** 保持默认本机回环监听，通过 `ssh -L 18920:127.0.0.1:18920 <host>` 转发端口即可。
 
-![手机端通过局域网或 TUN 远程访问 YieldFleet 面板展示](docs/images/mobile-zh.png)
-*通过同 Wi-Fi 局域网或 Tailscale / WireGuard TUN 配对后的手机端视图：多池配额（左）与多智能体组合分析（右）。*
+![手机端通过局域网或 TUN 访问面板：实时多池 5h/7d 配额与五维实测评分卡](docs/images/mobile-zh.png)
+*通过同 Wi-Fi 局域网或 Tailscale / WireGuard TUN 配对的双手机端视图：实时多池 5h/7d 配额进度条（含优先消耗与重置标识，左）与五维仅实测（Observed-only）模型评分卡（右）。*
 
 ## 工作原理
 
@@ -200,7 +238,7 @@ flowchart LR
 | 跨模型家族审查 | 自报通过且进入审查的运行中 22.6% 被降级（14 / 62） | 跨家族审查日志 |
 | 动态超时 | 超时率 20.4% → 1.2%（41 次运行在超过基础时限后完成） | 个人运行日志切换前后对比 |
 
-上述生产日志来自单一使用者日常工作负载的记录，并非随机对照试验；审查降级率反映不同模型家族之间的审查分歧，不等同于独立测试集测得的缺陷率。具体方法、统计边界、消融实验、负结果与离线验证脚本见 [`kid0114/agy-fleet-paper`](https://github.com/kid0114/agy-fleet-paper) (DOI: [10.5281/zenodo.25654099](https://doi.org/10.5281/zenodo.25654099))：
+上述生产日志来自单一使用者日常工作负载的记录，并非随机对照试验；审查降级率反映不同模型家族之间的审查分歧，不等同于独立测试集测得的缺陷率。这些个人日志与文中实时 WebUI 截图均来自同一个以 Google Antigravity 为主编排环境的日常使用场景：由 Antigravity（Gemini 模型）承担主编排线程，并将编码与审查切片委派给 Claude Code、Codex CLI、Kimi、Pi、OMP 与 Muse——因此截图左上角品牌为 `agy-yfleet`、编排视图中包含 Gemini 模型；而在你自己的宿主环境中，面板品牌会自动适配（`agy-yfleet` / `pi-yfleet` / `<host>-yfleet` / `YieldFleet`）。具体方法、统计边界、消融实验、负结果与离线验证脚本见 [`kid0114/agy-fleet-paper`](https://github.com/kid0114/agy-fleet-paper) (DOI: [10.5281/zenodo.25654099](https://doi.org/10.5281/zenodo.25654099))：
 
 ```bash
 git clone https://github.com/kid0114/agy-fleet-paper.git
@@ -210,7 +248,7 @@ cd agy-fleet-paper
 
 ## 使用范围、本地运行方式与许可证
 
-YieldFleet 在本地直接调用已安装的官方 CLI，并以只读观测模式读取原生 Antigravity 钩子状态；它不代理网络流量，不修改鉴权请求头，不绕过配额限制，也不抓取私有接口。请仅将其用于你本人合法付费并获授权使用的订阅账号，并遵守各服务商的速率限制、冷却规则与服务条款。
+YieldFleet 在本地直接调用你已安装的官方 CLI（零 API 中转、零流量转发），并以只读观测模式读取原生 Antigravity 钩子状态；它不修改鉴权请求头，也不绕过配额限制。额度采集在官方提供查询命令时优先使用官方 CLI 用量命令（如 `agy usage --json`）；对于没有官方额度子命令的服务商（如 Codex/Pi），仅在本机读取该 CLI 已保存的凭据，并严格用于从本机直接向该服务商的用量接口查询用量——凭据绝不转发给任何第三方服务器，也绝不持久化到运行账本。请仅将其用于你本人合法付费并获授权使用的订阅账号，遵守各服务商的速率限制与冷却规则；自动化使用须遵守各服务商的服务条款。
 
 `scripts/fleet-sandbox.sh` 仅用于为可信测试隔离环境变量与临时目录，不是面向不可信代码的操作系统内核沙箱。
 

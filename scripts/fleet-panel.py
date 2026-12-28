@@ -29,6 +29,7 @@ import importlib.util
 import inspect
 import hashlib
 import hmac
+import html
 import ipaddress
 import json
 import math
@@ -76,6 +77,86 @@ def _fx_cache_path() -> str:
 
 
 FX_CURRENCIES = ("USD", "CNY", "HKD", "EUR", "GBP", "JPY", "SGD", "TWD")
+
+
+def resolve_panel_brand(env=None, plugin_root=None) -> Dict[str, str]:
+    """Resolve the display brand and host slug without touching APP_ID or storage keys."""
+    env_map = os.environ if env is None else env
+    raw_app_name = str(env_map.get("FLEET_APP_NAME") or "").strip()
+    if raw_app_name:
+        printable = "".join(ch for ch in raw_app_name if ch.isprintable()).strip()[:32].strip()
+        if printable:
+            return {"brand": printable, "host": "custom"}
+
+    fleet_host = str(env_map.get("FLEET_HOST") or "").strip().lower()
+    if fleet_host:
+        if fleet_host in ("standalone", "cli", "none", "yieldfleet"):
+            return {"brand": "YieldFleet", "host": "standalone"}
+        match = re.match(r"^[a-z0-9][a-z0-9_-]{0,11}", fleet_host)
+        if match and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,11}", match.group(0)):
+            slug = match.group(0)
+            return {"brand": f"{slug}-yfleet", "host": slug}
+
+    root = str(plugin_root if plugin_root is not None else PLUGIN_ROOT or "")
+    norm_root = root.replace("\\", "/").rstrip("/") + "/"
+    norm_root_lower = norm_root.lower()
+    if env_map.get("PI_AGENT_DIR") or env_map.get("PI_CODING_AGENT") or "/.pi/" in norm_root_lower:
+        return {"brand": "pi-yfleet", "host": "pi"}
+
+    agy_marker = False
+    if root:
+        try:
+            with open(os.path.join(root, ".agy-fleet-install.json"), encoding="utf-8") as marker_file:
+                marker = json.load(marker_file)
+            agy_marker = isinstance(marker, dict) and marker.get("mode") == "agy-plugin"
+        except (OSError, ValueError):
+            agy_marker = False
+    if (env_map.get("ANTIGRAVITY_CONVERSATION_ID") or env_map.get("ANTIGRAVITY_CLI_ALIAS")
+            or "/.gemini/config/plugins/" in norm_root_lower or agy_marker):
+        return {"brand": "agy-yfleet", "host": "agy"}
+    if env_map.get("CLAUDECODE") or env_map.get("CLAUDE_CODE"):
+        return {"brand": "claude-yfleet", "host": "claude"}
+    if env_map.get("CODEX_HOME") or env_map.get("CODEX_CLI"):
+        return {"brand": "codex-yfleet", "host": "codex"}
+    return {"brand": "YieldFleet", "host": "standalone"}
+
+
+def _render_branded_html(raw_html: str, brand: str) -> str:
+    """Inject the display brand into static HTML safely before first paint."""
+    safe_brand = html.escape(str(brand or "YieldFleet"), quote=True)
+
+    raw_html = re.sub(
+        r'(<span\b[^>]*?(?<![-\w])class\s*=\s*["\'][^"\']*\bbrand-name\b[^"\']*["\'][^>]*>)(.*?)(</span>)',
+        lambda m: m.group(1) + safe_brand + m.group(3),
+        raw_html, flags=re.I | re.S,
+    )
+    meta_name_first = (
+        r'(<meta\b[^>]*?(?<![-\w])name\s*=\s*["\']apple-mobile-web-app-title["\']'
+        r'[^>]*?(?<![-\w])content\s*=\s*["\'])[^"\']*(["\'][^>]*>)'
+    )
+    meta_content_first = (
+        r'(<meta\b[^>]*?(?<![-\w])content\s*=\s*["\'])[^"\']*(["\'][^>]*?'
+        r'(?<![-\w])name\s*=\s*["\']apple-mobile-web-app-title["\'][^>]*>)'
+    )
+    for pattern in (meta_name_first, meta_content_first):
+        raw_html = re.sub(
+            pattern, lambda m: m.group(1) + safe_brand + m.group(2),
+            raw_html, flags=re.I,
+        )
+
+    def _title_repl(match):
+        open_tag = re.sub(r'\s+data-i18n\s*=\s*(["\']).*?\1', "", match.group(1))
+        inner = match.group(2)
+        suffix = " ·" + inner.split("·", 1)[1] if "·" in inner else ""
+        return f"{open_tag}{safe_brand}{suffix}{match.group(3)}"
+
+    raw_html = re.sub(r"(<title\b[^>]*>)(.*?)(</title>)", _title_repl, raw_html, flags=re.I | re.S)
+    raw_html = re.sub(
+        r'(<html\b[^>]*?(?<![-\w])data-brand\s*=\s*["\'])[^"\']*(["\'])',
+        lambda m: m.group(1) + safe_brand + m.group(2),
+        raw_html, flags=re.I,
+    )
+    return raw_html
 
 
 def _fetch_live_usd_cny(timeout: float = 4.0) -> Dict[str, Any]:
@@ -1484,9 +1565,12 @@ def build_overview(
         _read_main_sessions(budget_mod, history_mod, agy_sessions_dir, now=now)
         if history_mod is not None else ([], _main_score_summary(()))
     )
+    brand_info = resolve_panel_brand()
     return {
         "ok": True,
         "app": APP_ID,
+        "brand": brand_info["brand"],
+        "host": brand_info["host"],
         "version": APP_VERSION,
         "budget": _evaluate_budget_payload(budget_mod, reg_data, gate_pool, refresh=refresh_budget, snapshot=snapshot, now=now),
         "gate": gate,
@@ -2544,21 +2628,23 @@ class FleetHandler(BaseHTTPRequestHandler):
         return valid
 
     def _serve_pairing_page(self) -> None:
+        brand = resolve_panel_brand()["brand"]
         path = os.path.join(PLUGIN_ROOT, "static", "pair.html")
         if os.path.isfile(path):
             with open(path, encoding="utf-8") as f:
-                self._send_html(200, f.read())
+                self._send_html(200, _render_branded_html(f.read(), brand))
         else:
-            self._send_html(200, '<!doctype html><meta name="viewport" content="width=device-width">'
-                            '<title>agy-fleet pairing</title><h1>Pair this device</h1>'
-                            '<p>Enter the six-digit code from /fleet lan.</p>'
-                            '<form><input name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required>'
-                            '<button>Pair</button></form><p id="status"></p><script>'
-                            'document.querySelector("form").onsubmit=async e=>{e.preventDefault();'
-                            'try{const r=await fetch("/api/pair",{method:"POST",headers:{"Content-Type":"application/json"},'
-                            'body:JSON.stringify({code:e.target.code.value})});const d=await r.json();'
-                            'if(d.ok)location.reload();else document.getElementById("status").textContent=d.error;'
-                            '}catch{document.getElementById("status").textContent="Pairing failed. Try again."}};</script>')
+            fallback = ('<!doctype html><meta name="viewport" content="width=device-width">'
+                        '<title>agy-fleet pairing</title><h1>Pair this device</h1>'
+                        '<p>Enter the six-digit code from /fleet lan.</p>'
+                        '<form><input name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required>'
+                        '<button>Pair</button></form><p id="status"></p><script>'
+                        'document.querySelector("form").onsubmit=async e=>{e.preventDefault();'
+                        'try{const r=await fetch("/api/pair",{method:"POST",headers:{"Content-Type":"application/json"},'
+                        'body:JSON.stringify({code:e.target.code.value})});const d=await r.json();'
+                        'if(d.ok)location.reload();else document.getElementById("status").textContent=d.error;'
+                        '}catch{document.getElementById("status").textContent="Pairing failed. Try again."}};</script>')
+            self._send_html(200, _render_branded_html(fallback, brand))
 
     def _authorize(self, path: str) -> bool:
         if _has_forwarded_proxy_headers(self.headers):
@@ -2689,7 +2775,7 @@ class FleetHandler(BaseHTTPRequestHandler):
             html_path = os.path.join(PLUGIN_ROOT, "static", "panel.html")
             if os.path.isfile(html_path):
                 with open(html_path, "r", encoding="utf-8") as f:
-                    self._send_html(200, f.read())
+                    self._send_html(200, _render_branded_html(f.read(), resolve_panel_brand()["brand"]))
             else:
                 self._send_html(200, "<!doctype html><title>agy-fleet</title><h1>agy-fleet panel</h1>")
             return
@@ -2712,9 +2798,12 @@ class FleetHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
+            brand_info = resolve_panel_brand()
             self._send_json(200, {
                 "ok": True,
                 "app": APP_ID,
+                "brand": brand_info["brand"],
+                "host": brand_info["host"],
                 "version": APP_VERSION,
                 "pid": os.getpid(),
                 "port": self.server.server_address[1],
@@ -4297,6 +4386,78 @@ def run_self_tests() -> int:
                 "health endpoint verifies agy-fleet identity and root serves HTML",
                 c_h == 200 and d_h.get("app") == APP_ID and d_h.get("port") == port and c_r == 200 and "agy-fleet" in str(d_r),
             ))
+
+            # Brand resolution & pre-paint HTML branding
+            marker_root = os.path.join(td, "marker-plugin")
+            os.makedirs(marker_root, exist_ok=True)
+            _atomic_write_json(os.path.join(marker_root, ".agy-fleet-install.json"), {"mode": "agy-plugin"})
+            plain_root = os.path.join(td, "plain-plugin")
+            os.makedirs(plain_root, exist_ok=True)
+            tests.append((
+                "resolve_panel_brand detects Antigravity path, env, and install marker",
+                resolve_panel_brand(env={}, plugin_root="/Users/u/.gemini/config/plugins/agy-fleet") == {"brand": "agy-yfleet", "host": "agy"}
+                and resolve_panel_brand(env={}, plugin_root=r"C:\Users\u\.gemini\config\plugins\agy-fleet") == {"brand": "agy-yfleet", "host": "agy"}
+                and resolve_panel_brand(env={"ANTIGRAVITY_CLI_ALIAS": "agy"}, plugin_root=plain_root) == {"brand": "agy-yfleet", "host": "agy"}
+                and resolve_panel_brand(env={}, plugin_root=marker_root) == {"brand": "agy-yfleet", "host": "agy"},
+            ))
+            tests.append((
+                "resolve_panel_brand detects Pi via env and path with priority over agy",
+                resolve_panel_brand(env={"PI_CODING_AGENT": "1"}, plugin_root=plain_root) == {"brand": "pi-yfleet", "host": "pi"}
+                and resolve_panel_brand(env={"PI_AGENT_DIR": "/tmp/pi"}, plugin_root=plain_root) == {"brand": "pi-yfleet", "host": "pi"}
+                and resolve_panel_brand(env={}, plugin_root="/home/u/.pi/agent/extensions") == {"brand": "pi-yfleet", "host": "pi"}
+                and resolve_panel_brand(env={"PI_CODING_AGENT": "1", "ANTIGRAVITY_CONVERSATION_ID": "c"}, plugin_root=plain_root) == {"brand": "pi-yfleet", "host": "pi"},
+            ))
+            tests.append((
+                "resolve_panel_brand handles standalone fallback, FLEET_HOST slugs and aliases",
+                resolve_panel_brand(env={}, plugin_root=plain_root) == {"brand": "YieldFleet", "host": "standalone"}
+                and resolve_panel_brand(env={"FLEET_HOST": "claude"}, plugin_root=plain_root) == {"brand": "claude-yfleet", "host": "claude"}
+                and resolve_panel_brand(env={"FLEET_HOST": " OMP "}, plugin_root=plain_root) == {"brand": "omp-yfleet", "host": "omp"}
+                and resolve_panel_brand(env={"FLEET_HOST": "codex"}, plugin_root=marker_root) == {"brand": "codex-yfleet", "host": "codex"}
+                and all(resolve_panel_brand(env={"FLEET_HOST": alias}, plugin_root=plain_root) == {"brand": "YieldFleet", "host": "standalone"}
+                        for alias in ("standalone", "cli", "none", "yieldfleet"))
+                and resolve_panel_brand(env={"FLEET_HOST": "!!"}, plugin_root=plain_root) == {"brand": "YieldFleet", "host": "standalone"}
+                and resolve_panel_brand(env={"CLAUDECODE": "1"}, plugin_root=plain_root) == {"brand": "claude-yfleet", "host": "claude"}
+                and resolve_panel_brand(env={"CODEX_HOME": "/tmp/codex"}, plugin_root=plain_root) == {"brand": "codex-yfleet", "host": "codex"},
+            ))
+            long_name = "X" * 40
+            tests.append((
+                "resolve_panel_brand honors sanitized FLEET_APP_NAME override up to 32 printable chars",
+                resolve_panel_brand(env={"FLEET_APP_NAME": "  Custom Fleet  ", "FLEET_HOST": "pi"}, plugin_root=plain_root) == {"brand": "Custom Fleet", "host": "custom"}
+                and resolve_panel_brand(env={"FLEET_APP_NAME": "Line1\nLine2\t\x00\r"}, plugin_root=plain_root) == {"brand": "Line1Line2", "host": "custom"}
+                and resolve_panel_brand(env={"FLEET_APP_NAME": long_name}, plugin_root=plain_root) == {"brand": "X" * 32, "host": "custom"}
+                and resolve_panel_brand(env={"FLEET_APP_NAME": "\n\x00\t", "FLEET_HOST": "omp"}, plugin_root=plain_root) == {"brand": "omp-yfleet", "host": "omp"},
+            ))
+            with open(os.path.join(PLUGIN_ROOT, "static", "panel.html"), encoding="utf-8") as brand_html_file:
+                raw_panel_html = brand_html_file.read()
+            xss_brand = '"><script>alert("xss")</script>'
+            branded_xss = _render_branded_html(raw_panel_html, xss_brand)
+            tests.append((
+                "_render_branded_html escapes XSS payloads and updates brand placeholders",
+                "<script>alert(\"xss\")</script>" not in branded_xss
+                and "&lt;script&gt;" in branded_xss and "&quot;&gt;" in branded_xss
+                and _render_branded_html(raw_panel_html, "pi-yfleet") != raw_panel_html
+                and '<span id="brandName" class="brand-name">pi-yfleet</span>' in _render_branded_html(raw_panel_html, "pi-yfleet")
+                and 'data-brand="pi-yfleet"' in _render_branded_html(raw_panel_html, "pi-yfleet")
+                and '<meta name="apple-mobile-web-app-title" content="pi-yfleet">' in _render_branded_html(raw_panel_html, "pi-yfleet")
+                and "<title>pi-yfleet · Local control panel</title>" in _render_branded_html(raw_panel_html, "pi-yfleet"),
+            ))
+            with patch.dict(os.environ, {"FLEET_HOST": "codex", "FLEET_APP_NAME": ""}, clear=False):
+                cb_h, db_h = http_req(f"{base}/api/health")
+                cb_o, db_o = http_req(f"{base}/api/overview")
+                cb_r, db_r = http_req(f"{base}/")
+            with patch.dict(os.environ, {"FLEET_APP_NAME": "Custom <Brand>", "FLEET_HOST": "pi"}, clear=False):
+                cc_h, dc_h = http_req(f"{base}/api/health")
+                cc_r, dc_r = http_req(f"{base}/index.html")
+            tests.append((
+                "/api/health, /api/overview, and server-rendered HTML expose dynamic brand/host with APP_ID unchanged",
+                cb_h == 200 and db_h.get("app") == APP_ID and db_h.get("brand") == "codex-yfleet" and db_h.get("host") == "codex"
+                and cb_o == 200 and db_o.get("app") == APP_ID and db_o.get("brand") == "codex-yfleet" and db_o.get("host") == "codex"
+                and cb_r == 200 and 'data-brand="codex-yfleet"' in db_r and "codex-yfleet · Local control panel" in db_r
+                and "agy-fleet-theme" in db_r
+                and cc_h == 200 and dc_h.get("brand") == "Custom <Brand>" and dc_h.get("host") == "custom"
+                and cc_r == 200 and "Custom &lt;Brand&gt;" in dc_r and "Custom <Brand>" not in dc_r,
+            ))
+
 
             c_host, d_host = http_req(f"{base}/api/health", headers={"Host": "evil.example:18920"})
             tests.append((

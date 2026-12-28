@@ -1984,6 +1984,16 @@
   const LEDGER_LIMIT = 80;
   const LEDGER_PAGE_SIZE = 25;
   const $ = id => document.getElementById(id);
+  let currentBrand = document.documentElement.dataset.brand || $("brandName")?.textContent?.trim() || "YieldFleet";
+  function applyBrand(brand) {
+    const clean = String(brand || "").replace(/[\r\n\t]/g, "").trim().slice(0, 32) || "YieldFleet";
+    currentBrand = clean;
+    const brandEl = $("brandName");
+    if (brandEl) brandEl.textContent = clean;
+    document.documentElement.dataset.brand = clean;
+    document.querySelector('meta[name="apple-mobile-web-app-title"]')?.setAttribute("content", clean);
+    document.title = `${clean} · ${t("Local control panel")}`;
+  }
   const tabs = ["budget", "control", "insights", "agents", "workers"];
   const formIds = ["fId", "fRoute", "fPool", "fModel", "fWeight", "fLevels",
     "fDefThink", "fFastThink", "fAliases", "fInRoster", "fDesc"];
@@ -15669,6 +15679,7 @@
       state.offline = false;
       state.receivedAt = Date.now();
       $("errBanner")?.classList.remove("visible");
+      if (overview?.brand) applyBrand(overview.brand);
       renderAll(overview);
       return true;
     } catch (error) {
@@ -16455,6 +16466,7 @@
     }
     const curTheme = document.documentElement.dataset.theme || "dark";
     applyTheme(curTheme, false);
+    applyBrand(currentBrand);
   }
 
   function applyLanguage(nextLang, persist = false) {

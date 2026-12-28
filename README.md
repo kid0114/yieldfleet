@@ -7,6 +7,7 @@
 [![Python 3.9+ stdlib](https://img.shields.io/badge/Python-3.9%2B%20stdlib-blue.svg)](#quickstart)
 [![macOS & Linux](https://img.shields.io/badge/Platforms-macOS%20%26%20Linux-lightgrey.svg)](#quickstart)
 [![Zero External Deps](https://img.shields.io/badge/Dependencies-Zero%20External-brightgreen.svg)](#features)
+[![LINUX DO](https://img.shields.io/badge/LINUX-DO-e5a00d?style=flat-square)](https://linux.do)
 
 YieldFleet is a local coding agent router and multi-agent orchestrator for Claude Code, OpenAI Codex CLI, Kimi, OMP, Muse, Pi, and Google Antigravity. It dynamically tracks which models and multi-agent workflows (`orchestrator → executor → reviewer`) perform best per task type on quality, latency, and cost, updating routing from real outcomes so you do not have to maintain a static model table.
 
@@ -24,12 +25,23 @@ Run YieldFleet as a Google Antigravity plugin (`agy-fleet`), a Pi Package (`yiel
 
 ## Features
 
-- **Dynamic optimal model & combo tracking (Pareto frontier)**
-  Monitors marginal quality per latency and quota cost across roles/specialties and `orchestrator-executor-reviewer` combinations in the local ledger (shown in the WebUI `Pareto` and `Combos` views), adapting online from starter priors and auto-trial starting on Run #1 across any two or more pools (or a single Antigravity environment).
-  Tracking combinatorial fit avoids spending high-tier model quota where a lighter or expiring pool reaches comparable quality on the frontier, conserving overall model usage without manual per-task tuning.
+- **Multi-dimensional single-agent evaluation & combo tracking (no single black-box score)**
+  Single-agent evaluation in YieldFleet is explicitly **multi-dimensional rather than one opaque composite score**. Instead of hiding trade-offs behind a single number, it exposes inspectable views of each model's quality, speed, deadline adherence, expected cost structure, per-tier capability profile, and Bayesian drift from prior expectations—alongside `orchestrator-executor-reviewer` combo tracking in the local ledger (WebUI `Control`, `Insights`, `Pareto`, and `Combos` views).
+  Models are tracked across three switchable 2D Pareto planes and five capability pillars, with empirical sample counts and coverage shown next to scores. Starter priors and auto-trial apply from Run #1 across any two or more pools (or a single Antigravity environment) and adapt online, avoiding high-tier quota spend where a lighter or expiring pool reaches comparable frontier quality.
 
-  ![Role x Specialty Pareto efficiency frontier](docs/images/pareto-en.png)
-  *Single-model Role × Specialty Pareto frontier comparing quality, latency, and quota cost across roles.*
+  ![Role x Specialty multi-axis Pareto frontier with switchable scatter planes and deadline cutoffs](docs/images/pareto-en.png)
+  *Multi-axis Role × Specialty Pareto scatter (Speed × Quality plane shown): measured `n≥5` frontier curve and `1.0×` effective deadline cutoffs for Project Coding and Review, switchable across Speed × Quality, Cost × Quality, and Cost × Speed.*
+
+  ![5-pillar Observed-only Comprehensive Score cards with per-tier ranks and coverage](docs/images/overall-score-en.png)
+  *5-pillar Comprehensive Score cards (Observed-only view): per-tier capability breakdown across Fast / L2 Code / L3 Code / Review / L4 Top with per-pillar score and rank, empirical sample count (`n`), evidence-density markers, and tier coverage (`7/11` cells, `80%`).*
+
+  <details>
+  <summary>View Bayesian Prior → Posterior &amp; 3-axis Expectation Delta</summary>
+
+  ![Bayesian Prior to Posterior curve and 3-axis Multi-Dimensional Expectation Delta](docs/images/insights-bayesian-en.png)
+  *Bayesian Capability & Expectation Δ: interactive Prior → Posterior success-probability curve with step-by-step run replay (Prior 92% → Posterior 98.9%, 90% CI), plus zero-centered deviation from prior expectations across Execution, Timeliness, and Quality with 90% CI whiskers and efficiency multipliers.*
+
+  </details>
 
   ![Multi-agent workflow branching flow](docs/images/combos-en.png)
   *Three-stage `Orchestrator → Worker → Reviewer` combination flow tracked online from local run history.*
@@ -41,14 +53,37 @@ Run YieldFleet as a Google Antigravity plugin (`agy-fleet`), a Pi Package (`yiel
 
   </details>
 
+  <details>
+  <summary>View Main Orchestrator Scorecard (Workflow Engineering Utility &amp; leverage)</summary>
+
+  ![Main Orchestrator scorecard with Workflow Engineering Utility v2 chart and session leverage KPIs](docs/images/insights-main-en.png)
+  *Main Orchestrator insights: Workflow Engineering Utility v2 vs eligible closed workflows with 95% CI whiskers, plus distinct-session scorecard KPIs (orchestrated share, median worker leverage, and known cost).*
+
+  </details>
+
 - **Rolling 5h/7d quota window tracking (`yf plan`)**
   Tracks 5-hour burst headroom, 7-day expiring allowances, reset credits, and shared-account aliases across pools, shifting work toward quota nearing reset and stepping across pools before 5-hour cooldown limits.
 
-  ![Automatic routing recommendations, burn-pool focus, and English gate controls](docs/images/control-en.png)
-  *Live automatic routing recommendations by role and specialty, burn-pool focus controls, and optional English prompt gate.*
+  ![4x5 L1-L4 Dispatch Ladder with capability floor gates, live burn-pool discounts, near-tie badges, and evidence markers](docs/images/control-en.png)
+  *Dispatch Ladder across L1-L4 tiers and five role columns: capability floor gates (Floor L1-L3), live burn-pool discounts (struck-through cost with burn badge), near-tie labels, and Observed / Sparse / Prior evidence markers alongside manual pins.*
+
+  <details>
+  <summary>View 5-component Expected Cost (EC) breakdown &amp; #1 vs #2 rationale</summary>
+
+  ![Single-agent Expected Cost breakdown across 5 cost components](docs/images/ec-breakdown-en.png)
+  *Expected Cost (EC) breakdown for project-coding and other role candidates: stacked cost decomposition into quota-equivalent, wait time, timeout censoring, rework/escalation, and takeover cost, plus a plain 1-line explanation of why #1 beat #2.*
+
+  </details>
+
+- **Scheduled time windows & optional English inter-agent gate**
+  Time windows restrict dispatch to specific quota pools or agents by weekday, clock time, and timezone (block during window or allow only in window) from the Control view. The optional zero-token English inter-agent gate (`/fleet gate on|off`, off by default) keeps your chat in your preferred language while routing agent-to-agent briefs in natural English—matching English-dominant reasoning chains (CoT), technical docs, and papers for clearer instruction fidelity and lower non-ASCII token overhead.
+
+  ![Scheduled time windows, burn-pool focus, and English gate controls](docs/images/guardrails-en.png)
+  *Guardrails & Control: weekday/timezone scheduled time-window rules for pools or agents, burn-pool focus, English gate toggle with `--allow-cjk` policy, and mid-run check-in cadence.*
 
 - **Multi-provider flexibility**
   Most tools assume a single provider, model, and client harness. YieldFleet lets you keep Google Antigravity / Gemini for day-to-day conversation and planning while routing coding and review tasks across Claude Code, OpenAI Codex CLI, Kimi, OMP, Muse, and Pi so usage stays balanced across the subscriptions you already hold.
+  **Environment & branding transparency:** YieldFleet was primarily built and dogfooded with Google Antigravity as the main orchestrator thread (delegating coding and review slices to Claude Code, Codex CLI, Kimi, Pi, OMP, and Muse), which is why live screenshots here show `agy-yfleet` in the top-left brand and Gemini models in orchestrator views. The WebUI top-left brand adapts automatically to your host: `agy-yfleet` under Antigravity, `pi-yfleet` under Pi, `<host>-yfleet` when `FLEET_HOST` is set, or `YieldFleet` in standalone CLI mode.
 
 - **Lightweight footprint, real-time state sync & native Antigravity integration**
   Unlike standalone Electron or desktop worktree applications (such as Orca or T3 Code), it adds no desktop shell or external runtime dependencies; and unlike tools where models are configured or assigned manually per agent or worktree (such as `omp`, T3 Code, and largely Orca), candidate selection adapts automatically without requiring static model pinning.
@@ -65,6 +100,9 @@ Run YieldFleet as a Google Antigravity plugin (`agy-fleet`), a Pi Package (`yiel
 
   ![Live running worker streaming steps, dynamic timeout renewal, and session-grouped run ledger](docs/images/runs-en.png)
   *Real-time worker step stream with activity-aware timeout extensions, session-grouped runs, warm cache rates, and outcome rating.*
+
+  ![Execution Reliability and Speed & Reasoning Depth insights per model and thinking level](docs/images/insights-reliability-en.png)
+  *Per-model/thinking Execution Reliability (on-time vs timeout-renewed/post-extension success vs active or stalled timeouts) and Speed & Reasoning Depth (net TPS p50, TTFT p50, and thinking ratio).*
 
 - **Local WebUI & optional hooks (`yf panel`, `/fleet gate`)**
   Includes a standard-library dashboard at `http://127.0.0.1:18920` (with `Pareto` frontier, `Combos`, live budgets, and run ledger views), optional phone LAN pairing (`yf panel pair`), native thinking-level discovery (`yf discover`), and an optional zero-token English inter-agent prompt gate (`/fleet gate on|off`, off by default).
@@ -100,7 +138,7 @@ yf budget --brief
 
 Add `~/.local/bin` to `PATH` (`aw` is installed as a short alias for `yf`). Standalone mode uses XDG directories (`~/.config/yieldfleet`) and does not create `~/.gemini`.
 
-YieldFleet runs 100% standalone with zero external dependencies: it queries Antigravity 5h/7d quota bars natively on demand via the official `agy usage --json` CLI command (single active account, zero LLM tokens, no background polling, and no companion tool required), and never probes private OAuth tokens.
+YieldFleet runs 100% standalone with zero external dependencies: task execution invokes your installed official CLIs directly with zero API proxy or traffic forwarding. Quota collection queries Antigravity 5h/7d bars on demand via the official `agy usage --json` command (single active account, zero LLM tokens, no background polling, and no companion tool required). For providers without an official quota subcommand (such as Codex/Pi), it reads the local CLI's stored credential (Codex `auth.json` access token or `pi auth` bearer token) strictly to query that provider's usage endpoint directly from your machine—credentials are never forwarded to any third-party server and never persisted in ledgers. Automated usage remains subject to each provider's terms of service.
 
 Optional clean-container check (verifies offline commands, XDG paths, and uninstall in Docker):
 
@@ -155,8 +193,8 @@ By default, `yf panel` binds strictly to `127.0.0.1:18920` (loopback only).
   - *Self-hosted WireGuard / ZeroTier:* Allow your private TUN subnet the same way (for example `--networks 10.66.0.0/24`). Never expose port `18920` directly to the public internet.
 - **Temporary SSH access (no overlay network):** Keep loopback-only mode and forward the port over SSH: `ssh -L 18920:127.0.0.1:18920 <host>`.
 
-![YieldFleet mobile WebUI over LAN and TUN showing multi-pool quota and multi-agent combos](docs/images/mobile-en.png)
-*Responsive mobile WebUI paired over LAN or Tailscale/WireGuard TUN: live pool quotas (left) and multi-agent combo analytics (right).*
+![YieldFleet mobile WebUI over LAN and TUN showing live multi-pool 5h/7d quotas and 5-pillar Observed-only model scoring cards](docs/images/mobile-en.png)
+*Twin-phone responsive WebUI paired over LAN or Tailscale/WireGuard TUN: live multi-pool 5h/7d quotas with burn-first and reset badges (left) and 5-pillar Observed-only model scoring cards with per-pillar scores and coverage (right).*
 
 ## How It Works
 
@@ -200,7 +238,7 @@ Summary observations from 719 runs across 8 subscription pools in personal daily
 | Cross-family review | 22.6% of self-claimed-clean reviewed runs downgraded (14 / 62) | Cross-family review logs |
 | Dynamic timeouts | 20.4% → 1.2% timeout rate (41 runs finished after crossing the base limit) | Before/after personal run logs |
 
-Production figures come from a single user's daily workload rather than a randomized trial, and reviewer downgrades measure disagreement between model families rather than a ground-truth test suite. Methods, statistical bounds, ablations, negative results, and offline verification scripts are available in [`kid0114/agy-fleet-paper`](https://github.com/kid0114/agy-fleet-paper) (DOI: [10.5281/zenodo.25654099](https://doi.org/10.5281/zenodo.25654099)):
+Production figures come from a single user's daily workload rather than a randomized trial, and reviewer downgrades measure disagreement between model families rather than a ground-truth test suite. Both these personal logs and the live WebUI screenshots come from that same Antigravity-centric dogfooding environment: Google Antigravity (Gemini models) serving as the main orchestrator thread and delegating coding/review slices to Claude Code, Codex CLI, Kimi, Pi, OMP, and Muse—hence `agy-yfleet` in the top-left WebUI brand and Gemini models in orchestrator views, whereas the brand adapts automatically to your own host (`agy-yfleet` / `pi-yfleet` / `<host>-yfleet` / `YieldFleet`). Methods, statistical bounds, ablations, negative results, and offline verification scripts are available in [`kid0114/agy-fleet-paper`](https://github.com/kid0114/agy-fleet-paper) (DOI: [10.5281/zenodo.25654099](https://doi.org/10.5281/zenodo.25654099)):
 
 ```bash
 git clone https://github.com/kid0114/agy-fleet-paper.git
@@ -210,7 +248,7 @@ cd agy-fleet-paper
 
 ## Scope, Local Execution & License
 
-YieldFleet runs locally by invoking installed official CLIs and reading native Antigravity hooks in observation-only mode. It does not proxy network traffic, alter authentication headers, bypass quotas, or scrape private endpoints. Use it only with subscriptions you legitimately pay for and are authorized to run, in compliance with each provider's rate limits, cooldowns, and terms of service.
+YieldFleet runs locally by invoking your installed official CLIs directly with zero API proxy or traffic forwarding, and reads native Antigravity hooks in observation-only mode. It does not alter authentication headers or bypass quotas. Quota collection uses official CLI usage commands where available (such as `agy usage --json`); for providers without an official quota subcommand (e.g., Codex/Pi), it reads the local CLI's stored credential strictly to query that provider's usage endpoint directly from your machine—credentials are never forwarded to any third-party server and never persisted in ledgers. Use it only with subscriptions you legitimately pay for and are authorized to run, in compliance with each provider's rate limits and cooldowns; automated usage remains subject to each provider's terms of service.
 
 `scripts/fleet-sandbox.sh` isolates environment variables and temporary directories for trusted test runs; it is not an OS kernel sandbox for untrusted code.
 
