@@ -35,7 +35,7 @@ Launcher: `yf` (default CLI symlink; `aw` is the backward-compatible alias) disp
 
 Public example workers from `defaults/agents.example.json` (starting points, not rigid routing rules):
 - `sol` (pool `gpt-pi`, default `xhigh`): Strong starting point for backend logic, state machines, concurrency, scheduling, and SQLite/migrations.
-- `astra` (pool `gpt-pi`, default `high`): Deep multi-layer backend review, architecture critique, and stubborn root-cause analysis (keep at high, not xhigh).
+- `astra` (pool `gpt-pi`, default `xhigh`): Deep multi-layer backend review, architecture critique, and stubborn root-cause analysis.
 - `k3` (pool `kimi`, default `xhigh`): Default Kimi worker (smarter than spark, 1M context); solid for mid-to-high coding and multi-file analysis.
 - `k3.1` (pool `kimi`, default `xhigh`): Higher-reasoning Kimi Pro escalation (1M context) for harder multi-file engineering and synthesis.
 - `kcode` (pool `kimi`, default `xhigh`): Kimi For Coding (1M context); fast, capable engineering worker across backend features, UI tweaks, and multi-file refactors.

@@ -47,13 +47,13 @@
     },
     "astra": {
       "route": "pi",
-      "model": "openai-codex/gpt-6-astra",
+      "model": "openai-codex/gpt-6.3-astra",
       "pool": "gpt-pi",
-      "thinking_levels": ["low", "medium", "high"],
-      "default_thinking": "high",
+      "thinking_levels": ["low", "medium", "high", "xhigh"],
+      "default_thinking": "xhigh",
       "fast_thinking": "low",
       "burn_weight": 3.0,
-      "description": "Deep multi-layer backend review, architecture critique, and stubborn root-cause analysis (keep at high, not xhigh)."
+      "description": "Deep multi-layer backend review, architecture critique, and stubborn root-cause analysis."
     },
     "sol2": {
       "route": "pi",

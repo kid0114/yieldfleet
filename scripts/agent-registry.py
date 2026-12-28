@@ -1000,11 +1000,14 @@ def run_self_tests() -> int:
         resolve_invocation(data, "muse:spark", thinking_override="ultra")
     except RegistryError:
         ultra_blocked = True
+    astra_max_blocked = False
     try:
-        resolve_invocation(data, "pi:astra", thinking_override="xhigh")
+        resolve_invocation(data, "pi:astra", thinking_override="max")
     except RegistryError:
-        astra_xhigh_blocked = True
-    tests.append(("unsupported thinking levels (muse ultra, astra xhigh) fail fast", ultra_blocked and astra_xhigh_blocked))
+        astra_max_blocked = True
+    astra_xhigh_ok = resolve_invocation(data, "pi:astra", thinking_override="xhigh")["thinking"] == "xhigh"
+    tests.append(("unsupported thinking levels (muse ultra, astra max) fail fast while astra xhigh resolves",
+                  ultra_blocked and astra_max_blocked and astra_xhigh_ok))
 
     # 6. Composable preset precedence: quick -> low/90s/read-only, overrideable by explicit flags
     rq1 = resolve_invocation(data, "kimi:k3", preset="quick")
