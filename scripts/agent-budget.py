@@ -4275,6 +4275,7 @@ def record_start(*, run_id, task_id='', task_id_source='', pid=None, now=None, s
                  loop_key='', ack_loop='',
                  check_loop=False, window_min=60.0, started_marker='',
                  owns_count=None, brief_chars=None, complexity_scheme='', complexity_source='',
+                 session_policy='', session_rotate_reason='',
                  allow_auto_grade: Optional[bool] = None, budget_dir=None, **metadata):
     if allow_auto_grade is None:
         allow_auto_grade = True
@@ -4302,7 +4303,9 @@ def record_start(*, run_id, task_id='', task_id_source='', pid=None, now=None, s
     base_rec.update(cx_meta)
     for key, value in (('specialty', specialty), ('role_source', role_source), ('specialty_source', specialty_source),
                        ('task_id_source', task_id_source), ('orchestrator_model', orchestrator_model),
-                       ('loop_key', lkey), ('ack_loop', aloop)):
+                       ('loop_key', lkey), ('ack_loop', aloop),
+                       ('session_policy', str(session_policy or '').strip()),
+                       ('session_rotate_reason', str(session_rotate_reason or '').strip())):
         if value:
             base_rec[key] = value
     if 'agent' in base_rec:
@@ -5065,6 +5068,18 @@ def get_active_workflow(parent_conv_id='', *, workspace='', workflow_id='', cwd=
         return res
 
 
+def peek_active_workflow_id(parent_conv_id, workspace='', *, now=None, budget_dir=None):
+    """Workflow id resolve_auto_workflow() would reuse right now, or '' when it would mint one.
+
+    Strictly read-only: the store is replaced atomically, so no lock file is taken and
+    neither the budget directory nor any workflow entry is created or touched.
+    """
+    if not parent_conv_id or not isinstance(parent_conv_id, str):
+        return ''
+    entry = _load_active_workflows_locked(budget_dir).get(_workflow_store_key(parent_conv_id, workspace))
+    return entry['workflow_id'] if _is_open_active_entry(entry, _event_time(now)) else ''
+
+
 def _pid_alive(pid):
     if not isinstance(pid, int) or pid <= 1:
         return False
@@ -5102,7 +5117,7 @@ _WORKFLOW_KEYS = ('workflow_id', 'workflow_stage', 'workflow_round', 'depends_on
                   'complexity_tier', 'parent_conv_id', 'orchestrator_model', 'orchestrator_thinking')
 _PRESERVED_META_KEYS = _TAXONOMY_KEYS + _WORKFLOW_KEYS + (
     'complexity_scheme', 'complexity_source', 'owns_count', 'brief_chars',
-    'native_kind', 'telemetry_only', 'native_agent_name', 'step_count')
+    'session_policy', 'session_rotate_reason', 'native_kind', 'telemetry_only', 'native_agent_name', 'step_count')
 _NATIVE_ORPHAN_CUTOFF_S = 7200.0
 
 
@@ -5170,10 +5185,10 @@ _AGY_CORRECTIONS_VERSION = 1
 _AGY_CORRECTIONS_FILE = 'agy-resume-corrections.json'
 
 
-def _open_budget_evidence(*components):
+def _open_budget_evidence(*components, root=None):
     """Pin directories and refuse symlinks/FIFOs at every artifact component."""
     flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0)
-    fd = os.open(_budget_dir(), flags)
+    fd = os.open(_budget_dir() if root is None else root, flags)
     try:
         for name in components[:-1]:
             nxt = os.open(name, flags, dir_fd=fd)
@@ -5303,6 +5318,169 @@ def _normalize_agy_resume(row, corrections):
     row.pop('usage_by_model', None)
     row.pop('usage_by_day', None)
     return dirty
+
+
+_EXPLICIT_1M_RE = re.compile(r'(?:^|[\[\-_:])1m(?:$|[\]\-_:])')
+# First match wins; anything unlisted stays unknown instead of getting an invented window.
+_CONTEXT_WINDOWS = tuple((re.compile(pattern), window) for pattern, window in (
+    (r'gpt-6\.1-sol|gpt-6\.3-astra|gpt-5(?:\.\d+)?-codex', 272000),
+    (r'grok-4\.20(?!\d)', 1000000),
+    (r'grok-4\.7(?!\d)', 500000),
+    (r'k3-256k', 262144),
+    (r'k3(?:\.1)?(?:-|$)|k3\.2-flash|kimi-for-coding|muse-wonder|muse-spark|gemini-', 1000000),
+    (r'claude-(?:opus|sonnet)-(?:4-[6-9]|5)|(?:opus|sonnet)(?![a-z])', 1000000),
+    (r'claude-|haiku(?![a-z])', 200000)))
+
+
+def resolve_context_window(model_name):
+    """Context window in tokens for a model id/alias, or None when it is not known."""
+    name = re.sub(r'\s+', '-', _valid_model_label(model_name).lower())
+    provider, _, bare = name.rpartition('/')
+    window = next((size for pattern, size in _CONTEXT_WINDOWS if pattern.match(bare)), None)
+    if window is None and 'openai-codex' in (bare, *provider.split('/')):
+        window = 272000
+    return 1000000 if window == 200000 and _EXPLICIT_1M_RE.search(bare) else window
+
+
+_CONTEXT_TOKEN_KEYS = ('first_turn_tokens', 'peak_turn_tokens', 'last_turn_tokens')
+_CONTEXT_TRACE_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _clean_context(value):
+    """Keep only the well-formed context contract; None when it carries no evidence."""
+    if not isinstance(value, dict):
+        return None
+    clean = {k: int(value[k]) if _number(value.get(k)) and value[k] > 0 else None for k in _CONTEXT_TOKEN_KEYS}
+    first, peak, last = (clean[k] for k in _CONTEXT_TOKEN_KEYS)
+    compacted = value.get('compacted') is True
+    if peak is None and not compacted:
+        return None
+    source = value.get('compaction_source')
+    clean.update(growth_tokens=last - first if first and last else None, compacted=compacted,
+                 compaction_source=source if compacted and source in ('explicit', 'inferred') else None)
+    return clean
+
+
+def _is_ambiguous_run_total(turn, turn_count, run_row):
+    """True when a trace's only usage row may be a whole-run total predating ``usage_scope``.
+
+    Claude's result fallback was written only when no request had reported usage, so two
+    or more usage rows are always real requests and a lone one needs its own request timing.
+    """
+    if turn.get('turn_start_ts') is not None or turn.get('turn_end_ts') is not None:
+        return False
+    usage = run_row.get('usage') if isinstance(run_row.get('usage'), dict) else {}
+    run_source = run_row.get('usage_source') or usage.get('usage_source')
+    if run_row.get('adapter') == 'claude' or str(run_source or '').endswith('result'):
+        return True
+    return (turn_count == 1 and _number(run_row.get('turns')) and run_row['turns'] > 1
+            and turn['usage']['in_total'] == usage.get('in_total'))
+
+
+def _context_from_turns(turns, run_row):
+    """Mirror of agent-stream.summarize_turn_context for retained traces.
+
+    Older traces lack ``usage_scope``, so run-level totals are recognized by adapter
+    (codex/muse), by missing agy step evidence, or by a lone row without request provenance.
+    """
+    adapter = run_row.get('adapter')
+    turns = [turn for turn in turns if not turn.get('synthetic')]
+    explicit = any(turn.get('compaction') for turn in turns)
+    requests = []
+    for turn in turns:
+        source = str(turn.get('usage_source') or '')
+        if (adapter in ('codex', 'muse') or turn.get('usage_scope') == 'run' or source.endswith('result')
+                or (adapter == 'agy' and source != 'agy_steps' and not _number(turn.get('duration_ms')))):
+            continue
+        usage = turn.get('usage')
+        total = usage.get('in_total') if isinstance(usage, dict) else None
+        if _number(total) and total > 0:
+            requests.append(turn)
+    if len(requests) == 1 and _is_ambiguous_run_total(requests[0], len(turns), run_row):
+        requests = []
+    sizes = [int(turn['usage']['in_total']) for turn in requests]
+    inferred = any(prev - cur >= 20000 and cur < prev * 0.70 for prev, cur in zip(sizes, sizes[1:]))
+    return _clean_context({
+        'first_turn_tokens': sizes[0] if sizes else None, 'peak_turn_tokens': max(sizes, default=None),
+        'last_turn_tokens': sizes[-1] if sizes else None, 'compacted': explicit or inferred,
+        'compaction_source': 'explicit' if explicit else 'inferred' if inferred else None})
+
+
+def context_trace_parts(run_row):
+    """Budget-relative trace path components for a run, or None when unsafe/unknown."""
+    rel = run_row.get('trace_rel')
+    if isinstance(rel, str) and rel:
+        parts = rel.split('/')
+        return None if any(p in ('', '.', '..') or '\0' in p for p in parts) else parts
+    rid = run_row.get('run_id')
+    return ['runs', rid, 'trace.jsonl'] if valid_run_id(rid) else None
+
+
+def read_trace_context(run_row, trace_root=None):
+    """Derive unenriched context telemetry from one retained trace (bounded read)."""
+    parts = context_trace_parts(run_row)
+    if not parts:
+        return None
+    try:
+        with _open_budget_evidence(*parts, root=trace_root) as stream:
+            raw = stream.read(_CONTEXT_TRACE_MAX_BYTES + 1)
+    except (OSError, ValueError):
+        return None
+    if len(raw) > _CONTEXT_TRACE_MAX_BYTES:
+        return None
+    turns = {}
+    for rec in _iter_ledger_lines(raw.splitlines()):
+        idx = rec.get('idx')
+        if rec.get('ev') == 'turn' and isinstance(idx, int) and not isinstance(idx, bool):
+            turns[idx] = rec  # Last snapshot wins, just like _detail_for_run.
+    return _context_from_turns([turns[idx] for idx in sorted(turns)], run_row)
+
+
+def enrich_context(context, run_row):
+    """Attach window utilization and policy state to raw context telemetry."""
+    clean = _clean_context(context)
+    if clean is None:
+        return None
+    requested, resolved = (resolve_context_window(run_row.get(k)) for k in ('model', 'model_resolved'))
+    # Resolved ids drop the "[1m]" marker that only the requested alias carries.
+    window = requested if requested == 1000000 and resolved == 200000 else resolved or requested
+    peak = clean['peak_turn_tokens']
+    soft = min(120000, int(0.45 * window)) if window else 120000
+    high = min(220000, int(0.70 * window)) if window else 220000
+    if clean['compacted']:
+        tone, state = 'bad', 'compacted'
+    elif peak >= high:
+        tone, state = 'bad', 'hard_high'
+    elif peak >= soft:
+        tone, state = 'warn', 'soft_high'
+    else:
+        tone, state = 'ok', 'healthy'
+    clean.update(window_tokens=window, window_pct=round(100.0 * peak / window, 1) if peak and window else None,
+                 policy_tone=tone, policy_state=state)
+    return clean
+
+
+def build_context_summary(run_row, trace_root=None):
+    """Context contract for one run: persisted telemetry first, retained trace second."""
+    if not isinstance(run_row, dict):
+        return None
+    return enrich_context(_clean_context(run_row.get('context')) or read_trace_context(run_row, trace_root), run_row)
+
+
+def _is_timeout_run(row):
+    return str(row.get('exit_class') or '').startswith('timeout') or row.get('exit_code') in (124, 142)
+
+
+def _annotate_resumed_after_timeout(rows):
+    """Flag resumes whose immediately preceding run on the same STATE_DIR timed out."""
+    previous = {}
+    for row in rows:  # oldest first
+        key = row.get('session_key')
+        key = key if isinstance(key, str) else ''
+        prior = previous.get(key) if key else None
+        row['resumed_after_timeout'] = bool(prior and row.get('session_mode') == 'resume' and _is_timeout_run(prior))
+        if key:
+            previous[key] = row
 
 
 def load_runs(limit=200, days=None, now=None, *, max_tail_bytes: Optional[int] = None,
@@ -5450,6 +5628,8 @@ def load_runs(limit=200, days=None, now=None, *, max_tail_bytes: Optional[int] =
         corrections_dirty = _normalize_agy_resume(row, corrections) or corrections_dirty
         row['model_resolved'] = _valid_model_label(row.get('model_resolved'))
         row['model'] = _valid_model_label(row.get('model'))
+        if 'context' in row:
+            row['context'] = enrich_context(row['context'], row)
         row['outcome'] = outcomes.get(row['run_id'], {}).get('label', 'unrated')
         row['outcome_source'] = outcomes.get(row['run_id'], {}).get('source', '')
         row['outcome_evidence_kind'] = outcomes.get(row['run_id'], {}).get('evidence_kind')
@@ -5465,6 +5645,7 @@ def load_runs(limit=200, days=None, now=None, *, max_tail_bytes: Optional[int] =
     if corrections_dirty:
         _save_agy_corrections(corrections)
     rows.sort(key=lambda r: (r['ts'], r.pop('_seq', 0), r['run_id']), reverse=True)
+    _annotate_resumed_after_timeout(reversed(rows))
     return rows if limit is None else rows[:max(0, limit)]
 
 
@@ -5929,6 +6110,9 @@ def record_dispatch(
         usage_by_day = _validated_usage_by_day(summary.get('usage_by_day'))
         if usage_by_day is not None:
             rec['usage_by_day'] = usage_by_day
+        context = _clean_context(summary.get('context'))
+        if context is not None:
+            rec['context'] = context
         resolved_sid = session_id or (summary.get('session_id') if isinstance(summary.get('session_id'), str) else '')
         rec.update(version=2, ev='end', run_id=run_id, task_id=task_id, role=role,
                    session_mode=session_mode, label=label, trace_rel=trace_rel, stream_rel=stream_rel)
@@ -13406,6 +13590,135 @@ def _run_self_tests(real_codex_wham=None) -> int:
                       and cli_ok_row.get('owns_count') == 4 and cli_ok_row.get('brief_chars') == 512
                       and cli_ok_row.get('complexity_tier') == 'L3'))
 
+    # Per-turn context telemetry: window mapping, persistence, policy tones and trace backfill.
+    windows = {
+        272000: ('openai-codex', 'openai-codex/gpt-6-astra', 'gpt-6.1-sol', 'openai-codex/gpt-6.3-astra', 'gpt-5.2-codex'),
+        500000: ('grok-4.7', 'x-ai/grok-4.7-fast'), 262144: ('kimi-coding/k3-256k', 'k3-256k'),
+        1000000: ('grok-4.20', 'k3', 'kimi-coding/k3.1-pro', 'k3.2-flash', 'kimi-for-coding-highspeed', 'muse-wonder-1.0',
+                  'muse-spark-1.3', 'google-ai-ultra/gemini-4-carbon', 'sonnet[1m]', 'claude-opus-5-5-1m',
+                  'claude-sonnet-5-5-high', 'opus', 'Sonnet', 'Claude Opus 5.5'),
+        200000: ('haiku', 'claude-haiku-4-5', 'claude-sonnet-4-5'),
+        None: ('', None, 7, '<synthetic>', 'gpt-6.2-sol', 'grok-4.70', 'k30', 'muse-ember-1.0', 'mystery', 'opusculum')}
+    tests.append(('context windows resolve known families and leave unknown models unknown',
+                  all(resolve_context_window(name) == size for size, names in windows.items() for name in names)))
+
+    def tone(peak, model, **extra):
+        ctx = build_context_summary({'model': model, 'context': dict(
+            {'first_turn_tokens': 1, 'peak_turn_tokens': peak, 'last_turn_tokens': peak}, **extra)})
+        return ctx['policy_tone'], ctx['policy_state'], ctx['window_pct']
+    tests.append(('context policy tones follow window-relative soft/high limits and never invent a percentage',
+                  [tone(n, 'haiku') for n in (89999, 90000, 139999, 140000)]
+                  == [('ok', 'healthy', 45.0), ('warn', 'soft_high', 45.0), ('warn', 'soft_high', 70.0), ('bad', 'hard_high', 70.0)]
+                  and [tone(n, 'k3')[1] for n in (119999, 120000, 220000)] == ['healthy', 'soft_high', 'hard_high']
+                  and [tone(n, 'mystery') for n in (120000, 220000)] == [('warn', 'soft_high', None), ('bad', 'hard_high', None)]
+                  and tone(10, 'k3', compacted=True, compaction_source='explicit')[:2] == ('bad', 'compacted')))
+    tests.append(('requested 1m alias widens a resolved claude id while the resolved model otherwise wins',
+                  [build_context_summary({'model': m, 'model_resolved': r, 'context': {'peak_turn_tokens': 5}})['window_tokens']
+                   for m, r in (('claude-sonnet-4-5[1m]', 'claude-sonnet-4-5'), ('claude-sonnet-4-5', 'claude-sonnet-4-5'),
+                                ('opus', 'claude-opus-5-5'), ('k3', 'gpt-6.1-sol'),
+                                ('openai-codex/gpt-6-astra', 'gpt-6-astra'))] == [1000000, 200000, 1000000, 272000, 272000]))
+
+    def ctx_turn(idx, total, **extra):
+        return dict(extra, ev='turn', idx=idx, usage={'in_total': total, 'coverage': 'full'})
+
+    with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {'AGY_BUDGET_DIR': td}):
+        ctx_common = dict(agent_id='sol', pool='gpt-pi', adapter='pi', model='openai-codex/gpt-6.1-sol', thinking='',
+                          preset='', mode='write', duration_s=5)
+        ctx_summary = os.path.join(td, 'summary.json')
+        for rid, context in (('r_ctx', {'first_turn_tokens': 90000, 'peak_turn_tokens': 136000, 'last_turn_tokens': 60000,
+                                        'growth_tokens': 7, 'compacted': True, 'compaction_source': 'inferred', 'junk': 'x'}),
+                             ('r_ctx_empty', {'peak_turn_tokens': None, 'compacted': False}), ('r_ctx_bad', ['bad'])):
+            _atomic_write_json(ctx_summary, {'turns': 3, 'context': context})
+            record_dispatch(**ctx_common, exit_code=0, run_id=rid, summary_file=ctx_summary, now=base_now - 50)
+        raw_ctx = {e['run_id']: e.get('context') for e in _read_events(_ledger_path())}
+        ctx_rows = {r['run_id']: r for r in load_runs(limit=None, now=base_now)}
+        tests.append(('end events persist only clean context telemetry and load_runs enriches it',
+                      raw_ctx == {'r_ctx': {'first_turn_tokens': 90000, 'peak_turn_tokens': 136000, 'last_turn_tokens': 60000,
+                                            'growth_tokens': -30000, 'compacted': True, 'compaction_source': 'inferred'},
+                                  'r_ctx_empty': None, 'r_ctx_bad': None}
+                      and ctx_rows['r_ctx']['context'] == dict(raw_ctx['r_ctx'], window_tokens=272000, window_pct=50.0,
+                                                               policy_tone='bad', policy_state='compacted')
+                      and 'context' not in ctx_rows['r_ctx_empty'] and 'context' not in ctx_rows['r_ctx_bad']))
+        ctx_root = os.path.join(td, 'alt')
+
+        def write_ctx_trace(name, records, root=ctx_root):
+            os.makedirs(os.path.join(root, 'runs', name))
+            with open(os.path.join(root, 'runs', name, 'trace.jsonl'), 'w') as stream:
+                stream.write(''.join(json.dumps(r) + '\n' for r in records) + '{"ev": "turn", "idx": 9, "usa')
+        write_ctx_trace('r_t', [ctx_turn(2, 5), ctx_turn(1, 40000, duration_ms=5), ctx_turn(2, 150000), ctx_turn(3, 0),
+                                ctx_turn(4, 100000, usage_source='agy_steps')])
+        write_ctx_trace('r_scope', [ctx_turn(1, 900000, usage_scope='run'), ctx_turn(2, 900000, synthetic=True)])
+        traced = build_context_summary({'run_id': 'r_t', 'adapter': 'pi', 'model': 'k3'}, ctx_root)
+        tests.append(('trace backfill orders and dedupes turns, skips torn/zero rows and honors trace_root',
+                      traced == {'first_turn_tokens': 40000, 'peak_turn_tokens': 150000, 'last_turn_tokens': 100000,
+                                 'growth_tokens': 60000, 'compacted': True, 'compaction_source': 'inferred',
+                                 'window_tokens': 1000000, 'window_pct': 15.0, 'policy_tone': 'bad', 'policy_state': 'compacted'}
+                      and build_context_summary({'run_id': 'r_t', 'adapter': 'pi'}) is None))
+        tests.append(('trace backfill never reads run-level totals as request context',
+                      build_context_summary({'run_id': 'r_t', 'adapter': 'agy'}, ctx_root)['peak_turn_tokens'] == 100000
+                      and all(build_context_summary({'run_id': rid, 'adapter': adapter}, ctx_root) is None
+                              for rid, adapter in (('r_t', 'muse'), ('r_t', 'codex'), ('r_scope', 'claude')))))
+        timing = {'turn_start_ts': 1.0, 'turn_end_ts': 2.0}
+        for rid, records in (('r_fallback', [ctx_turn(1, 900000)]), ('r_fallback_zero', [ctx_turn(1, 0), ctx_turn(2, 900000)]),
+                             ('r_timed', [ctx_turn(1, 60000, **timing)]), ('r_old_multi', [ctx_turn(1, 50000), ctx_turn(2, 60000)]),
+                             ('r_synth', [ctx_turn(1, 150000, **timing), ctx_turn(2, 20, synthetic=True, compaction=True)])):
+            write_ctx_trace(rid, records)
+
+        def legacy_peak(rid, **row):
+            ctx = build_context_summary(dict({'run_id': rid, 'adapter': 'claude'}, **row), ctx_root)
+            return ctx and (ctx['peak_turn_tokens'], ctx['last_turn_tokens'], ctx['compacted'])
+        cumulative = {'turns': 12, 'usage': {'in_total': 900000}}
+        tests.append(('ambiguous legacy result-fallback traces stay unknown instead of reporting run totals as a peak',
+                      [legacy_peak('r_fallback'), legacy_peak('r_fallback', turns=1, usage={'in_total': 900000}),
+                       legacy_peak('r_fallback', **cumulative), legacy_peak('r_fallback_zero', **cumulative),
+                       legacy_peak('r_fallback', adapter='pi', **cumulative),
+                       legacy_peak('r_fallback', adapter='pi', turns=1, usage_source='result')] == [None] * 6))
+        tests.append(('traces with per-request provenance keep their context and ignore synthetic frames',
+                      legacy_peak('r_timed', turns=1, usage={'in_total': 60000}) == (60000, 60000, False)
+                      and legacy_peak('r_old_multi', turns=2, usage={'in_total': 110000}) == (60000, 60000, False)
+                      and legacy_peak('r_synth') == (150000, 150000, False)
+                      and legacy_peak('r_fallback', adapter='pi', turns=1, usage={'in_total': 900000}) == (900000, 900000, False)))
+        os.symlink(os.path.join(ctx_root, 'runs', 'r_t'), os.path.join(ctx_root, 'runs', 'r_link'))
+        tests.append(('trace backfill rejects traversal, absolute and symlinked trace paths',
+                      all(build_context_summary({'run_id': 'x', 'trace_rel': rel}, os.path.join(ctx_root, 'runs')) is None
+                          for rel in ('../runs/r_t/trace.jsonl', os.path.join(ctx_root, 'runs/r_t/trace.jsonl'), 'r_link/trace.jsonl'))
+                      and build_context_summary({'run_id': 'x', 'trace_rel': 'r_t/trace.jsonl'}, os.path.join(ctx_root, 'runs')) is not None))
+        stream_mod = _load_sibling_module('agent-stream.py', 'budget_context_stream')
+        parity = [[ctx_turn(i + 1, n, **x) for i, (n, x) in enumerate(turns)] for turns in (
+            [(10000, {}), (90000, {}), (62000, {})], [(100000, {}), (69999, {})], [(5, {'compaction': True}), (0, {})],
+            [(900000, {'usage_scope': 'run'}), (700, {})])]
+        tests.append(('live stream and trace backfill derive identical context',
+                      all(_clean_context(stream_mod.summarize_turn_context(t)) == _context_from_turns(t, {'adapter': 'pi'}) for t in parity)))
+        for offset, rid, key, session_mode, code, klass in (
+                (10, 'r_s1', '/s/a', 'ephemeral', 124, 'timeout_working'), (9, 'r_s2', '/s/b', 'resume', 0, 'ok'),
+                (8, 'r_s3', '/s/a', 'resume', 0, 'ok'), (7, 'r_s4', '/s/a', 'resume', 0, 'ok'),
+                (6, 'r_s5', '', 'resume', 124, 'timeout_stalled'), (5, 'r_s6', '', 'resume', 0, 'ok')):
+            record_start(run_id=rid, session_key=key, session_mode=session_mode, agent='sol', now=base_now - offset)
+            record_dispatch(**ctx_common, exit_code=code, exit_class=klass, run_id=rid, session_mode=session_mode, now=base_now - offset + .5)
+        with patch('sys.stdout', io.StringIO()):
+            policy_rcs = [main(['record-start', '--run-id', rid, '--agent', 'sol', '--session-key', '/s/policy', *flags])
+                          for rid, flags in (('r_policy', ['--session-policy', 'sticky_rotated', '--session-rotate-reason', 'max_turns']),
+                                             ('r_no_policy', []))]
+        record_dispatch(**ctx_common, exit_code=0, run_id='r_policy')
+        policy_events = {e['run_id']: e for e in _read_events(_ledger_path()) if e.get('ev') == 'start'}
+        policy_row = next(r for r in load_runs(limit=None) if r['run_id'] == 'r_policy')
+        tests.append(('record-start persists session policy flags, omits blanks and load_runs keeps them after the end event',
+                      policy_rcs == [0, 0] and policy_row['exit_code'] == 0
+                      and all((src['session_policy'], src['session_rotate_reason']) == ('sticky_rotated', 'max_turns')
+                              for src in (policy_events['r_policy'], policy_row))
+                      and not {'session_policy', 'session_rotate_reason'} & set(policy_events['r_no_policy'])))
+        peek_dir = os.path.join(td, 'peek-missing')
+        peek_absent = peek_active_workflow_id('conv', '/ws', budget_dir=peek_dir)
+        opened = resolve_auto_workflow('conv', role='project-coding', workspace='/ws', now=base_now)['workflow_id']
+        peeked = [peek_active_workflow_id(conv, ws, now=base_now + age) for conv, ws, age in (
+            ('conv', '/ws', 5), ('conv', '/other', 5), ('other', '/ws', 5), ('', '/ws', 5), ('conv', '/ws', WORKFLOW_IDLE_TTL_S + 1))]
+        complete_active_workflow('accepted', parent_conv_id='conv', workspace='/ws', now=base_now + 6)
+        tests.append(('workflow peek mirrors auto-resolution without creating the budget dir or reviving closed/idle entries',
+                      peek_absent == '' and not os.path.exists(peek_dir) and peeked == [opened, '', '', '', '']
+                      and peek_active_workflow_id('conv', '/ws', now=base_now + 7) == ''))
+        tests.append(('resumed_after_timeout marks only the resume directly after a timeout on the same session',
+                      [r['run_id'] for r in load_runs(limit=None, now=base_now) if r['resumed_after_timeout']] == ['r_s3']))
+
     failed = [name for name, ok in tests if not ok]
     for name, ok in tests:
         print(f"[{'PASS' if ok else 'FAIL'}] {name}")
@@ -13474,7 +13787,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_start.add_argument('--window-min', type=float, default=60.0)
     p_start.add_argument('--started-marker', default='', help='File touched atomically under ledger lock iff start row written')
     p_start.add_argument('--json', action='store_true')
-    for flag in ('task-id', 'task-id-source', 'agent', 'pool', 'adapter', 'model', 'thinking', 'preset', 'mode', 'role', 'specialty', 'role-source', 'specialty-source', 'session-mode', 'session-key', 'parent-conv-id', 'orchestrator-model', 'loop-key', 'ack-loop', 'label'):
+    for flag in ('task-id', 'task-id-source', 'agent', 'pool', 'adapter', 'model', 'thinking', 'preset', 'mode', 'role', 'specialty', 'role-source', 'specialty-source', 'session-mode', 'session-key', 'session-policy', 'session-rotate-reason', 'parent-conv-id', 'orchestrator-model', 'loop-key', 'ack-loop', 'label'):
         p_start.add_argument('--' + flag, default='')
     p_out = sub.add_parser('record-outcome', aliases=['outcome'], help='Append a worker outcome; unrated clears the label')
     p_out.add_argument('--run-id', required=True)

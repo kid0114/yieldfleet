@@ -3178,8 +3178,51 @@
 
   // Short monospace attribution badges for session linkage (conv:08bcf01e / wf:f6374b77).
   const shortSessionId = id => String(id || "").replace(/^(conv|wf)[:_-]/i, "").slice(0, 8);
-  function sessionBadgesHtml(row, { skipConv = false } = {}) {
+  function rotateReasonLabel(reason) {
+    const key = String(reason || "");
+    const known = {
+      max_turns: tr("max turns reached", "达到最大轮次"),
+      context_limit: tr("context limit reached", "达到上下文上限"),
+      ttl_expired: tr("session expired", "会话已过期"),
+      prior_handoff: tr("prior run handed off", "上次运行已转交"),
+      prior_error: tr("prior run failed", "上次运行失败"),
+      prior_outcome: tr("prior outcome was poor", "上次结果不佳"),
+      config_changed: tr("agent or model changed", "代理或模型已变更"),
+      branch_changed: tr("git branch changed", "Git 分支已切换"),
+      meta_unhealthy: tr("session metadata unhealthy", "会话元数据异常"),
+    };
+    return Object.hasOwn(known, key) ? known[key] : key.replace(/_/g, " ");
+  }
+
+  function compactionText(ctx) {
+    if (ctx?.compaction_source === "explicit") return tr("Explicit compaction", "显式压缩");
+    if (ctx?.compaction_source === "inferred") return tr("Inferred >30% drop", "推测压缩 (骤降 >30%)");
+    return tr("Compacted", "已压缩");
+  }
+
+  // Session lifecycle states worth a glance. Ordinary fresh runs stay unbadged on purpose.
+  function sessionStateBadgesHtml(row) {
     const out = [];
+    const add = (tone, txt, tip) => out.push(`<span class="id-badge sess-badge${tone ? ` ${tone}` : ""}" title="${esc(tip)}">${esc(txt)}</span>`);
+    const rotated = row?.session_policy === "sticky_rotated";
+    if (row?.context?.compacted === true) {
+      add(row.context.policy_tone === "bad" ? "bad" : "warn", tr("≋ Compacted", "≋ 已压缩"),
+        `${tr("Context was compacted during this run", "本次运行中上下文发生过压缩")} · ${compactionText(row.context)}`);
+    }
+    if (row?.resumed_after_timeout === true) {
+      add("warn", tr("↪ After timeout", "↪ 超时续跑"), tr("Resumed the session of a run that timed out", "续接了此前超时的会话"));
+    }
+    if (rotated) {
+      const why = rotateReasonLabel(row.session_rotate_reason);
+      add("", tr("⟳ Rotated", "⟳ 已换代"), tr("Sticky session rotated to a new generation", "粘性会话已切换到新一代") + (why ? `${tr(": ", "：")}${why}` : ""));
+    } else if (row?.resumed_after_timeout !== true && (row?.session_mode === "resume" || row?.session_policy === "sticky_reuse")) {
+      add("", tr("↻ Reused", "↻ 复用"), tr("Continued an existing session", "续接已有会话"));
+    }
+    return out.join("");
+  }
+
+  function sessionBadgesHtml(row, { skipConv = false } = {}) {
+    const out = [sessionStateBadgesHtml(row)];
     const conv = String(row?.parent_conv_id || ""), wf = String(row?.workflow_id || "");
     if (conv && !skipConv) out.push(`<span class="id-badge mono" title="${esc(tr("Parent conversation: ", "父会话：") + conv)}">conv:${esc(shortSessionId(conv))}</span>`);
     if (wf) out.push(`<span class="id-badge mono" title="${esc(tr("Workflow: ", "工作流：") + wf)}">wf:${esc(shortSessionId(wf))}</span>`);
@@ -3455,6 +3498,41 @@
     if (n >= 1e3) return `${(n / 1e3).toFixed(n >= 1e4 ? 0 : 1)}k`;
     return String(Math.round(n));
   }
+
+  // Context sizes: "196k" / "1M" / "65.1k" (digits = decimals kept below 1M; trailing ".0" dropped).
+  function fmtCtxTokens(n, digits = 0) {
+    if (!finite(n)) return "—";
+    const abs = Math.abs(n);
+    const trim = (v, d) => String(Number(v.toFixed(d)));
+    if (abs >= 999500) return `${trim(n / 1e6, 1)}M`;
+    if (abs >= 1e3) return `${trim(n / 1e3, abs >= 1e4 ? digits : 1)}k`;
+    return String(Math.round(n));
+  }
+
+  // Peak single-turn context of a run, or null when the run has no per-turn trace (legacy rows).
+  function runContextView(ctx) {
+    if (!ctx || !finite(ctx.peak_turn_tokens) || ctx.peak_turn_tokens <= 0) return null;
+    const peak = ctx.peak_turn_tokens;
+    const windowTokens = finite(ctx.window_tokens) && ctx.window_tokens > 0 ? ctx.window_tokens : null;
+    const pct = windowTokens == null ? null : finite(ctx.window_pct) ? ctx.window_pct : peak / windowTokens * 100;
+    // Tone follows the session policy, never the raw %: 196k of a 1M window can already be past the soft limit.
+    const tone = ["ok", "warn", "bad"].includes(ctx.policy_tone) ? ctx.policy_tone : "";
+    const policyText = {
+      healthy: tr("Within session policy", "在会话策略范围内"),
+      soft_high: tr("Above soft limit", "超过软上限"),
+      hard_high: tr("Above hard limit", "超过硬上限"),
+      compacted: tr("Compacted", "已压缩"),
+    }[ctx.policy_state] || "";
+    return {
+      peak, windowTokens, pct, tone, policyText,
+      pctText: pct == null ? "" : pct > 0 && pct < 1 ? "<1%" : `${Math.round(pct)}%`,
+      barPct: pct == null ? 0 : Math.max(0, Math.min(100, pct)),
+    };
+  }
+
+  const cumulativeInputTip = () => tr(
+    "Cumulative input across all tool turns (includes repeated cached reads — not simultaneous context window usage).",
+    "跨轮工具调用累计输入总和（含重复 KV 缓存读，不代表单轮上下文窗口爆窗）。");
 
   function fmtMetric(v, metric) {
     if (!finite(v)) return "—";
@@ -14694,12 +14772,32 @@
     const u = r.usage || {};
     const inTok = inputTokens(u);
     const outTok = finite(u.out) ? u.out : null;
+    const ctx = runContextView(r.context);
+    const outText = outTok != null ? `${fmtTokens(outTok)} ${tr("out", "出")}` : "";
+    if (ctx) {
+      const tip = [
+        `${tr("Peak single-turn context", "单轮上下文峰值")}: ${fmtCtxTokens(ctx.peak, 1)}${ctx.windowTokens != null ? ` / ${fmtCtxTokens(ctx.windowTokens, 1)} (${ctx.pctText})` : ""}`,
+        ctx.policyText,
+      ].filter(Boolean).join(" · ");
+      const gauge = ctx.windowTokens != null
+        ? `<span class="meter ctx-bar" aria-hidden="true"><span class="meter-fill ${ctx.tone || "info"}" style="width:${ctx.barPct.toFixed(1)}%"></span></span>`
+        : ctx.tone ? `<span class="ctx-dot ${ctx.tone}" aria-hidden="true"></span>` : "";
+      const peakHtml = `<div class="ctx-peak" title="${esc(tip)}">${gauge}<span>${esc(tr("Peak", "峰值"))} <strong>${esc(fmtCtxTokens(ctx.peak))}</strong>${ctx.windowTokens != null ? ` / ${esc(fmtCtxTokens(ctx.windowTokens))}` : ""}</span>${ctx.pctText ? `<span class="ctx-pct ${ctx.tone}">${esc(ctx.pctText)}</span>` : ""}</div>`;
+      const totals = [inTok != null ? `${fmtTokens(inTok)} ${tr("in", "入")}` : "", outText].filter(Boolean).join(" · ");
+      const totalHtml = totals
+        ? `<div class="subline muted ctx-total" title="${esc(cumulativeInputTip())}">${esc(tr("Total", "累计"))} ${esc(totals)}</div>`
+        : "";
+      return { className: "cell-tokens has-ctx r tabular", html: peakHtml + totalHtml };
+    }
     if (inTok == null && outTok == null) {
       return { className: "cell-tokens r tabular muted is-empty", html: "—" };
     }
-    const line1 = inTok != null ? `${fmtTokens(inTok)} ${tr("in", "输入")}` : "—";
-    const line2 = outTok != null ? `<div class="subline muted tabular">${esc(fmtTokens(outTok))} ${esc(tr("out", "输出"))}</div>` : "";
-    return { className: "cell-tokens r tabular", html: `${esc(line1)}${line2}` };
+    // Legacy runs without a per-turn trace: only the cumulative figure exists, so say so.
+    const line1 = inTok != null
+      ? `<span title="${esc(cumulativeInputTip())}">${language === "zh" ? `${esc(fmtTokens(inTok))} <span class="muted">累计入</span>` : `<span class="muted">Total</span> ${esc(fmtTokens(inTok))} in`}</span>`
+      : "—";
+    const line2 = outText ? `<div class="subline muted tabular">${esc(outText)}</div>` : "";
+    return { className: "cell-tokens r tabular", html: `${line1}${line2}` };
   }
 
   function cacheHitCell(r) {
@@ -15212,6 +15310,27 @@
     setHtml($("runToolsSection"), `<div class="run-section-label">${esc(tr("Recent steps", "最近步骤"))}${stepCountSuffix}</div>${stepsHtml}<div class="main-drawer-foot"><button type="button" class="btn ghost sm" data-main-score-jump>${esc(tr("Open Main Scorecard →", "查看主编排成绩单 →"))}</button></div>`);
   }
 
+  function runContextStatHtml(rawCtx) {
+    const ctx = runContextView(rawCtx);
+    if (!ctx) return "";
+    const first = rawCtx.first_turn_tokens, last = rawCtx.last_turn_tokens;
+    let trajectory = "";
+    if (finite(first) && finite(last) && first !== last) {
+      const delta = last - first;
+      trajectory = `<span class="ctx-traj">${esc(`${fmtCtxTokens(first, 1)} -> ${fmtCtxTokens(last, 1)} (${delta > 0 ? "+" : "-"}${fmtCtxTokens(Math.abs(delta), 1)})`)}</span><span class="ctx-sep muted" aria-hidden="true">·</span>`;
+    }
+    const peak = `${tr("Peak", "峰值")} ${fmtCtxTokens(ctx.peak)}${ctx.windowTokens != null ? ` / ${fmtCtxTokens(ctx.windowTokens)} (${ctx.pctText})` : ""}`;
+    const compacted = rawCtx.compacted === true;
+    const notes = [
+      ctx.policyText && !(compacted && rawCtx.policy_state === "compacted") ? `<span class="ctx-pct ${ctx.tone}">${esc(ctx.policyText)}</span>` : "",
+      compacted ? `<span class="ctx-pct ${ctx.tone === "bad" ? "bad" : "warn"}">≋ ${esc(compactionText(rawCtx))}</span>` : "",
+    ].filter(Boolean).join(' <span class="muted" aria-hidden="true">·</span> ');
+    const bar = ctx.windowTokens != null
+      ? `<div class="meter ctx-stat-bar" aria-hidden="true"><div class="meter-fill ${ctx.tone || "info"}" style="width:${ctx.barPct.toFixed(1)}%"></div></div>`
+      : "";
+    return `<div class="run-stat run-stat-ctx"><div class="run-stat-label">${esc(tr("Context (single turn)", "上下文（单轮）"))}</div><div class="run-stat-val tabular">${trajectory}<span class="ctx-peak-val">${esc(peak)}</span></div>${bar}${notes ? `<div class="ctx-notes">${notes}</div>` : ""}</div>`;
+  }
+
   function renderRunSheet() {
     const r = state.run, run = r.run || {}, detail = r.detail;
     const wfLbl = $("runWaterfall")?.previousElementSibling;
@@ -15229,7 +15348,7 @@
       metaParts.push(roleMeta);
     }
     if (run.specialty) metaParts.push(`<span class="pill">${esc(tr("Specialty", "专长"))}: ${esc(run.specialty)}</span>`);
-    setHtml($("runMeta"), metaParts.join(" · ") + (metaParts.length ? " " : "") + `${exitBadge(run)}${finite(run.ts) ? ` <span>${esc(fmtTime(run.ts))}</span>` : ""}`);
+    setHtml($("runMeta"), metaParts.join(" · ") + (metaParts.length ? " " : "") + `${exitBadge(run)}${sessionStateBadgesHtml(run)}${finite(run.ts) ? ` <span>${esc(fmtTime(run.ts))}</span>` : ""}`);
     const runTier = /^L[1-4]$/.test(String(run.complexity_tier || "")) ? run.complexity_tier : null;
     const fitMeta = ALLOCATION_FIT_META[run.allocation_fit];
     const runExec = finite(run.exec_score) ? Math.round(run.exec_score) : null;
@@ -15269,10 +15388,16 @@
     ];
     if (run.specialty) stats.push([tr("Specialty", "专长"), String(run.specialty)]);
     if (finite(run.cost_cash)) stats.push([tr("Cash $", "现金成本"), fmtUsd(run.cost_cash)]);
+    const cumIn = inputTokens(run.usage);
+    if (cumIn != null) {
+      const cached = [run.usage.cache_read, run.usage.cache_read_tokens, run.usage.cache_read_input_tokens].find(finite);
+      stats.push([tr("Cumulative in (cached)", "累计输入（含缓存）"),
+        `${fmtTokens(cumIn)}${finite(cached) ? tr(` (${fmtTokens(cached)} cached)`, `（缓存 ${fmtTokens(cached)}）`) : ""}`, cumulativeInputTip()]);
+    }
     stats.push([tr("Warm cache hit", "热缓存命中"), fmtPct(run.warm_cache_hit_pct)]);
     if (run.preset || run.mode) stats.push([tr("Preset · mode", "预设 · 模式"), [run.preset, run.mode].filter(Boolean).join(" · ")]);
     if (extCount > 0) stats.push([tr("Timeout extensions", "超时续期"), `+${finite(extSecs) ? fmtDuration(extSecs) : "—"} · ${extCount}`]);
-    setHtml($("runStats"), stats.map(([lbl, value]) => `<div class="run-stat"><div class="run-stat-label">${esc(lbl)}</div><div class="run-stat-val tabular">${esc(value)}</div></div>`).join(""));
+    setHtml($("runStats"), runContextStatHtml(run.context) + stats.map(([lbl, value, tip]) => `<div class="run-stat"${tip ? ` title="${esc(tip)}"` : ""}><div class="run-stat-label">${esc(lbl)}</div><div class="run-stat-val tabular">${esc(value)}</div></div>`).join(""));
     const segs = [
       [tr("Boot", "启动"), timing.boot_ms, "wf-boot"],
       [tr("Model & thinking", "模型与思考"), timing.model_ms, "wf-model"],

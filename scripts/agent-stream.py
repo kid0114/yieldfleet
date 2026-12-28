@@ -430,6 +430,41 @@ def _agy_cursor(value):
         return None
 
 
+COMPACTION_MIN_DROP_TOKENS = 20000
+COMPACTION_MAX_RETAINED = 0.70
+# These adapters report one usage total per invocation, never per model request.
+RUN_SCOPED_USAGE_KINDS = ('codex', 'muse')
+
+
+def summarize_turn_context(turns):
+    """First/peak/last request context plus compaction evidence (mirrored in agent-budget.py).
+
+    Only per-request usage describes a context window: run-level totals (synthetic
+    result rows, ``usage_scope == 'run'``) sum many requests and are ignored, and
+    CLI-made synthetic frames never reached the model at all.
+    """
+    ordered = sorted((t for t in turns if isinstance(t, dict) and not t.get('synthetic')),
+                     key=lambda t: t.get('idx') or 0)
+    sizes = []
+    for turn in ordered:
+        if turn.get('usage_scope') == 'run':
+            continue
+        total = _finite_number((turn.get('usage') or {}).get('in_total'))
+        if total:
+            sizes.append(int(total))
+    source = None
+    if any(turn.get('compaction') for turn in ordered):
+        source = 'explicit'
+    elif any(prev - cur >= COMPACTION_MIN_DROP_TOKENS and cur < prev * COMPACTION_MAX_RETAINED
+             for prev, cur in zip(sizes, sizes[1:])):
+        source = 'inferred'
+    return {'first_turn_tokens': sizes[0] if sizes else None,
+            'peak_turn_tokens': max(sizes) if sizes else None,
+            'last_turn_tokens': sizes[-1] if sizes else None,
+            'growth_tokens': sizes[-1] - sizes[0] if sizes else None,
+            'compacted': source is not None, 'compaction_source': source}
+
+
 class Telemetry:
     """Append/flush completed evidence live; repeated idx records replace snapshots."""
     def __init__(self, kind, start, model='', trace=None, agy_resume=False, expected_sid='', transcript_cursor=None):
@@ -546,6 +581,10 @@ class Telemetry:
         if self.kind == 'agy':
             is_step = key.startswith('agy:step:')
             rec.update(usage_semantics='invocation_v1', usage_source='agy_steps' if is_step else 'agy_result', synthetic=not is_step)
+        elif self.kind in RUN_SCOPED_USAGE_KINDS or key == 'result-fallback':
+            rec['usage_scope'] = 'run'
+        if synthetic:
+            rec['synthetic'] = True  # Still billed by usage(), but never a model request context.
         prev_start = _finite_number(old.get('turn_start_ts')) if old else None
         start_ts = prev_start if prev_start is not None else _finite_number(turn_start_ts)
         end_ts = _finite_number(turn_end_ts)
@@ -1041,6 +1080,7 @@ class Telemetry:
             boot_ms = None
             ttft_ms = None
         summary = {'usage': self.usage(), 'turns': len(self.turns),
+                   'context': summarize_turn_context(self.turns.values()),
                    'timing': {'boot_ms': boot_ms, 'ttft_ms': ttft_ms, 'model_ms': model_ms, 'tool_ms': tool_ms, 'wall_ms': wall},
                    'observability': obs,
                    'exit_class': exit_class, 'cost_usd': self.cost if self.cost is not None else _finite_number(parser.cost_usd),
@@ -3456,6 +3496,9 @@ def run_self_tests(quick: bool = False, pattern: str = "") -> int:
             summary = json.load(f)
         tests.append(('gzip retains every stdout byte with private file and directory modes',
                       rc == 0 and retained == payload.encode() and os.stat(gz).st_mode & 0o777 == 0o600 and os.stat(os.path.dirname(gz)).st_mode & 0o777 == 0o700))
+        tests.append(('final summary JSON carries single-turn context telemetry', summary['context'] == {
+            'first_turn_tokens': 1000, 'peak_turn_tokens': 1000, 'last_turn_tokens': 1000, 'growth_tokens': 0,
+            'compacted': False, 'compaction_source': None}))
         tests.append(('atomic final summary carries normalized usage and identity', summary['run_id'] == 'r_test' and summary['usage']['in_total'] == 1000 and summary['turns'] == 1 and summary['exit_class'] == 'ok'))
         old = os.path.join(td, 'runs', 'r_old')
         os.mkdir(old)
@@ -4922,6 +4965,56 @@ def run_self_tests(quick: bool = False, pattern: str = "") -> int:
             f"{_bk} session.id captured trimmed and blank/non-string rejected",
             _none_before and _sp.session_id == "sess-xyz",
         ))
+
+    def context_of(kind, frames):
+        tel = Telemetry(kind, time.monotonic())
+        for frame in frames:
+            tel.feed(frame)
+        return tel.summary(0, StreamParser(kind, time.time(), cap))['context']
+
+    def pi_turn(rid, uncached, cached=0, **extra):
+        return {'type': 'message_end', 'message': dict(extra, role='assistant', responseId=rid, usage={
+            'input': uncached, 'cacheRead': cached, 'cacheWrite': 0, 'output': 5})}
+
+    empty_context = {'first_turn_tokens': None, 'peak_turn_tokens': None, 'last_turn_tokens': None,
+                     'growth_tokens': None, 'compacted': False, 'compaction_source': None}
+    tests.append(('context peak/growth use additive cache totals, dedupe replays and ignore zero-usage turns',
+                  context_of('pi', [pi_turn('a', 10000), pi_turn('b', 1000, 59000), pi_turn('b', 1000, 89000),
+                                    pi_turn('zero', 0), pi_turn('c', 500, 79500)])
+                  == {'first_turn_tokens': 10000, 'peak_turn_tokens': 90000, 'last_turn_tokens': 80000,
+                      'growth_tokens': 70000, 'compacted': False, 'compaction_source': None}))
+    tests.append(('context compaction is inferred only for a >30% drop of at least 20,000 tokens',
+                  [context_of('pi', [pi_turn('a', a), pi_turn('b', b)])['compaction_source'] for a, b in (
+                      (100000, 69999), (100000, 70000), (50000, 30001), (50000, 30000), (28000, 8001), (28000, 8000))]
+                  == ['inferred', None, None, 'inferred', None, 'inferred']))
+    explicit_context = context_of('pi', [pi_turn('a', 100000), pi_turn('b', 40000, compaction=True)])
+    tests.append(('explicit compaction evidence wins over inference and shrinking context has negative growth',
+                  explicit_context['compacted'] is True and explicit_context['compaction_source'] == 'explicit'
+                  and explicit_context['growth_tokens'] == -60000
+                  and context_of('pi', [pi_turn('a', 100, compaction=False)])['compacted'] is False))
+    def claude_turn(mid, model, total, **extra):
+        return {'type': 'assistant', 'message': dict(extra, id=mid, model=model, usage={
+            'input_tokens': total, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0, 'output_tokens': 1})}
+    synthetic_trace = io.StringIO()
+    synthetic_tel = Telemetry('claude', time.monotonic(), trace=synthetic_trace)
+    for frame in (claude_turn('m1', 'claude-opus-5-5', 140000), claude_turn('m2', 'claude-opus-5-5', 150000),
+                  claude_turn('m3', '<synthetic>', 20, compaction=True)):
+        synthetic_tel.feed(frame)
+    synthetic_rows = [json.loads(line) for line in synthetic_trace.getvalue().splitlines()]
+    synthetic_summary = synthetic_tel.summary(0, StreamParser('claude', time.time(), cap))
+    tests.append(('nonzero synthetic frame is marked in the trace and never fakes a compaction or the last context',
+                  [row.get('synthetic') for row in synthetic_rows] == [None, None, True]
+                  and synthetic_summary['context'] == {
+                      'first_turn_tokens': 140000, 'peak_turn_tokens': 150000, 'last_turn_tokens': 150000,
+                      'growth_tokens': 10000, 'compacted': False, 'compaction_source': None}
+                  and synthetic_summary['usage']['in_total'] == 290020 and synthetic_summary['turns'] == 3))
+    codex_totals = [{'type': 'turn.completed', 'usage': {'input_tokens': n, 'cached_input_tokens': 0, 'output_tokens': 5}}
+                    for n in (900000, 100000)]
+    tests.append(('run-level usage totals never masquerade as a request context or a compaction',
+                  context_of('pi', []) == empty_context and context_of('codex', codex_totals) == empty_context
+                  and context_of('claude', [{'type': 'result', 'usage': {'input_tokens': 900000, 'output_tokens': 5}}]) == empty_context
+                  and context_of('agy', [{'event': 'result', 'result': {'conversation_id': 'c', 'usage': {
+                      'input_tokens': 900000, 'output_tokens': 5}}}]) == empty_context))
 
     if pat_l:
         tests = [(name, ok) for name, ok in tests if pat_l in name.lower()]

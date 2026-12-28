@@ -619,8 +619,9 @@ def _latest_session_context_tokens(row: Optional[Dict[str, Any]], budget_mod=Non
     return _turn_usage_input_tokens(u) or _turn_usage_input_tokens(row)
 
 
-def _latest_sticky_ledger_run(runs: List[Dict[str, Any]], gen_dir: str,
-                              last_run_id: Optional[str]) -> Optional[Dict[str, Any]]:
+def _session_ledger_runs(runs: List[Dict[str, Any]], gen_dir: str,
+                         last_run_id: Optional[str]) -> List[Dict[str, Any]]:
+    """Finished ledger runs of one STATE_DIR, oldest first."""
     real_gen = os.path.realpath(gen_dir)
     matches = []
     for r in runs or []:
@@ -634,78 +635,283 @@ def _latest_sticky_ledger_run(runs: List[Dict[str, Any]], gen_dir: str,
         if r.get("exit_code") is None and (r.get("status") == "running" or r.get("ev") == "start"):
             continue
         matches.append(r)
-    if not matches:
-        return None
     matches.sort(key=lambda r: r.get("ts") if isinstance(r.get("ts"), (int, float)) and not isinstance(r.get("ts"), bool) else 0)
-    return matches[-1]
+    return matches
+
+
+SESSION_BLOCKED_EXIT = 79
+_TIMEOUT_EXIT_CODES = (124, 142)
+# reason -> (blocks an explicit resume under --policy-mode enforce, suggested action).
+# Only policy limits and mismatches agent-delegate.sh itself refuses may block an explicit -s.
+_SESSION_FINDINGS = {
+    "context_limit": (True, "Start a fresh -s STATE_DIR with a short handoff summary; the next run would likely overflow this context."),
+    "prior_timeout_repeated": (True, "Stop resuming this session; split the remaining work and start a fresh -s STATE_DIR with a handoff summary."),
+    "prior_timeout_stalled": (True, "Inspect the stalled run and workspace, then start a fresh -s STATE_DIR with a handoff summary."),
+    "config_changed": (True, "Resume with the pinned workspace and mode, or start a fresh -s STATE_DIR."),
+    "cross_conversation": (True, "This session belongs to another conversation; start a fresh -s STATE_DIR or pass --force-resume to share intentionally."),
+    "prior_timeout_progressing": (False, "Resume once with a narrowed closing brief (finish, verify, report); do not widen the scope."),
+    "compacted": (False, "Restate the key constraints when resuming, or start a fresh -s STATE_DIR with a handoff summary."),
+    "soft_context_boundary": (False, "Good point to switch: start a fresh -s STATE_DIR for the new workflow or remaining work."),
+    "prior_handoff": (False, "Confirm the pool quota recovered before resuming, or hand off to a fresh -s STATE_DIR."),
+    "prior_error": (False, "Inspect the failed run before resuming."),
+    "prior_outcome": (False, "The prior run was rated fail/takeover; prefer a fresh -s STATE_DIR."),
+    "meta_unhealthy": (False, "The previous turn did not close cleanly; inspect the workspace before trusting its history."),
+    "agent_changed": (False, "The session was created by another agent or model; resume with the original one to keep its cache."),
+    "max_turns": (False, "Long-lived session; plan a handoff to a fresh -s STATE_DIR."),
+    "ttl_expired": (False, "The prompt cache is cold; a fresh -s STATE_DIR may be cheaper."),
+    "soft_context_high": (False, "Healthy but large context; keep the next brief focused and plan a handoff at the next boundary."),
+}
+
+
+def _timeout_kind(row: Optional[Dict[str, Any]]) -> Optional[str]:
+    """'progressing' | 'stalled' for a timed-out run, else None."""
+    row = row or {}
+    exit_class = str(row.get("exit_class") or "")
+    if exit_class == "timeout_stalled":
+        return "stalled"
+    if exit_class.startswith("timeout") or row.get("exit_code") in _TIMEOUT_EXIT_CODES:
+        return "progressing"
+    return None
+
+
+def _context_limits(window: Optional[int]) -> Tuple[int, int, bool]:
+    """(soft_limit, hard_limit, explicit). An explicit env cap is the only tier and compares observed context."""
+    cap = _sticky_env_int("AGY_STICKY_MAX_CONTEXT_TOKENS", 0)
+    if cap > 0:
+        return cap, cap, True
+    if window:
+        return min(120000, int(0.45 * window)), int(0.80 * window), False
+    return 120000, 220000, False
+
+
+def evaluate_session_policy(*, session_dir: str, meta: Optional[Dict[str, Any]], meta_exists: bool,
+                            agent: str, mode: str, workspace: str, model: str, now: float,
+                            runs: List[Dict[str, Any]], outcomes: Dict[str, Any], budget_mod=None,
+                            slot_info: Optional[Dict[str, Any]] = None, branch: Optional[str] = None,
+                            workflow_id: str = "", conv_id: str = "", enforce: bool = False) -> Dict[str, Any]:
+    """Shared read-only session-reuse policy.
+
+    With ``slot_info`` (sticky auto-managed session) the first violated rule yields decision ROTATE, or
+    FRESH for an unused slot. Without it (explicit ``-s``) nothing is ever rotated: every rule is
+    evaluated and the decision is REUSE / REUSE_WITH_WARNING / RESUME_BLOCKED (only when ``enforce``).
+    """
+    sticky = slot_info is not None
+    slot = slot_info or {}
+    meta_doc = meta if isinstance(meta, dict) else {}
+    session_runs = _session_ledger_runs(runs, session_dir, slot.get("last_run_id"))
+    last_row = session_runs[-1] if session_runs else None
+    row = last_row or {}
+    try:
+        turns = int(meta_doc.get("turns") or 0)
+    except (TypeError, ValueError):
+        turns = 0
+    result: Dict[str, Any] = {
+        "decision": "REUSE", "reason": None, "reasons": [], "last_ctx": None, "peak_ctx": None,
+        "projected_peak": None, "window_tokens": None, "soft_limit": None, "hard_limit": None,
+        "dispatches": max(turns, len(session_runs)), "compacted": False, "suggested_action": "Resume this session."}
+    ctx_state = {"explicit_cap": False}
+
+    def measure_context() -> None:
+        resolve = getattr(budget_mod, "resolve_context_window", None)
+        window = None
+        if callable(resolve):
+            window = next((w for w in (resolve(m) for m in (model, meta_doc.get("model"), row.get("model_resolved"),
+                                                            row.get("model"))) if w), None)
+        soft, hard, ctx_state["explicit_cap"] = _context_limits(window)
+        build = getattr(budget_mod, "build_context_summary", None)
+        ctx = (build(row) if callable(build) and row else None) or {}
+        # Both surfaces judge the same deduplicated last request, whatever order snapshots were replayed in.
+        last = _num_nonneg(ctx.get("last_turn_tokens"))
+        if not last and sticky:
+            # Unattended reuse stays conservative: the legacy reader may stand in a cumulative run total.
+            # An explicit -s never blocks on such a total; unknown context simply stays unknown.
+            last = _latest_session_context_tokens(last_row, budget_mod)
+        last_ctx = int(last) or None
+        growth = _sticky_env_int("AGY_STICKY_EXPECTED_GROWTH", 65000)
+        result.update(last_ctx=last_ctx, peak_ctx=ctx.get("peak_turn_tokens") or last_ctx,
+                      projected_peak=last_ctx + growth if last_ctx else None, window_tokens=window,
+                      soft_limit=soft, hard_limit=hard, compacted=ctx.get("compacted") is True)
+
+    def findings():
+        last_exit = slot.get("last_exit_code") if sticky else row.get("exit_code")
+        out_rec = outcomes.get(str(row.get("run_id") or slot.get("last_run_id") or "")) if isinstance(outcomes, dict) else None
+        out_rec = out_rec if isinstance(out_rec, dict) else {}
+        bad_label = out_rec.get("label") in ("fail", "takeover")
+        healthy_meta = isinstance(meta, dict) and meta.get("status") in ("ready", "ok", None, "")
+        if sticky:
+            if slot.get("dirty") or slot.get("failed_over") or last_exit not in (None, 0):
+                yield "prior_handoff" if last_exit == 75 else "prior_error"
+            if not healthy_meta:
+                yield "meta_unhealthy"
+            if row.get("exit_code") not in (None, 0) or row.get("quota_hit") is True or bad_label:
+                yield "prior_outcome"
+        else:
+            kind = _timeout_kind(last_row)
+            if kind == "stalled":
+                yield "prior_timeout_stalled"
+            elif kind:
+                previous = session_runs[-2] if len(session_runs) > 1 else None
+                yield "prior_timeout_repeated" if _timeout_kind(previous) else "prior_timeout_progressing"
+            elif meta_doc.get("status") == "handoff_required" or last_exit == 75 or row.get("quota_hit") is True:
+                yield "prior_handoff"
+            elif last_exit not in (None, 0):
+                yield "prior_error"
+            # "interrupted" merely mirrors a recorded failure; "in_flight" means a later turn never closed.
+            if not healthy_meta and (meta_doc.get("status") == "in_flight" or last_exit in (None, 0)):
+                if meta_doc.get("status") != "handoff_required":
+                    yield "meta_unhealthy"
+            # An automatic fail only restates the exit code already classified above.
+            if bad_label and out_rec.get("source") != "auto-exit":
+                yield "prior_outcome"
+
+        def differs(key: str, wanted: str) -> bool:
+            return bool(meta_doc.get(key) and (wanted or sticky) and meta_doc[key] != wanted)
+
+        other_agent = differs("agent_id", agent) or bool(model and differs("model", model))
+        pinned_ws = meta_doc.get("workspace")
+        if (differs("mode", mode) or (sticky and other_agent)
+                or (pinned_ws and workspace and os.path.realpath(str(pinned_ws)) != os.path.realpath(workspace))):
+            yield "config_changed"
+        elif other_agent:
+            yield "agent_changed"
+        if not sticky and conv_id:
+            prior_conv = str(row.get("parent_conv_id") or "").strip()
+            if prior_conv and prior_conv != conv_id:
+                yield "cross_conversation"
+        if sticky and turns >= _sticky_env_int("AGY_STICKY_MAX_TURNS", 8):
+            yield "max_turns"
+
+        measure_context()
+        last_ctx = result["last_ctx"]
+        if result["compacted"]:
+            yield "compacted"
+        if last_ctx and (last_ctx if ctx_state["explicit_cap"] else result["projected_peak"]) >= result["hard_limit"]:
+            yield "context_limit"
+        soft_high = bool(last_ctx) and last_ctx >= result["soft_limit"]
+        if soft_high:
+            prior_wf = row.get("workflow_id")
+            timing = row.get("timing") if isinstance(row.get("timing"), dict) else {}
+            if ((workflow_id and prior_wf and workflow_id != prior_wf)
+                    or _num_nonneg(timing.get("timeout_extensions")) >= 2):
+                yield "soft_context_boundary"
+
+        last_ts = slot.get("last_ts") if sticky else (row.get("ended_at") or row.get("ts"))
+        if (isinstance(last_ts, (int, float)) and not isinstance(last_ts, bool)
+                and (now - float(last_ts)) > _sticky_env_int("AGY_STICKY_TTL_SEC", 86400)):
+            yield "ttl_expired"
+        if sticky and branch and slot.get("branch") and branch != slot["branch"]:
+            yield "branch_changed"
+        if not sticky and turns >= _sticky_env_int("AGY_STICKY_MAX_TURNS", 8):
+            yield "max_turns"
+        if soft_high:
+            yield "soft_context_high"
+
+    if sticky:
+        failed_prior = slot.get("dirty") or slot.get("failed_over") or slot.get("last_exit_code") not in (None, 0)
+        if not meta_exists and not failed_prior:
+            used = bool(slot.get("last_ts") or slot.get("last_run_id"))
+            return dict(result, decision="REUSE" if used else "FRESH")
+        reason = next(findings(), None)
+        if reason == "soft_context_high":
+            # A healthy same-workflow session is never cut just for being large.
+            return dict(result, decision="REUSE_WITH_WARNING", reason=reason, reasons=[reason],
+                        suggested_action=_SESSION_FINDINGS[reason][1])
+        return dict(result, decision="ROTATE", reason=reason, reasons=[reason]) if reason else result
+
+    if not meta_exists:
+        return dict(result, reason="fresh_session", suggested_action="No prior session state; this run starts it.")
+    reasons = list(findings())
+    if not reasons:
+        return dict(result, reason="healthy")
+    # Blocking findings outrank advisory ones; order inside each class is rule order.
+    reason = next((r for r in reasons if _SESSION_FINDINGS[r][0]), reasons[0])
+    blocks, action = _SESSION_FINDINGS[reason]
+    return dict(result, decision="RESUME_BLOCKED" if blocks and enforce else "REUSE_WITH_WARNING",
+                reason=reason, reasons=reasons, suggested_action=action)
 
 
 def _sticky_rotation_reason(slot_info: Dict[str, Any], meta: Optional[Dict[str, Any]], meta_exists: bool,
                             gen_dir: str, chosen_agent: str, mode: str, workspace: str,
                             model: str, cur_branch: Optional[str], now: float,
                             runs: List[Dict[str, Any]], outcomes: Dict[str, Any],
-                            budget_mod=None) -> Tuple[Optional[str], bool]:
+                            budget_mod=None, workflow_id: str = "") -> Tuple[Optional[str], bool]:
     """Return (rotate_reason, is_fresh). reason None + is_fresh False means reuse current generation."""
-    last_exit = slot_info.get("last_exit_code")
-    had_prior_run = bool(slot_info.get("last_ts") or slot_info.get("last_run_id") or slot_info.get("dirty"))
-    if slot_info.get("dirty") or slot_info.get("failed_over") or last_exit not in (None, 0):
-        return ("prior_handoff" if last_exit == 75 else "prior_error"), False
-    if not meta_exists:
-        return None, not had_prior_run
-    if not isinstance(meta, dict):
-        return "meta_unhealthy", False
-    if meta.get("status") not in ("ready", "ok", None, ""):
-        return "meta_unhealthy", False
+    verdict = evaluate_session_policy(
+        session_dir=gen_dir, meta=meta, meta_exists=meta_exists, agent=chosen_agent, mode=mode,
+        workspace=workspace, model=model, now=now, runs=runs, outcomes=outcomes, budget_mod=budget_mod,
+        slot_info=slot_info, branch=cur_branch, workflow_id=workflow_id)
+    return (verdict["reason"] if verdict["decision"] == "ROTATE" else None), verdict["decision"] == "FRESH"
 
-    last_rid = slot_info.get("last_run_id")
-    last_row = _latest_sticky_ledger_run(runs, gen_dir, last_rid)
-    rid_for_outcome = str((last_row or {}).get("run_id") or last_rid or "")
-    out_rec = outcomes.get(rid_for_outcome) if isinstance(outcomes, dict) else None
-    out_label = out_rec.get("label") if isinstance(out_rec, dict) else None
-    if last_row is not None:
-        if last_row.get("exit_code") not in (None, 0) or last_row.get("quota_hit") is True or out_label in ("fail", "takeover"):
-            return "prior_outcome", False
-    elif out_label in ("fail", "takeover"):
-        return "prior_outcome", False
 
-    meta_agent = meta.get("agent_id")
-    meta_mode = meta.get("mode")
-    meta_ws = meta.get("workspace")
-    meta_model = meta.get("model")
-    if ((meta_agent and meta_agent != chosen_agent)
-            or (meta_mode and meta_mode != mode)
-            or (meta_ws and os.path.realpath(str(meta_ws)) != os.path.realpath(workspace))
-            or (meta_model and model and meta_model != model)):
-        return "config_changed", False
+# Stands for the id agent-delegate.sh is about to mint; differs from every real workflow id.
+UNMINTED_WORKFLOW = "(new workflow)"
 
-    max_turns = _sticky_env_int("AGY_STICKY_MAX_TURNS", 8)
+
+def _effective_workflow_id(budget_mod, workspace: str, explicit: Optional[str] = None) -> str:
+    """Workflow id the next dispatch will carry, resolved without creating or touching workflow state.
+
+    Order matches agent-delegate.sh: explicit flag ("" opts out), AGY_WORKFLOW_ID, then the conversation's
+    active workflow for this workspace. "" means the dispatch stays unlinked or the id is unknown.
+    """
+    if explicit is not None:
+        return explicit
+    from_env = os.environ.get("AGY_WORKFLOW_ID") or ""
+    conv_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or ""
+    peek = getattr(budget_mod, "peek_active_workflow_id", None)
+    if from_env or not conv_id or not callable(peek):
+        return from_env
     try:
-        turns = int(meta.get("turns") or 0)
-    except (TypeError, ValueError):
-        turns = 0
-    if turns >= max_turns:
-        return "max_turns", False
+        return peek(conv_id, workspace) or UNMINTED_WORKFLOW
+    except Exception:
+        return ""
 
-    max_ctx = _sticky_env_int("AGY_STICKY_MAX_CONTEXT_TOKENS", 100000)
-    if last_row is not None and _latest_session_context_tokens(last_row, budget_mod) >= max_ctx:
-        return "context_limit", False
 
-    ttl_sec = _sticky_env_int("AGY_STICKY_TTL_SEC", 86400)
-    last_ts = slot_info.get("last_ts")
-    if isinstance(last_ts, (int, float)) and not isinstance(last_ts, bool) and (now - float(last_ts)) > ttl_sec:
-        return "ttl_expired", False
-
-    saved_branch = slot_info.get("branch")
-    if cur_branch and saved_branch and cur_branch != saved_branch:
-        return "branch_changed", False
-
-    return None, False
+def cmd_session_check(args: argparse.Namespace, *, budget_mod=None) -> int:
+    """Read-only reuse verdict for an explicit -s STATE_DIR; never creates, edits or deletes it."""
+    session_dir = os.path.realpath(os.path.expanduser(args.state_dir))
+    meta_path = os.path.join(session_dir, "meta.json")
+    meta_exists = os.path.lexists(meta_path)
+    meta = _read_session_pin(session_dir)
+    corrupt = meta_exists and meta is None
+    runs: List[Dict[str, Any]] = []
+    outcomes: Dict[str, Any] = {}
+    now = time.time()
+    workflow_id = ""
+    if meta is not None:
+        budget_mod = budget_mod or _load_sibling("agent-budget.py", "rt_budget")
+        try:
+            runs, outcomes = budget_mod.load_runs(limit=None, now=now), budget_mod.load_outcomes()
+        except Exception as exc:
+            print(f"agent-runtime: session-check ledger unavailable, judging meta.json only: {exc}", file=sys.stderr)
+        workflow_id = _effective_workflow_id(budget_mod, args.workspace or str(meta.get("workspace") or ""), args.workflow_id)
+    enforce = args.policy_mode == "enforce"
+    verdict = evaluate_session_policy(
+        session_dir=session_dir, meta=meta, meta_exists=meta_exists and not corrupt, agent=args.agent, mode=args.mode,
+        workspace=args.workspace, model=args.model, now=now, runs=runs, outcomes=outcomes, budget_mod=budget_mod,
+        workflow_id=workflow_id, conv_id=str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip(),
+        enforce=enforce and not args.force_resume)
+    rc = 0
+    if corrupt:
+        rc = 2
+        verdict.update(decision="RESUME_BLOCKED", reason="meta_corrupt", reasons=["meta_corrupt"],
+                       suggested_action="Inspect meta.json or start a fresh -s STATE_DIR.")
+    elif verdict["decision"] == "RESUME_BLOCKED":
+        rc = SESSION_BLOCKED_EXIT
+    payload = dict(ok=rc == 0, **verdict)
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, allow_nan=False))
+    else:
+        print(f"SESSION_CHECK: {payload['decision']} reason={payload['reason']} dispatches={payload['dispatches']} "
+              f"last_ctx={payload['last_ctx']} projected_peak={payload['projected_peak']} "
+              f"hard_limit={payload['hard_limit']} -> {payload['suggested_action']}")
+    return rc
 
 
 def _prepare_sticky_slot(budget_mod, runs: List[Dict[str, Any]], outcomes: Dict[str, Any],
                          workspace: str, role: str, effective_specialty: str, owns: List[str],
                          explicit_module: Optional[str], chosen_agent: str, mode: str,
-                         model: str, reg_mod, agents: Dict[str, Any], routes: Dict[str, Any]) -> Dict[str, Any]:
+                         model: str, reg_mod, agents: Dict[str, Any], routes: Dict[str, Any],
+                         workflow_id: str = "") -> Dict[str, Any]:
     res = {"policy": "stateless", "module_key": "", "sticky_dir": None, "slot_dir": None,
            "lock_fd": None, "gen": 0, "reason": "", "turns": 0, "age_sec": 0, "branch": _git_head_branch(workspace)}
     if role not in STICKY_ELIGIBLE_ROLES or not _sticky_adapter_stateful(reg_mod, routes, agents, chosen_agent):
@@ -714,7 +920,11 @@ def _prepare_sticky_slot(budget_mod, runs: List[Dict[str, Any]], outcomes: Dict[
     module_key = _derive_module_key(role, effective_specialty, owns, explicit_module)
     res["module_key"] = module_key
     store_root = os.environ.get("AGY_SESSION_STORE_DIR") or os.path.join(budget_mod._budget_dir(), "sessions")
-    slot_hash = hashlib.sha256(f"{workspace}\0{module_key}\0{role}\0{chosen_agent}".encode("utf-8")).hexdigest()[:16]
+    scope_mode = str(os.environ.get("AGY_STICKY_SCOPE") or "conversation").strip().lower()
+    conv_scope = "" if scope_mode == "workspace" else str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    slot_key = (f"{workspace}\0{conv_scope}\0{module_key}\0{role}\0{chosen_agent}"
+                if conv_scope else f"{workspace}\0{module_key}\0{role}\0{chosen_agent}")
+    slot_hash = hashlib.sha256(slot_key.encode("utf-8")).hexdigest()[:16]
     slot_dir = os.path.join(store_root, slot_hash)
     lock_fd = None
     try:
@@ -761,7 +971,7 @@ def _prepare_sticky_slot(budget_mod, runs: List[Dict[str, Any]], outcomes: Dict[
         if meta_exists or slot_info:
             reason, is_fresh = _sticky_rotation_reason(
                 slot_info, meta, meta_exists, gen_dir, chosen_agent, mode, workspace,
-                model, res["branch"], now, runs, outcomes, budget_mod=budget_mod)
+                model, res["branch"], now, runs, outcomes, budget_mod=budget_mod, workflow_id=workflow_id)
 
         def _fresh_existing_gens() -> List[int]:
             found = []
@@ -921,6 +1131,12 @@ def cmd_run(
             print(f"agent-runtime: {exc}", file=sys.stderr)
             return 2
 
+    # Reject a malformed id before a sticky slot is allocated for a dispatch the delegate would refuse.
+    workflow_flag = getattr(args, "workflow", None)
+    if workflow_flag and not budget_mod.valid_workflow_id(workflow_flag):
+        print(f"agent-runtime: invalid --workflow '{workflow_flag}'", file=sys.stderr)
+        return 2
+
     prompt = " ".join(args.prompt).strip()
     if prompt.startswith("-- "):
         prompt = prompt[3:].strip()
@@ -1031,7 +1247,8 @@ def cmd_run(
         try:
             sticky = _prepare_sticky_slot(
                 budget_mod, runs, outcomes, workspace, role, effective_specialty, args.owns or [],
-                getattr(args, "module", None), chosen_agent, mode, model_name, reg_mod, agents, routes)
+                getattr(args, "module", None), chosen_agent, mode, model_name, reg_mod, agents, routes,
+                workflow_id=_effective_workflow_id(budget_mod, workspace, workflow_flag))
         except Exception:
             sticky = {"policy": "stateless", "module_key": "", "sticky_dir": None, "slot_dir": None,
                       "lock_fd": None, "gen": 0, "reason": "", "turns": 0, "age_sec": 0}
@@ -1054,6 +1271,8 @@ def cmd_run(
         argv += ["-s", sticky["sticky_dir"]]
     if args.label:
         argv += ["-L", args.label]
+    if workflow_flag is not None:
+        argv.append(f"--workflow={workflow_flag}")
     if complexity_tier:
         argv += ["--complexity-tier", complexity_tier]
     if owns_count is not None and concrete_owns_count > 0:
@@ -1062,6 +1281,14 @@ def cmd_run(
 
     child_env = dict(os.environ)
     child_env["AGY_RUN_ID"] = run_id
+    # Tell the delegate this STATE_DIR was already judged here; never leak an outer run's marker.
+    for key in ("AGY_STICKY_MANAGED", "AGY_SESSION_POLICY", "AGY_SESSION_ROTATE_REASON"):
+        child_env.pop(key, None)
+    if sticky.get("sticky_dir"):
+        child_env["AGY_STICKY_MANAGED"] = "1"
+        child_env["AGY_SESSION_POLICY"] = sticky["policy"]
+        if sticky.get("reason"):
+            child_env["AGY_SESSION_ROTATE_REASON"] = sticky["reason"]
 
     # agent-delegate.sh reports its FINAL identity here (it may fail over to a
     # different agent/run_id mid-flight); bind artifact + shadow + summary to it.
@@ -2165,7 +2392,8 @@ def run_self_tests() -> int:
                     "log_path = os.environ.get('AGY_TEST_STICKY_LOG')\n"
                     "if log_path:\n"
                     "    with open(log_path, 'a') as lf:\n"
-                    "        lf.write(json.dumps({'argv': args, 's': sdir, 'run_id': run_id}) + '\\n')\n"
+                    "        env = {k: v for k, v in os.environ.items() if k in ('AGY_STICKY_MANAGED', 'AGY_SESSION_POLICY', 'AGY_SESSION_ROTATE_REASON')}\n"
+                    "        lf.write(json.dumps({'argv': args, 's': sdir, 'run_id': run_id, 'env': env}) + '\\n')\n"
                     "model = os.environ.get('AGY_TEST_STICKY_MODEL') or 'openai-codex/gpt-6.1-sol'\n"
                     "if sdir and os.environ.get('AGY_TEST_STICKY_WRITE_META', '1') != '0':\n"
                     "    os.makedirs(sdir, exist_ok=True)\n"
@@ -2191,6 +2419,8 @@ def run_self_tests() -> int:
                     "       'quota_hit': rc == 75, 'usage': usage}\n"
                     "if sdir:\n"
                     "    rec['session_key'] = os.path.realpath(sdir)\n"
+                    "if os.environ.get('AGY_TEST_STICKY_LEDGER'):\n"
+                    "    rec.update(json.loads(os.environ['AGY_TEST_STICKY_LEDGER']))\n"
                     "if os.environ.get('AGY_TEST_STICKY_TRACE_REL'):\n"
                     "    rec['trace_rel'] = os.environ['AGY_TEST_STICKY_TRACE_REL']\n"
                     "with open(os.path.join(bdir, 'ledger.jsonl'), 'a') as lf:\n"
@@ -2485,6 +2715,104 @@ def run_self_tests() -> int:
                   and rc_ag2 == 0 and out_ag2.get("session_policy") == "sticky_rotated"
                   and out_ag2.get("session_rotate_reason") == "context_limit" and s_ag2[0].endswith("gen_2"))
 
+            # Automatically bound workflows: the boundary is seen before the delegate resolves or mints an id.
+            wf_store_path = bmod._active_workflows_path()
+
+            def wf_state():
+                return (os.stat(wf_store_path).st_mtime_ns, open(wf_store_path, "rb").read()) if os.path.exists(wf_store_path) else None
+
+            def last_child():
+                with open(os.path.join(td, f"sticky-log-{sticky_case_seq[0]}.jsonl")) as lf:
+                    return json.loads(lf.read().splitlines()[-1])
+
+            wf_conv = "conv-sticky-peek"
+            wf_first = bmod.resolve_auto_workflow(wf_conv, role="project-coding", workspace=repo)["workflow_id"]
+            wf_env = {"store_dir": os.path.join(sticky_store_root, "auto-wf"), "ANTIGRAVITY_CONVERSATION_ID": wf_conv,
+                      "AGY_WORKFLOW_ID": "", "AGY_TEST_STICKY_LEDGER": json.dumps({"workflow_id": wf_first, "context": {
+                          "first_turn_tokens": 1000, "peak_turn_tokens": 130000, "last_turn_tokens": 130000}})}
+            wf_before = wf_state()
+            _, wf_o1, _, _, _ = run_sticky(owns=["scripts/wf.py"], extra_env=wf_env)
+            wf_child_fresh = last_child()
+            _, wf_o2, wf_s2, _, _ = run_sticky(owns=["scripts/wf.py"], extra_env=wf_env)
+            wf_child_reuse = last_child()
+            wf_untouched = wf_state() == wf_before
+            chk_base = ["session-check", "--state-dir", wf_s2[0], "--agent", "sol", "--model", "openai-codex/gpt-6.1-sol",
+                        "--mode", "write", "--workspace", repo, "--json"]
+
+            def peeked_check(*flags, **env):
+                out = io.StringIO()
+                with patch.dict(os.environ, dict({"ANTIGRAVITY_CONVERSATION_ID": wf_conv, "AGY_WORKFLOW_ID": ""}, **env)), \
+                        patch("sys.stdout", out):
+                    rc = main(chk_base + list(flags))
+                return rc, json.loads(out.getvalue())["reason"]
+
+            chk_same = peeked_check()
+            bmod.complete_active_workflow("accepted", parent_conv_id=wf_conv, workspace=repo)
+            wf_closed = wf_state()
+            chk_unminted = peeked_check()
+            wf_second = bmod.resolve_auto_workflow(wf_conv, role="project-coding", workspace=repo)["workflow_id"]
+            wf_reopened = wf_state()
+            chk_results = [chk_same, chk_unminted, peeked_check(), peeked_check("--workflow-id", wf_first),
+                           peeked_check("--workflow-id", ""), peeked_check(AGY_WORKFLOW_ID=wf_first),
+                           peeked_check(ANTIGRAVITY_CONVERSATION_ID="")]
+            chk_untouched = wf_state() == wf_reopened and wf_closed != wf_reopened
+            check("session-check peeks the active workflow read-only when --workflow-id is omitted and honors flag, env and opt-out",
+                  chk_results == [(0, "soft_context_high"), (0, "soft_context_boundary"), (0, "soft_context_boundary"),
+                                  (0, "soft_context_high"), (0, "soft_context_high"), (0, "soft_context_high"), (0, "soft_context_high")]
+                  and chk_untouched)
+            _, wf_o3, wf_s3, _, _ = run_sticky(owns=["scripts/wf.py"], extra_env=wf_env)
+            wf_child_rotated = last_child()
+            check("sticky reuse keeps a large session inside its auto-bound workflow and rotates once a new one is active",
+                  wf_first != wf_second and wf_o1.get("session_policy") == "sticky_fresh"
+                  and wf_o2.get("session_policy") == "sticky_reuse" and wf_untouched
+                  and wf_o3.get("session_rotate_reason") == "soft_context_boundary" and wf_s3 != wf_s2
+                  and wf_state() == wf_reopened)
+            nested_env = {"AGY_STICKY_MANAGED": "1", "AGY_SESSION_POLICY": "sticky_rotated", "AGY_SESSION_ROTATE_REASON": "max_turns"}
+            run_sticky(session=os.path.join(td, "pinned-marker"), extra_env=nested_env)
+            wf_child_explicit = last_child()
+            run_sticky(module="FreshMarker", fresh=True, extra_env=nested_env)
+            check("managed sticky dirs hand AGY_STICKY_MANAGED and policy/reason to the delegate; explicit and stateless runs never inherit them",
+                  [c["env"] for c in (wf_child_fresh, wf_child_reuse, wf_child_rotated, wf_child_explicit, last_child())]
+                  == [{"AGY_STICKY_MANAGED": "1", "AGY_SESSION_POLICY": "sticky_fresh"},
+                      {"AGY_STICKY_MANAGED": "1", "AGY_SESSION_POLICY": "sticky_reuse"},
+                      {"AGY_STICKY_MANAGED": "1", "AGY_SESSION_POLICY": "sticky_rotated",
+                       "AGY_SESSION_ROTATE_REASON": "soft_context_boundary"}, {}, {}])
+
+            # Out-of-order snapshot replay: the physically last record is a stale copy of turn 1.
+            replay_dir = os.path.join(bdir, "runs", "r_replay")
+            os.makedirs(replay_dir)
+            with open(os.path.join(replay_dir, "trace.jsonl"), "w") as tf:
+                for idx, total in ((1, 20000), (3, 160000), (2, 90000), (1, 21000)):
+                    tf.write(json.dumps({"ev": "turn", "idx": idx, "usage": {"in_total": total, "coverage": "full"}}) + "\n")
+            replay_row = {"run_id": "r_replay", "session_key": "/s/replay", "ts": now - 60, "exit_code": 0, "exit_class": "ok",
+                          "adapter": "pi", "turns": 3, "model": "openai-codex/gpt-6.1-sol", "usage": {"in_total": 270000}}
+            replay = [evaluate_session_policy(
+                session_dir="/s/replay", meta={"status": "ready", "turns": 1}, meta_exists=True, agent="sol", mode="write",
+                workspace=repo, model="openai-codex/gpt-6.1-sol", now=now, runs=[replay_row], outcomes={}, budget_mod=bmod,
+                enforce=True, slot_info=slot) for slot in ({"last_ts": now - 60, "last_exit_code": 0}, None)]
+            check("out-of-order snapshot replay gives sticky and explicit sessions the same hard-limit verdict",
+                  _latest_session_context_tokens(dict(replay_row, trace_rel="runs/r_replay/trace.jsonl"), bmod) == 21000
+                  and [(v["decision"], v["reason"], v["last_ctx"], v["projected_peak"]) for v in replay]
+                  == [("ROTATE", "context_limit", 160000, 225000), ("RESUME_BLOCKED", "context_limit", 160000, 225000)])
+
+            cli_wf_args = []
+            with patch.object(sys.modules[__name__], "cmd_run", side_effect=lambda ns: cli_wf_args.append(ns.workflow) or 0):
+                for flags in ([], ["--workflow", wf_first], ["--workflow="]):
+                    main(["run", "--role", "scout", *flags, "--", "Ping"])
+            wf_flag_ns = dict(role="project-coding", specialty=None, owns=["scripts/wfflag.py"], agent="sol", thinking=None,
+                              session=None, dir=repo, label="", timeout=60, no_burn=False, json=True, prompt=["Do"])
+            wf_flag_rcs, wf_flag_log = [], os.path.join(td, "wf-flag.jsonl")
+            with patch.dict(os.environ, {"AGY_SESSION_STORE_DIR": os.path.join(sticky_store_root, "wf-flag"), "AGY_TEST_STICKY_LOG": wf_flag_log}), \
+                    patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+                for value in (wf_first, "", "bad id"):
+                    wf_flag_rcs.append(cmd_run(argparse.Namespace(**wf_flag_ns, workflow=value), delegate_path=stub_sticky,
+                                               budget_mod=bmod, reg_mod=rmod, routing_mod=rtmod))
+            with open(wf_flag_log) as lf:
+                wf_flag_argv = [json.loads(line)["argv"] for line in lf]
+            check("aw run --workflow forwards the id or opt-out to the delegate and rejects malformed ids before dispatch",
+                  cli_wf_args == [None, wf_first, ""] and wf_flag_rcs == [0, 0, 2]
+                  and [[a for a in argv if a.startswith("--workflow")] for argv in wf_flag_argv] == [[f"--workflow={wf_first}"], ["--workflow="]])
+
             cli_sticky_args = []
             with patch.object(sys.modules[__name__], "cmd_run", side_effect=lambda ns: cli_sticky_args.append(ns) or 0):
                 rc_cli_mod = main(["run", "--role", "scout", "--module", "Infra/Net", "--stateless", "--", "Ping"])
@@ -2493,6 +2821,197 @@ def run_self_tests() -> int:
                   rc_cli_mod == 0 and rc_cli_fresh == 0 and len(cli_sticky_args) == 2
                   and cli_sticky_args[0].module == "Infra/Net" and cli_sticky_args[0].fresh is True
                   and cli_sticky_args[1].module is None and cli_sticky_args[1].fresh is True)
+
+    # Shared session policy: pure decisions on synthetic ledger rows, sticky and explicit surfaces side by side.
+    policy_budget = _load_sibling("agent-budget.py", "rt_policy_budget")
+    SOL, K3 = "openai-codex/gpt-6.1-sol", "kimi-coding/k3"
+
+    def session_run(last_ctx, *, ts=now - 60, model=SOL, peak=None, compacted=False, **extra):
+        context = {"first_turn_tokens": 1000, "peak_turn_tokens": peak or last_ctx, "last_turn_tokens": last_ctx,
+                   "compacted": compacted, "compaction_source": "inferred" if compacted else None}
+        return dict({"run_id": f"r_{int(ts)}", "session_key": "/s/one", "ts": ts, "model": model, "exit_code": 0,
+                     "exit_class": "ok", "workflow_id": "wf_aaaaaa", "context": context}, **extra)
+
+    def policy(rows, *, sticky=False, model=SOL, env=None, outcomes=None, meta=None, **kw):
+        meta_doc = dict({"status": "ready", "turns": 1, "agent_id": "a", "model": model, "mode": "write", "workspace": "/w"}, **(meta or {}))
+        if sticky:
+            kw["slot_info"] = dict({"last_ts": now - 60, "last_exit_code": rows[-1]["exit_code"] if rows else 0,
+                                    "dirty": bool(rows and rows[-1]["exit_code"])}, **kw.pop("slot", {}))
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("AGY_STICKY_")}
+        with patch.dict(os.environ, dict(clean_env, **(env or {})), clear=True):
+            return evaluate_session_policy(**dict(dict(
+                session_dir="/s/one", meta=meta_doc, meta_exists=True, agent="a", mode="write", workspace="/w",
+                model=model, now=now, runs=rows, outcomes=outcomes or {}, budget_mod=policy_budget), **kw))
+
+    def brief(verdict):
+        return verdict["decision"], verdict["reason"]
+
+    limit_edge = [brief(policy([session_run(n)], sticky=st, enforce=True)) for st in (True, False) for n in (152599, 152600)]
+    check("predictive peak rotates sticky and blocks explicit resume once last_ctx + growth reaches 80% of 272k",
+          limit_edge == [("REUSE_WITH_WARNING", "soft_context_high"), ("ROTATE", "context_limit"),
+                         ("REUSE_WITH_WARNING", "soft_context_high"), ("RESUME_BLOCKED", "context_limit")])
+    big_1m, big_unknown = (policy([session_run(180000, model=m)], model=m, enforce=True) for m in (K3, "mystery-model"))
+    check("a 1M window keeps the 180k session that 272k or unknown windows would block",
+          brief(big_1m) == ("REUSE_WITH_WARNING", "soft_context_high")
+          and (big_1m["window_tokens"], big_1m["soft_limit"], big_1m["hard_limit"], big_1m["projected_peak"]) == (1000000, 120000, 800000, 245000)
+          and brief(policy([session_run(180000)], enforce=True)) == ("RESUME_BLOCKED", "context_limit")
+          and brief(big_unknown) == ("RESUME_BLOCKED", "context_limit")
+          and (big_unknown["window_tokens"], big_unknown["hard_limit"]) == (None, 220000)
+          and brief(policy([session_run(735000, model=K3)], model=K3, sticky=True)) == ("ROTATE", "context_limit"))
+    cap_env, growth_env = {"AGY_STICKY_MAX_CONTEXT_TOKENS": "100000"}, {"AGY_STICKY_EXPECTED_GROWTH": "150000"}
+    check("explicit context cap compares observed context while expected growth tunes the dynamic projection",
+          [policy([session_run(n)], sticky=True, env=cap_env)["reason"] for n in (99999, 100000)] == [None, "context_limit"]
+          and policy([session_run(70000)], sticky=True, env=growth_env)["reason"] == "context_limit"
+          and policy([session_run(70000)], sticky=True)["decision"] == "REUSE")
+    boundary = [brief(policy([session_run(130000, **row_kw)], sticky=st, workflow_id=wf)) for st in (True, False) for row_kw, wf in (
+        ({}, "wf_aaaaaa"), ({}, "wf_bbbbbb"), ({"timing": {"timeout_extensions": 2}}, "wf_aaaaaa"),
+        ({"timing": {"timeout_extensions": 1}}, ""))]
+    check("soft context only cuts at a workflow change or after repeated extensions, never a healthy same-workflow session",
+          boundary == [("REUSE_WITH_WARNING", "soft_context_high"), ("ROTATE", "soft_context_boundary"),
+                       ("ROTATE", "soft_context_boundary"), ("REUSE_WITH_WARNING", "soft_context_high"),
+                       ("REUSE_WITH_WARNING", "soft_context_high"), ("REUSE_WITH_WARNING", "soft_context_boundary"),
+                       ("REUSE_WITH_WARNING", "soft_context_boundary"), ("REUSE_WITH_WARNING", "soft_context_high")]
+          and brief(policy([session_run(50000)], sticky=True, workflow_id="wf_bbbbbb")) == ("REUSE", None))
+    shrunk = [session_run(40000, peak=150000, compacted=True)]
+    check("compaction rotates sticky sessions but only warns on explicit resume",
+          brief(policy(shrunk, sticky=True)) == ("ROTATE", "compacted")
+          and brief(policy(shrunk, enforce=True)) == ("REUSE_WITH_WARNING", "compacted")
+          and policy(shrunk)["compacted"] is True and policy(shrunk)["peak_ctx"] == 150000)
+
+    def timed_out(exit_class, age, **extra):
+        return session_run(20000, ts=now - age, exit_code=124, exit_class=exit_class, **extra)
+    first_timeout, ok_run = [timed_out("timeout_working", 60)], session_run(20000, ts=now - 120)
+    twice = [timed_out("timeout_in_tool", 90), timed_out("timeout_generating", 60)]
+    auto_fail = {"r_%d" % (now - 60): {"label": "fail", "source": "auto-exit"}}
+    interrupted = {"status": "interrupted"}
+    check("first progressing timeout allows one closing resume; a repeated or stalled one blocks only under enforce",
+          brief(policy(first_timeout, enforce=True, meta=interrupted, outcomes=auto_fail)) == ("REUSE_WITH_WARNING", "prior_timeout_progressing")
+          and policy(first_timeout, meta=interrupted, outcomes=auto_fail)["reasons"] == ["prior_timeout_progressing"]
+          and [brief(policy(rows, enforce=enf)) for rows in (twice, [ok_run, timed_out("timeout_stalled", 60)]) for enf in (True, False)]
+          == [("RESUME_BLOCKED", "prior_timeout_repeated"), ("REUSE_WITH_WARNING", "prior_timeout_repeated"),
+              ("RESUME_BLOCKED", "prior_timeout_stalled"), ("REUSE_WITH_WARNING", "prior_timeout_stalled")]
+          and brief(policy([twice[0], dict(ok_run, ts=now - 70), first_timeout[0]], enforce=True))[1] == "prior_timeout_progressing")
+    check("sticky sessions still rotate on any timeout and foreign sessions never count toward it",
+          brief(policy(first_timeout, sticky=True)) == ("ROTATE", "prior_error")
+          and brief(policy([dict(twice[0], session_key="/s/other"), twice[1]], enforce=True))[1] == "prior_timeout_progressing")
+    check("a blocking context limit outranks an advisory first timeout and both stay listed",
+          (lambda v: brief(v) == ("RESUME_BLOCKED", "context_limit") and v["reasons"][0] == "prior_timeout_progressing")(
+              policy([session_run(200000, exit_code=124, exit_class="timeout_working")], enforce=True)))
+    check("explicit resume blocks only on mismatches the launcher refuses and warns on the remaining history",
+          [brief(policy([ok_run], enforce=True, **kw)) for kw in (
+              {}, {"mode": "read-only"}, {"workspace": "/elsewhere"}, {"agent": "b"}, {"meta": {"status": "in_flight"}},
+              {"meta": {"status": "handoff_required"}}, {"meta": {"turns": 8}}, {"now": now + 90000})]
+          == [("REUSE", "healthy"), ("RESUME_BLOCKED", "config_changed"), ("RESUME_BLOCKED", "config_changed"),
+              ("REUSE_WITH_WARNING", "agent_changed"), ("REUSE_WITH_WARNING", "meta_unhealthy"),
+              ("REUSE_WITH_WARNING", "prior_handoff"), ("REUSE_WITH_WARNING", "max_turns"), ("REUSE_WITH_WARNING", "ttl_expired")])
+    run_total = [session_run(0, adapter="muse", usage={"in_total": 3700000}, context=None)]
+    check("a cumulative run total never blocks an explicit resume but keeps sticky reuse conservative",
+          brief(policy(run_total, enforce=True)) == ("REUSE", "healthy") and policy(run_total)["last_ctx"] is None
+          and brief(policy(run_total, sticky=True)) == ("ROTATE", "context_limit"))
+
+    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or "/tmp") as td:
+        chk_env = {k: v for k, v in os.environ.items() if not k.startswith("AGY_STICKY_")}
+        chk_env["AGY_BUDGET_DIR"] = os.path.join(td, "budget")
+        os.makedirs(chk_env["AGY_BUDGET_DIR"])
+        state = os.path.realpath(os.path.join(td, "state"))
+        os.makedirs(state)
+
+        def tree(path):
+            return sorted((os.path.join(d, n), os.stat(os.path.join(d, n)).st_mtime_ns, open(os.path.join(d, n), "rb").read())
+                          for d, _, names in os.walk(path) for n in names)
+
+        def write_meta(text):
+            with open(os.path.join(state, "meta.json"), "w") as mf:
+                mf.write(text)
+
+        def session_check(*flags, state_dir=None):
+            out, err = io.StringIO(), io.StringIO()
+            with patch.dict(os.environ, chk_env, clear=True), patch("sys.stdout", out), patch("sys.stderr", err):
+                rc = main(["session-check", "--state-dir", state_dir or state, "--agent", "a", "--model", SOL,
+                           "--mode", "write", "--workspace", td, *flags])
+            return rc, (json.loads(out.getvalue()) if "--json" in flags else out.getvalue())
+
+        missing = os.path.join(td, "never-created")
+        rc_new, new_doc = session_check("--json", "--policy-mode", "enforce", state_dir=missing)
+        write_meta("{broken")
+        rc_bad, bad_doc = session_check("--json", "--force-resume")
+        write_meta(json.dumps({"status": "interrupted", "turns": 1, "agent_id": "a", "model": SOL, "mode": "write", "workspace": td}))
+        wall = time.time()
+        with open(os.path.join(chk_env["AGY_BUDGET_DIR"], "ledger.jsonl"), "w") as lf:
+            for i in (1, 2):
+                base = {"version": 2, "run_id": f"r_chk_{i}", "agent_id": "a", "pool": "gpt-pi", "adapter": "pi", "model": SOL,
+                        "thinking": "", "role": "project-coding"}
+                lf.write(json.dumps(dict(base, ev="start", ts=wall - 100 + i * 10, session_key=state, pid=1)) + "\n")
+                lf.write(json.dumps(dict(base, ev="end", ts=wall - 95 + i * 10, exit_code=124, exit_class="timeout_working",
+                                         context={"first_turn_tokens": 9000, "peak_turn_tokens": 45000, "last_turn_tokens": 40000})) + "\n")
+        before = tree(state)
+        rc_enf, enf_doc = session_check("--json", "--policy-mode", "enforce")
+        rc_warn, warn_doc = session_check("--json")
+        rc_force, force_doc = session_check("--json", "--policy-mode", "enforce", "--force-resume")
+        rc_text, text = session_check("--policy-mode", "enforce")
+        check("session-check exits 79 only for enforced blocks, 0 for warn/force and 2 for corrupt meta even when forced",
+              (rc_enf, rc_warn, rc_force, rc_text, rc_bad, rc_new) == (79, 0, 0, 79, 2, 0)
+              and [(d["ok"], d["decision"], d["reason"]) for d in (enf_doc, warn_doc, force_doc, bad_doc, new_doc)]
+              == [(False, "RESUME_BLOCKED", "prior_timeout_repeated"), (True, "REUSE_WITH_WARNING", "prior_timeout_repeated"),
+                  (True, "REUSE_WITH_WARNING", "prior_timeout_repeated"), (False, "RESUME_BLOCKED", "meta_corrupt"),
+                  (True, "REUSE", "fresh_session")]
+              and text.startswith("SESSION_CHECK: RESUME_BLOCKED reason=prior_timeout_repeated"))
+        check("session-check JSON carries the full contract and never touches STATE_DIR",
+              {k: enf_doc.get(k) for k in ("last_ctx", "peak_ctx", "projected_peak", "window_tokens", "soft_limit", "hard_limit", "dispatches", "compacted")}
+              == {"last_ctx": 40000, "peak_ctx": 45000, "projected_peak": 105000, "window_tokens": 272000,
+                  "soft_limit": 120000, "hard_limit": 217600, "dispatches": 2, "compacted": False}
+              and bool(enf_doc["suggested_action"]) and tree(state) == before and not os.path.exists(missing))
+
+        # Cross-conversation isolation: sticky slots default to per-conversation scope and explicit -s flags collisions.
+        conv_budget = argparse.Namespace(_budget_dir=lambda: chk_env["AGY_BUDGET_DIR"])
+        conv_agents = {"sol": {"adapter": "pi", "model": SOL}}
+        conv_reg = argparse.Namespace(adapter_capabilities=lambda a: {"stateful_ok": True})
+        with patch.dict(os.environ, {"AGY_SESSION_STORE_DIR": os.path.join(td, "conv_store"),
+                                     "ANTIGRAVITY_CONVERSATION_ID": "conv-aaa", "AGY_STICKY_SCOPE": "conversation"}):
+            s_a = _prepare_sticky_slot(conv_budget, [], {}, td, "project-coding", "", ["app.py"], None,
+                                       "sol", "write", SOL, conv_reg, conv_agents, {})
+            if s_a.get("lock_fd") is not None:
+                os.close(s_a["lock_fd"])
+        with patch.dict(os.environ, {"AGY_SESSION_STORE_DIR": os.path.join(td, "conv_store"),
+                                     "ANTIGRAVITY_CONVERSATION_ID": "conv-bbb", "AGY_STICKY_SCOPE": "conversation"}):
+            s_b = _prepare_sticky_slot(conv_budget, [], {}, td, "project-coding", "", ["app.py"], None,
+                                       "sol", "write", SOL, conv_reg, conv_agents, {})
+            if s_b.get("lock_fd") is not None:
+                os.close(s_b["lock_fd"])
+        with patch.dict(os.environ, {"AGY_SESSION_STORE_DIR": os.path.join(td, "conv_store"),
+                                     "ANTIGRAVITY_CONVERSATION_ID": "conv-bbb", "AGY_STICKY_SCOPE": "workspace"}):
+            s_ws_b = _prepare_sticky_slot(conv_budget, [], {}, td, "project-coding", "", ["app.py"], None,
+                                          "sol", "write", SOL, conv_reg, conv_agents, {})
+            if s_ws_b.get("lock_fd") is not None:
+                os.close(s_ws_b["lock_fd"])
+        with patch.dict(os.environ, {"AGY_SESSION_STORE_DIR": os.path.join(td, "conv_store"),
+                                     "ANTIGRAVITY_CONVERSATION_ID": "conv-aaa", "AGY_STICKY_SCOPE": "workspace"}):
+            s_ws_a = _prepare_sticky_slot(conv_budget, [], {}, td, "project-coding", "", ["app.py"], None,
+                                          "sol", "write", SOL, conv_reg, conv_agents, {})
+            if s_ws_a.get("lock_fd") is not None:
+                os.close(s_ws_a["lock_fd"])
+        check("sticky sessions isolate different conversations by default and share only under AGY_STICKY_SCOPE=workspace",
+              bool(s_a["slot_dir"]) and bool(s_b["slot_dir"]) and s_a["slot_dir"] != s_b["slot_dir"]
+              and bool(s_ws_a["slot_dir"]) and s_ws_a["slot_dir"] == s_ws_b["slot_dir"])
+
+        cc_state = os.path.join(td, "cc_state")
+        os.makedirs(cc_state, exist_ok=True)
+        cc_meta = {"status": "ready", "turns": 1, "agent_id": "a", "model": SOL, "mode": "write", "workspace": td}
+        cc_runs = [{"run_id": "r_cc_1", "session_key": cc_state, "parent_conv_id": "conv-aaa",
+                    "exit_code": 0, "ts": wall - 10, "context": {"peak_turn_tokens": 20000, "last_turn_tokens": 20000}}]
+        v_same = evaluate_session_policy(session_dir=cc_state, meta=cc_meta, meta_exists=True, agent="a", mode="write",
+                                         workspace=td, model=SOL, now=wall, runs=cc_runs, outcomes={},
+                                         conv_id="conv-aaa", enforce=True)
+        v_diff = evaluate_session_policy(session_dir=cc_state, meta=cc_meta, meta_exists=True, agent="a", mode="write",
+                                         workspace=td, model=SOL, now=wall, runs=cc_runs, outcomes={},
+                                         conv_id="conv-bbb", enforce=True)
+        v_diff_warn = evaluate_session_policy(session_dir=cc_state, meta=cc_meta, meta_exists=True, agent="a", mode="write",
+                                              workspace=td, model=SOL, now=wall, runs=cc_runs, outcomes={},
+                                              conv_id="conv-bbb", enforce=False)
+        check("explicit -s flags cross_conversation collisions (blocks under enforce, warns otherwise)",
+              v_same["decision"] == "REUSE"
+              and v_diff["decision"] == "RESUME_BLOCKED" and v_diff["reason"] == "cross_conversation"
+              and v_diff_warn["decision"] == "REUSE_WITH_WARNING" and v_diff_warn["reason"] == "cross_conversation")
 
     failed =[name for name, ok in tests if not ok]
     for name, ok in tests:
@@ -2520,6 +3039,8 @@ def main(argv=None) -> int:
     p_run.add_argument("-t", "--timeout", type=int, default=None)
     p_run.add_argument("--hard-timeout", action="store_true",
                        help="Force a fixed non-extendable timeout even without explicit -t")
+    p_run.add_argument("--workflow", "--workflow-id", dest="workflow", default=None,
+                       help="Explicit workflow id forwarded to the delegate (empty opts out)")
     p_run.add_argument("--no-burn", action="store_true")
     p_run.add_argument("--complexity-tier", choices=fleet_metrics.COMPLEXITY_TIERS, default='')
     p_run.add_argument("--json", action="store_true")
@@ -2529,9 +3050,22 @@ def main(argv=None) -> int:
     p_insp.add_argument("run_id")
     p_insp.add_argument("--json", action="store_true")
 
+    p_chk = sub.add_parser("session-check", help="Read-only reuse verdict for an explicit -s STATE_DIR "
+                           f"(exit 0=resume, 2=corrupt meta.json, {SESSION_BLOCKED_EXIT}=blocked under enforce)")
+    p_chk.add_argument("--state-dir", required=True)
+    for flag in ("--agent", "--model", "--mode", "--workspace"):
+        p_chk.add_argument(flag, default="")
+    p_chk.add_argument("--workflow-id", default=None,
+                       help="Defaults to AGY_WORKFLOW_ID or a read-only peek at the active workflow; empty disables the peek")
+    p_chk.add_argument("--policy-mode", choices=("warn", "enforce"), default="warn")
+    p_chk.add_argument("--force-resume", action="store_true", help="Downgrade policy blocks to warnings")
+    p_chk.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     if args.self_test:
         return run_self_tests()
+    if args.cmd == "session-check":
+        return cmd_session_check(args)
     if args.cmd == "run":
         return cmd_run(args)
     if args.cmd == "inspect":

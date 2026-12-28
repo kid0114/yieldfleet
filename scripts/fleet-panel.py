@@ -16,6 +16,7 @@ Subcommands:
 """
 
 import argparse
+from collections import OrderedDict
 import copy
 from contextlib import contextmanager, nullcontext
 import datetime
@@ -1467,6 +1468,54 @@ def _read_main_sessions(
 
 def _read_ledger(budget_mod, limit: int = 30) -> List[Dict[str, Any]]:
     return budget_mod.load_runs(limit=max(1, min(limit, 200)), max_tail_bytes=262144)
+
+
+class _TraceContextCache:
+    """Bounded LRU of trace-derived context; polls cost one lstat until the trace changes."""
+
+    def __init__(self, max_entries: int = 1024) -> None:
+        self.max_entries = max_entries
+        self._entries: "OrderedDict[Tuple[str, int, int, str], Optional[Dict[str, Any]]]" = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, budget_mod, run: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        parts = budget_mod.context_trace_parts(run)
+        if not parts:
+            return None
+        try:
+            info = os.lstat(os.path.join(budget_mod._budget_dir(), *parts))
+        except (OSError, ValueError):
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        # Run totals help judge ambiguous traces and can land after the last trace write.
+        usage = run.get("usage") if isinstance(run.get("usage"), dict) else {}
+        evidence = repr((run.get("adapter"), run.get("turns"), run.get("usage_source"), usage.get("in_total")))
+        key = (str(run.get("run_id") or ""), info.st_mtime_ns, info.st_size, evidence)
+        with self._lock:
+            if key in self._entries:
+                self._entries.move_to_end(key)
+                return self._entries[key]
+        context = budget_mod.read_trace_context(run)  # Parsed outside the lock; duplicate work is harmless.
+        with self._lock:
+            self._entries[key] = context
+            while len(self._entries) > self.max_entries:
+                self._entries.popitem(last=False)
+        return context
+
+
+_TRACE_CONTEXT_CACHE = _TraceContextCache()
+
+
+def _with_run_context(budget_mod, runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Copies of run rows whose missing context telemetry is backfilled from retained traces."""
+    result = []
+    for run in runs:
+        context = run.get("context")
+        if not isinstance(context, dict):
+            context = budget_mod.enrich_context(_TRACE_CONTEXT_CACHE.get(budget_mod, run), run)
+        result.append(dict(run, context=context, resumed_after_timeout=run.get("resumed_after_timeout") is True))
+    return result
 
 
 def _evaluate_budget_payload(
@@ -3031,6 +3080,7 @@ class FleetHandler(BaseHTTPRequestHandler):
                 snap = _load_json_safe(budget._snapshot_path(), {'pools': {}})
                 now = time.time()
                 payload = budget.build_usage_report(snap, days=days, metric=metric, reg_data=reg_data, now=now, **filters)
+                payload['runs'] = _with_run_context(budget, payload.get('runs') or [])
                 payload.setdefault('ok', True)
                 self._send_json(200, payload)
             except Exception as exc:
@@ -3092,6 +3142,8 @@ class FleetHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {'ok': False, 'error': 'Invalid run_id'})
                 return
             detail = budget.load_run_detail(run_id)
+            if detail:
+                detail = dict(detail, run=_with_run_context(budget, [detail['run']])[0])
             self._send_json(200 if detail else 404, dict(ok=True, **detail) if detail else {'ok': False, 'error': 'Run not found'})
             return
 
@@ -6821,6 +6873,71 @@ def run_self_tests() -> int:
                 c_by_blank, by_blank = http_req(base + '/api/usage?role=@unlabeled')
                 c_by_spec, by_spec = http_req(base + '/api/usage?specialty=long-context-synthesis')
                 c_by_both, by_both = http_req(base + '/api/usage?role=write&specialty=long-context-synthesis')
+
+            context_dir = os.path.join(td, 'usage-context')
+            os.makedirs(context_dir, mode=0o700)
+            _atomic_write_json(os.path.join(context_dir, 'snapshot.json'), {'pools': {}})
+            context_summary = os.path.join(context_dir, 'summary.json')
+            context_common = dict(agent_id='sol', pool='gpt-pi', adapter='pi', model='openai-codex/gpt-6.1-sol', thinking='',
+                                  preset='', mode='write', duration_s=5)
+
+            def write_context_trace(run_id, totals):
+                path = os.path.join(context_dir, 'runs', run_id, 'trace.jsonl')
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, 'w') as stream:
+                    for idx, total in enumerate(totals, 1):
+                        stream.write(json.dumps({'ev': 'turn', 'idx': idx, 'usage': {'in_total': total, 'coverage': 'full'}}) + '\n')
+
+            with patch.dict(os.environ, {'AGY_BUDGET_DIR': context_dir}):
+                _atomic_write_json(context_summary, {'turns': 1, 'context': {
+                    'first_turn_tokens': 5, 'peak_turn_tokens': 27200, 'last_turn_tokens': 5}})
+                for age, run_id, code, extra in ((50, 'r_cx_old', 124, {'exit_class': 'timeout_working'}),
+                                                 (40, 'r_cx_new', 0, {'summary_file': context_summary}), (30, 'r_cx_none', 0, {})):
+                    budget.record_start(run_id=run_id, session_key='/s/ctx' if run_id != 'r_cx_none' else '', session_mode='resume',
+                                        agent='sol', now=fixed_now - age, **({'session_policy': 'sticky_rotated', 'session_rotate_reason': 'compacted'}
+                                                                            if run_id == 'r_cx_new' else {}))
+                    budget.record_dispatch(**context_common, exit_code=code, run_id=run_id, session_mode='resume',
+                                           trace_rel=f'runs/{run_id}/trace.jsonl', now=fixed_now - age + 5, **extra)
+                write_context_trace('r_cx_old', (20000, 136000, 60000))
+                write_context_trace('r_cx_new', (999999,))
+                with patch.object(budget, 'read_trace_context', wraps=budget.read_trace_context) as trace_reads:
+                    context_polls = [http_req(base + '/api/usage')[1] for _ in range(3)]
+                    c_ctx_detail, ctx_detail = http_req(base + '/api/runs/r_cx_old')
+                    reads_when_warm = trace_reads.call_count
+                    write_context_trace('r_cx_old', (20000, 30000))
+                    _, ctx_changed = http_req(base + '/api/runs/r_cx_old')
+                    reads_after_change = trace_reads.call_count
+            context_rows = {r['run_id']: r for r in context_polls[0]['runs']}
+            tests.append(('usage and run detail lazily backfill historical context from traces with policy fields',
+                          c_ctx_detail == 200 and context_rows['r_cx_old']['context'] == ctx_detail['run']['context'] == {
+                              'first_turn_tokens': 20000, 'peak_turn_tokens': 136000, 'last_turn_tokens': 60000, 'growth_tokens': 40000,
+                              'window_tokens': 272000, 'window_pct': 50.0, 'compacted': True, 'compaction_source': 'inferred',
+                              'policy_tone': 'bad', 'policy_state': 'compacted'}
+                          and context_rows['r_cx_none']['context'] is None))
+            tests.append(('persisted context wins over the trace and session policy fields pass through usage rows',
+                          context_rows['r_cx_new']['context']['peak_turn_tokens'] == 27200
+                          and context_rows['r_cx_new']['context']['window_pct'] == 10.0
+                          and context_rows['r_cx_new']['session_policy'] == 'sticky_rotated'
+                          and context_rows['r_cx_new']['session_rotate_reason'] == 'compacted'
+                          and {rid: r['resumed_after_timeout'] for rid, r in context_rows.items()}
+                          == {'r_cx_old': False, 'r_cx_new': True, 'r_cx_none': False}))
+            tests.append(('repeated polls reuse the cached trace context until the trace file changes',
+                          context_polls[0]['runs'] == context_polls[2]['runs'] and reads_when_warm == 1 and reads_after_change == 2
+                          and ctx_changed['run']['context']['peak_turn_tokens'] == 30000))
+            small_cache = _TraceContextCache(max_entries=2)
+            with patch.dict(os.environ, {'AGY_BUDGET_DIR': context_dir}):
+                for run_id in ('r_lru_1', 'r_lru_2', 'r_lru_3'):
+                    write_context_trace(run_id, (7,))
+                    small_cache.get(budget, {'run_id': run_id})
+                late_total = [small_cache.get(budget, {'run_id': 'r_lru_3', 'adapter': 'pi', 'turns': n, 'usage': {'in_total': 7}})
+                              for n in (None, 4)]
+                small_cache.get(budget, {'run_id': 'r_lru_2'})
+                small_cache.get(budget, {'run_id': 'r_lru_3'})
+                unsafe_context = small_cache.get(budget, {'run_id': 'x', 'trace_rel': '../usage-context/runs/r_lru_1/trace.jsonl'})
+            tests.append(('trace context cache re-judges an unchanged trace once run totals arrive',
+                          late_total[0]['peak_turn_tokens'] == 7 and late_total[1] is None))
+            tests.append(('trace context cache stays bounded, evicts oldest and rejects traversal',
+                          [key[0] for key in small_cache._entries] == ['r_lru_2', 'r_lru_3'] and unsafe_context is None))
 
             def usage_run_ids(payload):
                 return {r['run_id'] for r in payload['runs']}

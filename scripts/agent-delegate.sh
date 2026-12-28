@@ -85,7 +85,7 @@ esac
 
 CLI="$1"; shift
 DIR="$PWD"; STATE_DIR=""; LABEL=""; TMO_EXPLICIT=""; MODEL=""; THINKING=""; CONTRIBUTOR=""; PRESET=""; ROLE=""
-EXPLICIT_WRITE=0; EXPLICIT_READONLY=0; EXPLICIT_STATELESS=0; ALLOW_UNVERIFIED_RO=0; DISABLE_SANDBOX=0; ALLOW_CJK=0; NO_FALLBACK=0; PROMPT=""
+EXPLICIT_WRITE=0; EXPLICIT_READONLY=0; EXPLICIT_STATELESS=0; FORCE_RESUME=0; ALLOW_UNVERIFIED_RO=0; DISABLE_SANDBOX=0; ALLOW_CJK=0; NO_FALLBACK=0; PROMPT=""
 MAX_TMO_EXPLICIT=""; EXTEND_STEP_EXPLICIT=""; ACTIVE_WIN_EXPLICIT=""
 DYNAMIC_TMO_FLAG=0; HARD_TMO_FLAG=0; PLANNER_BUDGET_FLAG=0
 SPECIALTY=""; ROLE_SOURCE=""; SPECIALTY_SOURCE=""
@@ -146,6 +146,7 @@ while [[ $# -gt 0 ]]; do
     -C) [[ $# -ge 2 ]] || { echo "agent-delegate: -C requires a directory" >&2; exit 2; }; DIR="$2"; shift 2;;
     -s|--session) [[ $# -ge 2 ]] || { echo "agent-delegate: $1 requires a STATE_DIR" >&2; exit 2; }; STATE_DIR="$2"; shift 2;;
     --stateless) EXPLICIT_STATELESS=1; shift;;
+    --force-resume) FORCE_RESUME=1; shift;;
     -L|--label) [[ $# -ge 2 ]] || { echo "agent-delegate: $1 requires a label" >&2; exit 2; }; LABEL="$2"; shift 2;;
     -t|--timeout) [[ $# -ge 2 ]] || { echo "agent-delegate: $1 requires seconds" >&2; exit 2; }; TMO_EXPLICIT="$2"; shift 2;;
     --max-timeout) [[ $# -ge 2 ]] || { echo "agent-delegate: --max-timeout requires seconds" >&2; exit 2; }; MAX_TMO_EXPLICIT="$2"; shift 2;;
@@ -376,6 +377,7 @@ GATE_PY="$SCRIPT_DIR/fleet-gate.py"
 REG_PY="$SCRIPT_DIR/agent-registry.py"
 ROUTING_PY="$SCRIPT_DIR/agent-routing.py"
 BUDGET_PY="$SCRIPT_DIR/agent-budget.py"
+RUNTIME_PY="$SCRIPT_DIR/agent-runtime.py"
 HYGIENE_PY="$SCRIPT_DIR/agent-hygiene.py"
 STREAM_PY="$SCRIPT_DIR/agent-stream.py"
 METRICS_PY="$SCRIPT_DIR/fleet_metrics.py"
@@ -914,6 +916,8 @@ start_budget_run() {
     --session-mode "$SESSION_MODE" --session-key="$STATE_DIR"
     --parent-conv-id="$PARENT_CONV_ID" --label="$LABEL"
     --started-marker="$STARTED_MARKER")
+  [[ -n "${AGY_SESSION_POLICY:-}" ]] && bs_args+=(--session-policy="$AGY_SESSION_POLICY")
+  [[ -n "${AGY_SESSION_ROTATE_REASON:-}" ]] && bs_args+=(--session-rotate-reason="$AGY_SESSION_ROTATE_REASON")
   [[ $NEED_LOOP_CHECK -eq 1 ]] && bs_args+=(--check-loop --json)
   taxonomy_args bs_args
 
@@ -1684,6 +1688,46 @@ resolve_auto_workflow_env() {
 
 RC=0
 QUOTA_HIT=0
+# Run explicit -s preflight BEFORE resolve_auto_workflow_env so a blocked exit 79 never mutates workflow state.
+if [[ $IS_RESUME -eq 1 && -n "$STATE_DIR" && -f "$RUNTIME_PY" && "${AGY_STICKY_MANAGED:-0}" != "1" ]]; then
+  _sp_mode="${AGY_EXPLICIT_SESSION_POLICY:-warn}"
+  [[ "$_sp_mode" == "enforce" || "$_sp_mode" == "warn" ]] || _sp_mode="warn"
+  _sp_args=(session-check --state-dir "$STATE_DIR" --agent "$AGENT_ID" --model "$MODEL" --mode "$MODE" --workspace "$CANON_DIR" --policy-mode "$_sp_mode" --json)
+  if [[ ${WORKFLOW_ID_EXPLICIT:-0} -eq 1 ]]; then
+    _sp_args+=(--workflow-id="${WORKFLOW_ID:-}")
+  fi
+  [[ $FORCE_RESUME -eq 1 ]] && _sp_args+=(--force-resume)
+  _sp_out=""; _sp_rc=0; _sp_err_file="$AGY_PRIVATE_DIR/session-check.err"
+  _sp_out="$("$PYTHON_BIN" "$RUNTIME_PY" "${_sp_args[@]}" 2>"$_sp_err_file")" || _sp_rc=$?
+  _sp_err=""; [[ -f "$_sp_err_file" ]] && _sp_err="$(cat "$_sp_err_file" 2>/dev/null || true)"
+  if [[ $_sp_rc -eq 79 ]]; then
+    echo "agent-delegate: SESSION_RESUME_BLOCKED ${_sp_out:-$_sp_err}" >&2
+    exit 79
+  elif [[ $_sp_rc -eq 2 ]]; then
+    echo "agent-delegate: session preflight failed: ${_sp_err:-$_sp_out}" >&2
+    exit 2
+  elif [[ $_sp_rc -ne 0 ]]; then
+    if [[ "$_sp_mode" == "enforce" ]]; then
+      echo "agent-delegate: session preflight unexpected failure (rc=$_sp_rc); failing closed under enforce: ${_sp_err:-$_sp_out}" >&2
+      exit 2
+    fi
+    echo "agent-delegate: WARNING session preflight exited rc=$_sp_rc (continuing under warn): ${_sp_err:-$_sp_out}" >&2
+  elif [[ -n "$_sp_out" ]]; then
+    _sp_warn="$(printf '%s' "$_sp_out" | "$PYTHON_BIN" -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+if d.get("decision") == "REUSE_WITH_WARNING":
+    print("reason={0} last_ctx={1} projected={2} window={3} suggested={4}".format(
+        d.get("reason") or "", d.get("last_ctx"), d.get("projected_peak"),
+        d.get("window_tokens"), d.get("suggested_action") or ""))
+' 2>/dev/null || true)"
+    [[ -n "$_sp_warn" ]] && echo "agent-delegate: SESSION_POLICY_WARN $_sp_warn" >&2
+  fi
+  unset _sp_mode _sp_args _sp_out _sp_rc _sp_err_file _sp_err _sp_warn
+fi
 resolve_auto_workflow_env || exit $?
 start_budget_run
 if [[ -n "$STATE_DIR" ]]; then
