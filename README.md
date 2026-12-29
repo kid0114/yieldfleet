@@ -123,52 +123,45 @@ yf budget --brief
 
 See the [**full 16-pair EN/ZH gallery & docs index (`docs/README.md`)**](docs/README.md) for every view including Expected Cost breakdowns, Bayesian replay, Combos flow/scatter, Usage Heatmap, and Agent Registration Drawer.
 
-<table>
-  <tr>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/ladder-desktop-en.png"><img src="docs/images/ladder-desktop-en.png" alt="4x5 L1-L4 Dispatch Ladder Grid" width="100%" /></a>
-      <br /><sub><b>4×5 Dispatch Ladder (<code>100 × p_safe</code>)</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/ladder-mobile-en.png"><img src="docs/images/ladder-mobile-en.png" alt="Mobile Dispatch Ladder Bands" width="100%" /></a>
-      <br /><sub><b>Mobile Dispatch Ladder (<code>390px</code>)</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/pareto-en.png"><img src="docs/images/pareto-en.png" alt="Role x Specialty Pareto Frontier" width="100%" /></a>
-      <br /><sub><b>Pareto Frontier (Speed × Quality)</b></sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/runs-en.png"><img src="docs/images/runs-en.png" alt="Live Worker Runs and Dynamic Timeouts" width="100%" /></a>
-      <br /><sub><b>Live Runs &amp; Dynamic Timeouts</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/combos-en.png"><img src="docs/images/combos-en.png" alt="Multi-Agent Combos Flow" width="100%" /></a>
-      <br /><sub><b>Multi-Agent Combos Flow</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/mobile-budget-en.png"><img src="docs/images/mobile-budget-en.png" alt="Mobile Quota View" width="100%" /></a>
-      <br /><sub><b>Mobile Quota View (LAN / TUN)</b></sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/guardrails-en.png"><img src="docs/images/guardrails-en.png" alt="Scheduled Time Windows and English Gate" width="100%" /></a>
-      <br /><sub><b>Time Windows &amp; English Gate</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/ec-breakdown-en.png"><img src="docs/images/ec-breakdown-en.png" alt="5-Component Expected Cost Breakdown" width="100%" /></a>
-      <br /><sub><b>Expected Cost (EC) Breakdown</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/agents-drawer-en.png"><img src="docs/images/agents-drawer-en.png" alt="Role-First Agent Registration Drawer" width="100%" /></a>
-      <br /><sub><b>Role-First Agent Drawer</b></sub>
-    </td>
-  </tr>
-</table>
+### 4×5 Dispatch Ladder (`100 × p_safe`)
 
-> **Environment & branding note:** Screenshots come from daily dogfooding with Google Antigravity as the main orchestrator, so the top-left brand displays `agy-yfleet`. It adapts automatically to your host: `pi-yfleet` under Pi, `<host>-yfleet` via `FLEET_HOST`, or `YieldFleet` in standalone CLI mode.
+<a href="docs/images/ladder-desktop-en.png"><img src="docs/images/ladder-desktop-en.png" alt="4x5 L1-L4 Dispatch Ladder Grid" width="100%" /></a>
+
+### Expected Cost (EC) Breakdown
+
+<a href="docs/images/ec-breakdown-en.png"><img src="docs/images/ec-breakdown-en.png" alt="5-Component Expected Cost Breakdown" width="100%" /></a>
+
+### Pareto Frontier (Speed × Quality)
+
+<a href="docs/images/pareto-en.png"><img src="docs/images/pareto-en.png" alt="Role x Specialty Pareto Frontier" width="100%" /></a>
+
+### Live Runs & Dynamic Timeouts
+
+<a href="docs/images/runs-en.png"><img src="docs/images/runs-en.png" alt="Live Worker Runs and Dynamic Timeouts" width="100%" /></a>
+
+### Multi-Agent Combos Flow
+
+<a href="docs/images/combos-en.png"><img src="docs/images/combos-en.png" alt="Multi-Agent Combos Flow" width="100%" /></a>
+
+### Time Windows & English Gate
+
+<a href="docs/images/guardrails-en.png"><img src="docs/images/guardrails-en.png" alt="Scheduled Time Windows and English Gate" width="100%" /></a>
+
+### Role-First Agent Drawer
+
+<p align="center">
+  <a href="docs/images/agents-drawer-en.png"><img src="docs/images/agents-drawer-en.png" alt="Role-First Agent Registration Drawer" width="50%" /></a>
+</p>
+
+### Mobile Views (LAN / `TUN`, `390px`)
+
+<p align="center">
+  <a href="docs/images/mobile-budget-en.png"><img src="docs/images/mobile-budget-en.png" alt="Mobile Quota View" width="44%" /></a>
+  &nbsp;&nbsp;
+  <a href="docs/images/ladder-mobile-en.png"><img src="docs/images/ladder-mobile-en.png" alt="Mobile Dispatch Ladder Bands" width="44%" /></a>
+</p>
+
+> **Environment & branding note:** Screenshots combine sanitized live-panel captures from daily dogfooding with Google Antigravity (`agy-yfleet` header, adapting automatically to `pi-yfleet`, `<host>-yfleet`, or `YieldFleet`) and static-JSON demo views (`Live Runs`, `Pareto Frontier`, `Combos Flow`, `Bayesian Replay`) so no private session IDs, usernames, or paths are shown.
 
 ## How It Compares
 

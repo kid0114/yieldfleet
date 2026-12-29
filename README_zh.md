@@ -123,52 +123,45 @@ yf budget --brief
 
 完整 16 组中英文双语截图与指标文档请查看 [**文档与截图总索引（`docs/README.md`）**](docs/README.md)。
 
-<table>
-  <tr>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/ladder-desktop-zh.png"><img src="docs/images/ladder-desktop-zh.png" alt="4×5 L1–L4 阶梯网格" width="100%" /></a>
-      <br /><sub><b>4×5 阶梯网格（<code>100 × p_safe</code>）</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/ladder-mobile-zh.png"><img src="docs/images/ladder-mobile-zh.png" alt="手机端阶梯网格" width="100%" /></a>
-      <br /><sub><b>手机端阶梯网格（<code>390px</code>）</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/pareto-zh.png"><img src="docs/images/pareto-zh.png" alt="角色 × 专长帕累托前沿" width="100%" /></a>
-      <br /><sub><b>帕累托前沿（速度 × 质量）</b></sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/runs-zh.png"><img src="docs/images/runs-zh.png" alt="实时运行与动态超时" width="100%" /></a>
-      <br /><sub><b>实时运行与动态超时</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/combos-zh.png"><img src="docs/images/combos-zh.png" alt="多智能体组合流向图" width="100%" /></a>
-      <br /><sub><b>多智能体组合流向图</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/mobile-budget-zh.png"><img src="docs/images/mobile-budget-zh.png" alt="手机端配额视图" width="100%" /></a>
-      <br /><sub><b>手机端配额视图（LAN / TUN）</b></sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/guardrails-zh.png"><img src="docs/images/guardrails-zh.png" alt="定时时间窗与英文门控" width="100%" /></a>
-      <br /><sub><b>定时时间窗与英文门控</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/ec-breakdown-zh.png"><img src="docs/images/ec-breakdown-zh.png" alt="五分量期望成本拆解" width="100%" /></a>
-      <br /><sub><b>期望成本（EC）拆解</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/agents-drawer-zh.png"><img src="docs/images/agents-drawer-zh.png" alt="角色化代理登记抽屉" width="100%" /></a>
-      <br /><sub><b>角色化代理登记抽屉</b></sub>
-    </td>
-  </tr>
-</table>
+### 4×5 阶梯网格（`100 × p_safe`）
 
-> **运行环境与品牌说明：** 截图来自以 Google Antigravity 为主编排器的日常环境，因此左上角显示 `agy-yfleet`。面板会自动适配你的宿主：Pi 下为 `pi-yfleet`，设置 `FLEET_HOST` 时为 `<host>-yfleet`，独立 CLI 模式下为 `YieldFleet`。
+<a href="docs/images/ladder-desktop-zh.png"><img src="docs/images/ladder-desktop-zh.png" alt="4×5 L1–L4 阶梯网格" width="100%" /></a>
+
+### 期望成本（EC）拆解
+
+<a href="docs/images/ec-breakdown-zh.png"><img src="docs/images/ec-breakdown-zh.png" alt="五分量期望成本拆解" width="100%" /></a>
+
+### 帕累托前沿（速度 × 质量）
+
+<a href="docs/images/pareto-zh.png"><img src="docs/images/pareto-zh.png" alt="角色 × 专长帕累托前沿" width="100%" /></a>
+
+### 实时运行与动态超时
+
+<a href="docs/images/runs-zh.png"><img src="docs/images/runs-zh.png" alt="实时运行与动态超时" width="100%" /></a>
+
+### 多智能体组合流向图
+
+<a href="docs/images/combos-zh.png"><img src="docs/images/combos-zh.png" alt="多智能体组合流向图" width="100%" /></a>
+
+### 定时时间窗与英文门控
+
+<a href="docs/images/guardrails-zh.png"><img src="docs/images/guardrails-zh.png" alt="定时时间窗与英文门控" width="100%" /></a>
+
+### 角色化代理登记抽屉
+
+<p align="center">
+  <a href="docs/images/agents-drawer-zh.png"><img src="docs/images/agents-drawer-zh.png" alt="角色化代理登记抽屉" width="50%" /></a>
+</p>
+
+### 手机端视图（LAN / `TUN`，`390px`）
+
+<p align="center">
+  <a href="docs/images/mobile-budget-zh.png"><img src="docs/images/mobile-budget-zh.png" alt="手机端配额视图" width="44%" /></a>
+  &nbsp;&nbsp;
+  <a href="docs/images/ladder-mobile-zh.png"><img src="docs/images/ladder-mobile-zh.png" alt="手机端阶梯网格" width="44%" /></a>
+</p>
+
+> **运行环境与品牌说明：** 截图由脱敏后的日常实机面板（以 Google Antigravity 为主编排器，左上角显示 `agy-yfleet`，随宿主自动切换为 `pi-yfleet` / `<host>-yfleet` / `YieldFleet`）与静态演示数据视图（实时运行、帕累托前沿、组合流向图、贝叶斯回放）组成，确保不泄露任何真实会话 ID、用户名或本机路径。
 
 ## 与相关工具对比
 
