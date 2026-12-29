@@ -41,6 +41,18 @@ _QUOTA_ERROR_RE = re.compile(
 
 _QUOTA_EXCLUDED_EXIT_CODES = frozenset({124, 130, 137, 143})
 
+_AUTH_ERROR_RE = re.compile(
+    r"(?:\b401\b|\bunauthorized\b|invalid[ _-]+api[ _-]+key|authentication[ _-]+failed|"
+    r"not[ _-]+logged[ _-]+in|login[ _-]+required|invalid[ _-]+credentials|expired[ _-]+token)",
+    re.IGNORECASE,
+)
+_NETWORK_ERROR_RE = re.compile(
+    r"(?:\beconnrefused\b|\beconnreset\b|\betimedout\b|\benotfound\b|\beai_again\b|"
+    r"connection[ _-]+refused|connection[ _-]+reset|dns[ _-]+lookup|network[ _-]+error|"
+    r"socket[ _-]+hang[ _-]+up|tls[ _-]+handshake|fetch[ _-]+failed)",
+    re.IGNORECASE,
+)
+
 
 def _normalize_exit_rc(rc):
     try:
@@ -1070,6 +1082,10 @@ class Telemetry:
             exit_class = 'killed'
         elif rc and rc not in _QUOTA_EXCLUDED_EXIT_CODES and _QUOTA_ERROR_RE.search(parser.error_detail or ''):
             exit_class = 'quota'
+        elif rc and rc != 127 and rc not in _QUOTA_EXCLUDED_EXIT_CODES and _AUTH_ERROR_RE.search(parser.error_detail or ''):
+            exit_class = 'auth_error'
+        elif rc and rc != 127 and rc not in _QUOTA_EXCLUDED_EXIT_CODES and _NETWORK_ERROR_RE.search(parser.error_detail or ''):
+            exit_class = 'network'
         else:
             exit_class = 'ok' if rc == 0 else 'error'
         obs = ADAPTER_OBSERVABILITY.get(self.kind, 'opaque')
@@ -2621,8 +2637,14 @@ def run_streamed(
             if rc and rc != 142 and rc not in _QUOTA_EXCLUDED_EXIT_CODES and summary['exit_class'] != 'killed':
                 try:
                     with open(err_path, encoding='utf-8', errors='replace') as ef:
-                        if _QUOTA_ERROR_RE.search(ef.read()):
-                            summary['exit_class'] = 'quota'
+                        error_text = ef.read()
+                    if _QUOTA_ERROR_RE.search(error_text):
+                        summary['exit_class'] = 'quota'
+                    elif rc != 127 and summary['exit_class'] == 'error':
+                        if _AUTH_ERROR_RE.search(error_text):
+                            summary['exit_class'] = 'auth_error'
+                        elif _NETWORK_ERROR_RE.search(error_text):
+                            summary['exit_class'] = 'network'
                 except Exception:
                     pass
             summary['run_id'] = run_id
@@ -3849,6 +3871,40 @@ def run_self_tests(quick: bool = False, pattern: str = "") -> int:
             "claude 5-hour limit in stderr sets summary exit_class=quota",
             _rc == 1 and _summ.get("exit_class") == "quota",
         ))
+
+    # P1-E04: auth/network failures are distinct, while quota and terminal signals retain precedence.
+    for _label, _detail, _expected in (
+            ('auth', 'HTTP 401: invalid api key', 'auth_error'),
+            ('network', 'fetch failed: ECONNRESET during TLS handshake', 'network'),
+            ('quota precedence', '401 unauthorized; quota exceeded', 'quota')):
+        _ep = StreamParser('claude', time.monotonic(), cap)
+        _ep.error_detail = _detail
+        _et = Telemetry('claude', time.monotonic())
+        tests.append((f'P1-E04 {_label} error_detail classifies as {_expected}',
+                      _et.summary(1, _ep)['exit_class'] == _expected))
+    _ep_terminal = StreamParser('claude', time.monotonic(), cap)
+    _ep_terminal.error_detail = '401 unauthorized; connection refused'
+    _et_terminal = Telemetry('claude', time.monotonic())
+    tests.append(('P1-E04 timeout/killed/spawn exits are not relabelled auth or network',
+                  _et_terminal.summary(142, _ep_terminal)['exit_class'].startswith('timeout_')
+                  and _et_terminal.summary(137, _ep_terminal)['exit_class'] == 'killed'
+                  and _et_terminal.summary(127, _ep_terminal)['exit_class'] == 'error'))
+    for _label, _message, _expected in (
+            ('auth', 'authentication failed: login required', 'auth_error'),
+            ('network', 'dns lookup failed: ENOTFOUND api.example', 'network'),
+            ('quota precedence', '401 unauthorized; rate limit exceeded', 'quota')):
+        with tempfile.TemporaryDirectory() as _error_td:
+            _eo = os.path.join(_error_td, 'o.txt')
+            _ee = os.path.join(_error_td, 'e.txt')
+            _es = os.path.join(_error_td, 's.json')
+            _erc = run_streamed(
+                'claude',
+                [sys.executable, '-c',
+                 f'import sys; sys.stderr.write({_message!r} + "\\n"); sys.exit(1)'],
+                _eo, _ee, timeout=5, heartbeat_sec=0, summary_out=_es)
+            _esum = json.load(open(_es)) if os.path.isfile(_es) else {}
+            tests.append((f'P1-E04 {_label} stderr post-check classifies as {_expected}',
+                          _erc == 1 and _esum.get('exit_class') == _expected))
 
     # Tightened quota detection: killed/timeout exits and benign prose are not quota
     _pq2 = StreamParser("claude", time.monotonic(), cap)

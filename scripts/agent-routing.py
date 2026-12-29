@@ -1309,10 +1309,27 @@ def _survival(model, seconds):
     return (model['b'] / (model['b'] + max(0.0, seconds))) ** model['a']
 
 
-def _runtime_budget(candidate, role, override, cfg=None):
+def _derive_execution_timeout(model, recommended_timeout_s, complexity_tier=''):
+    """Return the canonical (check-in, hard timeout) used by scoring and execution."""
+    checkin = (min(300, max(60, int(math.ceil(recommended_timeout_s))))
+               if _number(recommended_timeout_s) and recommended_timeout_s > 0 else 90)
+    hard = max(checkin * 2, 180)
+    model = model or {}
+    if (_number(model.get('a')) and model['a'] > 0
+            and _number(model.get('b')) and model['b'] > 0):
+        hard = max(hard, int(math.ceil(_tail_quantile(model, HARD_TIMEOUT_TAIL))))
+    hard = min(1800, max(600, hard)) if complexity_tier == 'L4' else min(1200, hard)
+    return checkin, hard
+
+
+def _runtime_budget(candidate, role, override, cfg=None, complexity_tier=''):
     model = candidate['duration_model']
     deadline = override.get('deadline_s') or (cfg or ROLES[role])['deadline_s']
-    budget = override.get('timeout_s') or candidate['recommended_timeout_s']
+    if override.get('timeout_s') is not None:
+        budget = override['timeout_s']
+    else:
+        _, budget = _derive_execution_timeout(
+            model, candidate['recommended_timeout_s'], complexity_tier)
     a, b = model['a'], model['b']
     occupied = (b / (a - 1)) * (1.0 - (b / (b + budget)) ** (a - 1))
     risk_budget = _survival(model, budget)
@@ -2689,13 +2706,18 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
     if timeout_budget_s is not None:
         if not _finite_number(timeout_budget_s) or timeout_budget_s <= 0:
             raise ValueError('timeout_budget_s must be positive and finite')
+    if role_overrides is not None:
+        # Persisted policy keeps the 10..3600 contract. Only caller-supplied
+        # overrides are validated here; the positive per-request CLI budget is
+        # merged below so values such as 5 seconds remain legal.
+        _validate_patch({'role_overrides': role_overrides}, context=policy)
+    if timeout_budget_s is not None:
         targets = only_roles if only_roles is not None else role_table(policy)
         role_overrides = copy.deepcopy(role_overrides or {})
         for target in targets:
             role_overrides.setdefault(target, {})['timeout_s'] = timeout_budget_s
     if role_overrides is not None:
         request_patch = {'role_overrides': role_overrides}
-        _validate_patch(request_patch, context=policy)
         policy = _normalize_overrides(_merge(policy, request_patch))
     roles_cfg = role_table(policy)
     if only_roles is not None:
@@ -3002,6 +3024,8 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
         gate_tier = cfg['min_tier'] if min_tier is None else max(cfg['min_tier'], min_tier)
         inherit = cfg.get('inherit_from')
         selected_specialty = override.get('specialty')
+        execution_tier = tier_filter or fleet_metrics.derive_complexity_tier(
+            cfg, role=role, specialty=selected_specialty or '')
         specialty_requires = catalog.get(selected_specialty, {}).get('requires', [])
         candidates, gated = [], []
         for pair_id, (aid, thinking) in pairs.items():
@@ -3095,7 +3119,7 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
                     and evidence['n'] >= EARNED_AUTHORITY_MIN_N and evidence['local_rated_count'] >= EARNED_AUTHORITY_MIN_RATED_N
                     and evidence['p_clean'] >= EARNED_AUTHORITY_MIN_P_CLEAN and not evidence['degraded']):
                 candidate.update(authority_match=True, authority_source='earned')
-            _runtime_budget(candidate, role, override, cfg)
+            _runtime_budget(candidate, role, override, cfg, complexity_tier=execution_tier)
             if overlay['pool_state'] == 'COOLDOWN' or tw['blocked']:
                 reasons = []
                 if tw['blocked']:
@@ -3662,7 +3686,7 @@ def build_dispatch_ladder(budget_mod, reg_mod, *, policy=None, simulate_no_burn=
     return out
 
 
-def pick_quota_fallback(budget_mod, reg_mod, *, failed_agent="", failed_pool="", mode="read-only", role="", specialty=None, conv_id=None, allow_unverified_readonly=False, now=None, stateful=False, exclude_pools=None, failed_pools=None, exclude_pool=None, complexity_tier=''):
+def pick_quota_fallback(budget_mod, reg_mod, *, failed_agent="", failed_pool="", mode="read-only", role="", specialty=None, conv_id=None, allow_unverified_readonly=False, now=None, stateful=False, exclude_pools=None, failed_pools=None, exclude_pool=None, complexity_tier='', simulate_no_burn=False):
     """Pick a healthy fallback agent after a quota/5h hit on any pool.
 
     Excludes the failed pool/agent and cooled pools, enforces verified
@@ -3701,6 +3725,7 @@ def pick_quota_fallback(budget_mod, reg_mod, *, failed_agent="", failed_pool="",
             raise ValueError(f'unknown specialty: {specialty}')
         result = evaluate_routing(
             budget_mod, reg_mod, conv_id=conv_id, now=cur, only_roles=[effective_role],
+            simulate_no_burn=simulate_no_burn,
             role_overrides={effective_role: {'specialty': specialty}} if specialty else None,
             **({'complexity_tier': tier_arg} if tier_arg else {}))
     except Exception as exc:
@@ -3831,6 +3856,10 @@ def pick_quota_fallback(budget_mod, reg_mod, *, failed_agent="", failed_pool="",
         "focus_relaxed": bool(focus_relaxed),
         **({"complexity_tier": tier_arg, "min_tier": tier_gate, "tier": chosen.get("tier")} if tier_arg else {}),
     }
+
+
+# Canonical fallback name used by callers; retain pick_quota_fallback for compatibility.
+select_fallback = pick_quota_fallback
 
 
 EXPLORE_MAX_EC_DELTA = 0.15
@@ -3981,13 +4010,8 @@ def plan_for_role(budget_mod, reg_mod, role, *, specialty=None, simulate_no_burn
     if selected['specialty_fallback']:
         reasons.append('specialty_authority_unavailable')
     recommended = winner.get('recommended_timeout_s')
-    checkin = min(300, max(60, int(math.ceil(recommended)))) if _number(recommended) and recommended > 0 else 90
-    hard_timeout = max(checkin * 2, 180)
-    model = winner.get('duration_model') or {}
-    if (_number(model.get('a')) and model['a'] > 0
-            and _number(model.get('b')) and model['b'] > 0):
-        hard_timeout = max(hard_timeout, int(math.ceil(_tail_quantile(model, HARD_TIMEOUT_TAIL))))
-    hard_timeout = min(1800, max(600, hard_timeout)) if complexity_tier == 'L4' else min(1200, hard_timeout)
+    checkin, hard_timeout = _derive_execution_timeout(
+        winner.get('duration_model') or {}, recommended, complexity_tier)
     if timeout_budget_s is not None:
         hard_timeout = int(timeout_budget_s)
     command = None
@@ -4010,7 +4034,7 @@ def plan_for_role(budget_mod, reg_mod, role, *, specialty=None, simulate_no_burn
     explore = None
     result = dict(ok=True, role=role, specialty=selected['selected_specialty'], mode=selected['mode'],
                   decision=selected['decision'], snapshot_id=selected['snapshot_id'],
-                  policy_version=POLICY_VERSION,
+                  policy_version=POLICY_VERSION, policy_mode=policy['mode'], winner=winner,
                   complexity_tier=complexity_tier, status='ready' if ready else 'blocked', executor=executor,
                   agent_id=winner.get('agent_id'), thinking=winner.get('thinking'), pool=winner.get('pool'),
                   inspector=inspector, inspection_required=required,
@@ -4283,6 +4307,27 @@ def run_self_tests():
               and all(c['effective_timeout_s'] == 37 and c['risk_budget'] == 37
                       and math.isclose(c['timeout_risk_at_budget'], _survival(c['duration_model'], 37))
                       for c in timeout_plan['decision']['eligible_candidates']))
+        short_timeout_plan = plan_for_role(budget, reg, 'project-coding', now=now, timeout_budget_s=5)
+        default_timeout_plan = plan_for_role(budget, reg, 'project-coding', now=now)
+        default_scored_winner = next(
+            c for c in default_timeout_plan['decision']['eligible_candidates']
+            if c['pair_id'] == default_timeout_plan['executor'])
+        check('P1 Timeout: positive sub-10s CLI budgets bypass only the persisted-policy floor',
+              short_timeout_plan['ok'] and short_timeout_plan['hard_timeout_s'] == 5
+              and all(c['effective_timeout_s'] == 5 and c['risk_budget'] == 5
+                      for c in short_timeout_plan['decision']['eligible_candidates']))
+        check('P1 Timeout: default scoring risk budget is exactly the plan execution hard timeout',
+              default_scored_winner['effective_timeout_s'] == default_timeout_plan['hard_timeout_s']
+              and default_scored_winner['risk_budget'] == default_timeout_plan['hard_timeout_s']
+              and math.isclose(default_scored_winner['timeout_risk_at_budget'],
+                               _survival(default_scored_winner['duration_model'],
+                                         default_timeout_plan['hard_timeout_s'])))
+        try:
+            _validate_patch({'role_overrides': {'scout': {'timeout_s': 5}}})
+            persisted_short_rejected = False
+        except ValueError:
+            persisted_short_rejected = True
+        check('P1 Timeout: persisted policy still rejects timeout_s below ten seconds', persisted_short_rejected)
         estimate_candidate = dict(billing_mode='subscription', weekly_eff_rem_pct=80, qw=2.0)
         check('L4 P0-4: measured subscription forecasts are conservative, bounded and absent for unknown/API pools',
               estimate_window_usage(estimate_candidate) == {'wk_pct': 1.0, 'h5_pct': 4.0}
@@ -4293,11 +4338,15 @@ def run_self_tests():
         fallback_snapshot = copy.deepcopy(r11_eval)
         fallback_role = fallback_snapshot['roles']['project-coding']
         fallback_role['decision']['ordered_candidates'] = []
-        with patch(__name__ + '.evaluate_routing', return_value=fallback_snapshot):
+        with patch(__name__ + '.evaluate_routing', return_value=fallback_snapshot) as fallback_eval:
             excluded_fallback = pick_quota_fallback(
-                budget, reg, failed_pool='not-a-pool', mode='write', role='project-coding', now=now)
+                budget, reg, failed_pool='not-a-pool', mode='write', role='project-coding', now=now,
+                simulate_no_burn=True)
         check('L4 Fallback: hard-eligible raw candidates cannot resurrect an empty quality-qualified Decision',
               fallback_role['candidates'] and not excluded_fallback['ok'])
+        check('P1 NoBurn: select_fallback forwards simulate_no_burn into evaluate_routing',
+              select_fallback is pick_quota_fallback
+              and fallback_eval.call_args.kwargs.get('simulate_no_burn') is True)
 
         # A2: execution success is evidence without pretending to rate artifacts.
         def quality(ok_count, fail_count=0, label=None, *, auto_fail=False):
@@ -7125,7 +7174,7 @@ def run_self_tests():
         before_plan = tree_fingerprint()
         plans = {rid: plan_for_role(budget, reg, rid, now=now) for rid in ROLES}
         plan_keys = {'ok', 'role', 'specialty', 'mode', 'complexity_tier', 'status', 'executor', 'agent_id', 'thinking', 'pool',
-                     'decision', 'snapshot_id', 'policy_version', 'inspector', 'inspection_required',
+                     'decision', 'snapshot_id', 'policy_version', 'policy_mode', 'winner', 'inspector', 'inspection_required',
                      'focus_exemption_needed', 'recommended_checkin_s', 'hard_timeout_s', 'suggested_cmd',
                      'reasons', 'explore_candidate', 'estimated_window_usage'}
         check('plan_for_role projects every built-in role into the strict finite JSON execution contract',
@@ -8851,6 +8900,16 @@ def run_self_tests():
                       _fb_cli_rc == 0 and _fb_seen[:2] == ['L4', 'L4']
                       and _fb_cli['ok'] and _fb_pc_tier(_fb_cli['agent_id']) == 4 and _fb_cli['tier'] == 4
                       and _fb_cli_none_rc == 3 and _fb_cli_bad == 2)
+                _fb_no_burn_seen = []
+                def _fb_no_burn_spy(_b, _r, **kw):
+                    _fb_no_burn_seen.append(kw.get('simulate_no_burn'))
+                    return {'ok': False, 'reason': 'fixture', 'focus_relaxed': False}
+                with patch(__name__ + '.pick_quota_fallback', side_effect=_fb_no_burn_spy), \
+                        _fb_out(_fb_io.StringIO()), patch.object(
+                            sys, 'argv', ['agent-routing.py', 'fallback', '--no-burn', '--json']):
+                    _fb_no_burn_rc = main()
+                check('P1 NoBurn: fallback CLI forwards --no-burn into evaluate_routing simulation',
+                      _fb_no_burn_rc == 3 and _fb_no_burn_seen == [True])
             finally:
                 if _fb_cfg_before is None:
                     if os.path.exists(_fb_cfg_path):
@@ -8996,9 +9055,13 @@ def run_self_tests():
                       for a in lad['agents']))
             raw_l2 = evaluate_routing(l_budget, reg, policy=l_base_pol, complexity_tier='L2', now=now)
             raw_l2_pairs = {c['pair_id']: c for c in raw_l2['roles']['project-coding']['candidates']}
-            check('ladder: cell reliability is exactly 100 * p_rank with separate run and rating counts',
+            check('ladder: cell reliability uses the standard class budget with separate run and rating counts',
                   bool(lad['grid']['L2']['project-coding']['reliability'])
-                  and all(row['reliability_score'] == round(100.0 * raw_l2_pairs[row['pair_id']]['p_rank'], 1)
+                  and all(row['reliability_score'] == round(
+                              100.0 * (1.0 - _survival(
+                                  raw_l2_pairs[row['pair_id']]['duration_model'],
+                                  raw_l2_pairs[row['pair_id']]['recommended_timeout_s']))
+                              * raw_l2_pairs[row['pair_id']].get('p_lower', raw_l2_pairs[row['pair_id']]['p_clean']), 1)
                           and row['local_run_count'] == raw_l2_pairs[row['pair_id']]['local_run_count']
                           and row['local_rated_count'] == raw_l2_pairs[row['pair_id']]['local_rated_count']
                           for row in lad['grid']['L2']['project-coding']['reliability']))
@@ -9457,6 +9520,7 @@ def main():
     fb.add_argument('--conv-id', default=None)
     fb.add_argument('--allow-unverified-readonly', action='store_true')
     fb.add_argument('--stateful', action='store_true')
+    fb.add_argument('--no-burn', action='store_true')
     fb.add_argument('--exclude-pool', action='append', default=[])
     fb.add_argument('--complexity-tier', choices=fleet_metrics.COMPLEXITY_TIERS, default='')
     fb.add_argument('--json', action='store_true')
@@ -9532,7 +9596,7 @@ def main():
             conv_id=args.conv_id or args.root_conv_id or os.environ.get('ANTIGRAVITY_CONVERSATION_ID') or None,
             allow_unverified_readonly=bool(args.allow_unverified_readonly),
             stateful=bool(args.stateful), exclude_pools=list(args.exclude_pool or []),
-            complexity_tier=args.complexity_tier or '')
+            complexity_tier=args.complexity_tier or '', simulate_no_burn=bool(args.no_burn))
         print(json.dumps(result, allow_nan=False))
         return 0 if result.get('ok') else 3
     if args.cmd == 'plan':

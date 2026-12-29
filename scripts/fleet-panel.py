@@ -5655,7 +5655,9 @@ def run_self_tests() -> int:
                                       and all(isinstance(c['specialty_authorities'], list) and not c['authority_match']
                                               and c['duration_model']['kind'] == 'gamma_exponential'
                                               and c['effective_deadline_s'] == role['deadline_s']
-                                              and c['effective_timeout_s'] == c['recommended_timeout_s']
+                                              and c['effective_timeout_s'] == srv.routing_mod._derive_execution_timeout(
+                                                  c['duration_model'], c['recommended_timeout_s'],
+                                                  role.get('complexity_tier') or '')[1]
                                               and 0 < c['timeout_risk_at_budget'] < 1
                                               and 0 < c['expected_occupied_s'] < c['est_dur_s']
                                               and 'timeout' in c['ec'] and 'timeout' in c['loss']

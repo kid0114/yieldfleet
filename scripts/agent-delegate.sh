@@ -99,6 +99,8 @@ ORCHESTRATOR_MODEL="${AGY_ORCHESTRATOR_MODEL:-${ANTIGRAVITY_MODEL:-}}"
 ORCHESTRATOR_THINKING="${AGY_ORCHESTRATOR_THINKING:-}"
 PARENT_CONV_ID="${ANTIGRAVITY_CONVERSATION_ID:-}"
 NO_BUDGET_REFRESH=0
+NO_BURN=0
+[[ "${AGY_NO_BURN:-0}" == "1" || "${AGY_NO_BURN:-}" == "true" ]] && NO_BURN=1
 
 set_preset() {
   local p="$1"
@@ -196,6 +198,7 @@ while [[ $# -gt 0 ]]; do
     --allow-cjk) ALLOW_CJK=1; shift;;
     --no-fallback) NO_FALLBACK=1; shift;;
     --no-budget-refresh) NO_BUDGET_REFRESH=1; shift;;
+    --no-burn) NO_BURN=1; shift;;
     -h|--help) usage; exit 0;;
     --) shift; PROMPT="$*"; break;;
     -*)
@@ -1075,6 +1078,28 @@ sys.exit(0 if pat.search(text) else 1)
 PY
 }
 
+classify_infra_stderr() {
+  local err_file="$1" rc="$2"
+  [[ $rc -eq 0 || $rc -eq 142 || $rc -eq 127 || $rc -eq 2 || $rc -eq 124 || $rc -eq 130 || $rc -eq 137 || $rc -eq 143 ]] && return 0
+  [[ -s "$err_file" ]] || return 0
+  "$PYTHON_BIN" - "$err_file" <<'PY' 2>/dev/null || true
+import re, sys
+text = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read()
+auth_re = re.compile(
+    r"(?:status(?:\s*code)?\s*[:=]?\s*401|\bhttp\s*401\b|\bunauthorized\b|invalid[ _-]?api[ _-]?key|authentication\s+failed|not\s+logged\s+in|login\s+required|invalid\s+credentials|expired\s+token)",
+    re.IGNORECASE,
+)
+net_re = re.compile(
+    r"(?:\beconnrefused\b|\beconnreset\b|\betimedout\b|\benotfound\b|\beai_again\b|connection\s+refused|connection\s+reset|dns\s+lookup|network\s+error|socket\s+hang\s+up|tls\s+handshake|fetch\s+failed)",
+    re.IGNORECASE,
+)
+if auth_re.search(text):
+    print("auth_error")
+elif net_re.search(text):
+    print("network")
+PY
+}
+
 # Resolve binaries (env overrides allow deterministic stub testing)
 resolve_bin() {
   local env_val="$1" cmd_name="$2" fallback="$3"
@@ -1780,6 +1805,7 @@ if [[ $RC -ne 0 ]] && is_quota_stderr "$ERR_BUF" "$RC"; then
     # fallback is unconditionally verified-only inside agent-routing.py).
     [[ -n "$SPECIALTY" ]] && FB_ARGS+=(--specialty "$SPECIALTY")
     [[ -n "$STATE_DIR" ]] && FB_ARGS+=(--stateful)
+    [[ $NO_BURN -eq 1 ]] && FB_ARGS+=(--no-burn)
     if [[ -n "${COMPLEXITY_TIER:-}" && ( -n "${USER_COMPLEXITY_TIER:-}" || "${COMPLEXITY_SOURCE:-}" == "derived_owns" || "${COMPLEXITY_SOURCE:-}" == "derived_damage" || "${COMPLEXITY_SOURCE:-}" == "retry_inherited" || "${COMPLEXITY_SOURCE:-}" == "workflow_inherited" ) ]]; then
       FB_ARGS+=(--complexity-tier "$COMPLEXITY_TIER")
     fi
@@ -1891,6 +1917,27 @@ print("FB_REASON=" + shlex.quote(str(d.get("reason") or "")))
     write_delegate_result "75" "0"
     exit 75
   fi
+  # Acquire atomic shared-pool admission for the failover pool BEFORE committing
+  # the replacement identity or spawning it (P0-2 / P1-failover-reject).
+  if [[ -n "$DELEGATE_OWNED_RESERVATION_ID" && -f "$SCRIPT_DIR/agent-runtime.py" ]]; then
+    "$PYTHON_BIN" "$SCRIPT_DIR/agent-runtime.py" settle-pin --reservation-id "$DELEGATE_OWNED_RESERVATION_ID" >/dev/null 2>&1 || true
+    DELEGATE_OWNED_RESERVATION_ID=""
+  fi
+  if [[ -f "$SCRIPT_DIR/agent-runtime.py" ]]; then
+    _FB_ADMIT_ARGS=(admit-pin --agent "$REG_AGENT_ID" --owner-pid "$$" --timeout "${REG_TIMEOUT:-$TMO}" --quiet)
+    [[ -n "${ROLE:-}" ]] && _FB_ADMIT_ARGS+=(--role "$ROLE")
+    _FB_ADMIT_JSON="$("$PYTHON_BIN" "$SCRIPT_DIR/agent-runtime.py" "${_FB_ADMIT_ARGS[@]}")" || {
+      [[ -s "$ERR_BUF" ]] && cat "$ERR_BUF" >&2
+      echo "agent-delegate: HANDOFF_REQUIRED — failover candidate $REG_AGENT_ID ($REG_POOL) rejected by pool admission." >&2
+      [[ -n "$SUGGESTED_LINE" ]] && echo "agent-delegate: $SUGGESTED_LINE" >&2
+      [[ -n "$STATE_DIR" ]] && meta_write "$META_FILE" "$ORIG_DISPLAY" "$CANON_DIR" "$MODE" "${LAST_SID:-$SAVED_SID}" "${LAST_SFILE:-$SAVED_SFILE}" "$PRIOR_TURNS" "handoff_required" "$ORIG_AGENT_ID" "$ORIG_MODEL" "$ORIG_THINKING"
+      emit_run_id_banner "75" "1"
+      write_delegate_result "75" "0"
+      exit 75
+    }
+    DELEGATE_FAILOVER_RESERVATION_ID="$(printf '%s' "$_FB_ADMIT_JSON" | "$PYTHON_BIN" -c 'import json,sys; print(json.load(sys.stdin).get("reservation_id",""))' 2>/dev/null || true)"
+    unset _FB_ADMIT_ARGS _FB_ADMIT_JSON
+  fi
   SAVED_SID=""; SAVED_SFILE=""; LAST_SID=""; LAST_SFILE=""; ACTIVE_SID_TMP=""; ACTIVE_SESS_SUB=""; ACTIVE_BEFORE_SFILES=""
   AGENT_ID="$REG_AGENT_ID"; CMD_BIN="$REG_CMD_BIN"; ADAPTER="$REG_ADAPTER"; MODEL="$REG_MODEL"; THINKING="$REG_THINKING"; TMO="$REG_TIMEOUT"; WRITE="$REG_WRITE"; MODE="$REG_MODE"; POOL="$REG_POOL"; GATE_BACKEND="$REG_GATE_BACKEND"; DISPLAY_BACKEND="$REG_DISPLAY_BACKEND"; STREAM_PARSER="$REG_STREAM_PARSER"; SUPPORTS_SYS_PROMPT="$REG_SUPPORTS_SYS_PROMPT"; PROMPT_CLAUSE="$REG_PROMPT_CLAUSE"
   # The fallback adapter changes observability/child-timeout semantics: recompute the whole policy for it. A policy
@@ -1898,24 +1945,6 @@ print("FB_REASON=" + shlex.quote(str(d.get("reason") or "")))
   if ! resolve_timeout_vars; then
     echo "agent-delegate: WARNING timeout policy re-resolve failed for failover adapter '$ADAPTER'; using a hard ${TMO}s timeout" >&2
     set_hard_timeout_vars
-  fi
-  # Acquire atomic shared-pool admission for the failover pool BEFORE spawning it (P0-2),
-  # settling the failed primary pool reservation if owned by this process.
-  if [[ -n "$DELEGATE_OWNED_RESERVATION_ID" && -f "$SCRIPT_DIR/agent-runtime.py" ]]; then
-    "$PYTHON_BIN" "$SCRIPT_DIR/agent-runtime.py" settle-pin --reservation-id "$DELEGATE_OWNED_RESERVATION_ID" >/dev/null 2>&1 || true
-    DELEGATE_OWNED_RESERVATION_ID=""
-  fi
-  if [[ -f "$SCRIPT_DIR/agent-runtime.py" ]]; then
-    _FB_ADMIT_ARGS=(admit-pin --agent "$AGENT_ID" --owner-pid "$$" --timeout "$TMO" --quiet)
-    [[ -n "${ROLE:-}" ]] && _FB_ADMIT_ARGS+=(--role "$ROLE")
-    _FB_ADMIT_JSON="$("$PYTHON_BIN" "$SCRIPT_DIR/agent-runtime.py" "${_FB_ADMIT_ARGS[@]}")" || {
-      echo "agent-delegate: HANDOFF_REQUIRED — failover candidate $AGENT_ID ($POOL) rejected by pool admission." >&2
-      emit_run_id_banner "75" "1"
-      write_delegate_result "75" "1"
-      exit 75
-    }
-    DELEGATE_FAILOVER_RESERVATION_ID="$(printf '%s' "$_FB_ADMIT_JSON" | "$PYTHON_BIN" -c 'import json,sys; print(json.load(sys.stdin).get("reservation_id",""))' 2>/dev/null || true)"
-    unset _FB_ADMIT_ARGS _FB_ADMIT_JSON
   fi
   FAILED_OVER=1
   BILLING_MODE=""; [[ "$ADAPTER" == "muse" && -n "${META_API_KEY:-}" ]] && BILLING_MODE="api_key"
@@ -1941,6 +1970,7 @@ print("FB_REASON=" + shlex.quote(str(d.get("reason") or "")))
       _FB2_ARGS=(fallback --failed-agent "$AGENT_ID" --failed-pool "$ORIG_POOL,$POOL" --mode "$MODE" --role "${ROLE:-}" --conv-id="${ANTIGRAVITY_CONVERSATION_ID:-}" --json)
       [[ -n "$SPECIALTY" ]] && _FB2_ARGS+=(--specialty "$SPECIALTY")
       [[ -n "$STATE_DIR" ]] && _FB2_ARGS+=(--stateful)
+      [[ $NO_BURN -eq 1 ]] && _FB2_ARGS+=(--no-burn)
       _FB2_JSON="$("$PYTHON_BIN" "$ROUTING_PY" "${_FB2_ARGS[@]}" 2>/dev/null || true)"
       if [[ -n "$_FB2_JSON" ]]; then
         _FB2_LINE="$(printf '%s' "$_FB2_JSON" | "$PYTHON_BIN" -c '
@@ -2014,7 +2044,11 @@ else
   fi
 fi
 
-record_budget_ledger "$RC" "$QUOTA_HIT"
+FINAL_EXIT_CLASS=""
+if [[ $RC -ne 0 && $QUOTA_HIT -eq 0 ]]; then
+  FINAL_EXIT_CLASS="$(classify_infra_stderr "$ERR_BUF" "$RC")"
+fi
+record_budget_ledger "$RC" "$QUOTA_HIT" "$FINAL_EXIT_CLASS"
 emit_run_id_banner "$RC" "$QUOTA_HIT"
 write_delegate_result "$RC" "$FAILED_OVER"
 exit "$RC"

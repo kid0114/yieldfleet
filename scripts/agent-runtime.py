@@ -9,6 +9,7 @@ Responsibilities:
 """
 
 import argparse
+import copy
 import fcntl
 import hashlib
 import importlib.util
@@ -1121,20 +1122,72 @@ def _record_sticky_result(sticky: Dict[str, Any], workspace: str, role: str, mod
 RESERVATION_HEARTBEAT_SEC = 60.0
 
 
-def _resolve_pin(reg_mod, registry, spec, *, model_override=None):
+def _resolve_gpt_primary(session_dir: Optional[str] = None) -> str:
+    """Resolve dynamic GPT pins exactly like agent-delegate.sh, with legacy env fallbacks."""
+    fallback = (os.environ.get("AGENT_DELEGATE_GPT_PRIMARY")
+                or os.environ.get("AGY_GPT_PRIMARY") or "pi")
+    meta = _read_session_pin(session_dir)
+    pinned = str((meta or {}).get("backend") or "").strip().lower()
+    if pinned in ("pi", "omp"):
+        return pinned
+    conv_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or None
+    try:
+        gate = _load_sibling("fleet-gate.py", "rt_pin_gate")
+        cfg = gate.load_config()
+        resolver = getattr(gate, "resolve_gpt_primary", None)
+        active_rule = getattr(gate, "active_gate_rule", None)
+        if callable(resolver):
+            resolved = str(resolver(cfg, conv_id=conv_id) or "").strip().lower()
+            if resolved in ("pi", "omp"):
+                return resolved
+            return fallback
+        if callable(active_rule):
+            # Older fleet-gate exposes resolve_gpt_backend rather than the primary
+            # helper. Apply its rule exactly, while retaining the legacy AGY_* default.
+            rule = active_rule(cfg, conv_id=conv_id)
+            if rule:
+                agents = rule.get("agents") or []
+                if rule.get("mode") == "exclude":
+                    if "pi" in agents and "omp" not in agents:
+                        return "omp"
+                    if "omp" in agents and "pi" not in agents:
+                        return "pi"
+                else:
+                    if "omp" in agents and "pi" not in agents:
+                        return "omp"
+                    if "pi" in agents and "omp" not in agents:
+                        return "pi"
+            return fallback
+        proc = subprocess.run(
+            [sys.executable, os.path.join(SCRIPT_DIR, "fleet-gate.py"), "--resolve-gpt",
+             "--conv-id", conv_id or ""],
+            capture_output=True, text=True, timeout=10,
+            env=dict(os.environ, AGENT_DELEGATE_GPT_PRIMARY=fallback))
+        resolved = proc.stdout.strip().lower() if proc.returncode == 0 else ""
+        if resolved in ("pi", "omp"):
+            return resolved
+    except Exception:
+        pass
+    return fallback
+
+
+def _resolve_pin(reg_mod, registry, spec, *, model_override=None, session_dir=None):
+    gpt_primary = _resolve_gpt_primary(session_dir=session_dir)
     aid, route, acfg, model = reg_mod._lookup_agent(
         registry, spec, model_override=model_override,
-        kimi_route=os.environ.get("AGY_KIMI_ROUTE") or "pi",
-        gpt_primary=os.environ.get("AGY_GPT_PRIMARY") or "pi")
+        kimi_route=(os.environ.get("AGENT_DELEGATE_KIMI_ROUTE")
+                    or os.environ.get("AGY_KIMI_ROUTE") or "pi"),
+        gpt_primary=gpt_primary)
     return aid, acfg, model
 
 
 def _admit_agent(budget_mod, agents: Dict[str, Any], agent_id: str, timeout_s: Any, *, allow_overflow: bool,
                  estimated_usage: Any = None, policy: Optional[Dict[str, Any]] = None,
-                 reg_mod=None, registry=None, recovery_probe=False, role="", owner_pid=None) -> Dict[str, Any]:
+                 reg_mod=None, registry=None, recovery_probe=False, role="", owner_pid=None,
+                 session_dir=None) -> Dict[str, Any]:
     """Resolve aliases before any billing/admission lookup; unknown identities fail closed."""
     if reg_mod is not None:
-        agent_id, acfg, _ = _resolve_pin(reg_mod, registry, agent_id)
+        agent_id, acfg, _ = _resolve_pin(reg_mod, registry, agent_id, session_dir=session_dir)
     else:
         acfg = agents.get(agent_id) or {}
     pool = str(acfg.get("pool") or "").strip()
@@ -1148,21 +1201,45 @@ def _admit_agent(budget_mod, agents: Dict[str, Any], agent_id: str, timeout_s: A
         recovery_probe=recovery_probe, probe_agent_id=agent_id, probe_role=role)
 
 
+def _session_has_prior_turns(session_dir: Optional[str]) -> bool:
+    """A new -s directory is Turn 1; only real prior session state suppresses its notice."""
+    meta = _read_session_pin(session_dir)
+    if not meta:
+        return False
+    turns = meta.get("turns")
+    if isinstance(turns, (int, float)) and not isinstance(turns, bool) and turns >= 1:
+        return True
+    return any(isinstance(meta.get(key), str) and meta[key].strip()
+               for key in ("session_id", "session_file"))
+
+
+def _active_fleet_only(conv_id: Optional[str] = None) -> bool:
+    try:
+        gate = _load_sibling("fleet-gate.py", "rt_notice_gate")
+        return bool(gate.active_focus_pool(
+            gate.load_config(), conv_id=conv_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or None))
+    except Exception:
+        return False
+
+
 def _emit_pin_notice(args, agent_id, admission):
+    session_dir = getattr(args, "session", None)
+    is_resume = bool(getattr(args, "is_resume", False)) or _session_has_prior_turns(session_dir)
+    fleet_only = bool(getattr(args, "fleet_only", False)) or _active_fleet_only()
     notice = format_explicit_pin_notice(
         agent_id, admission["canonical_pool_id"], admission.get("guard_state", "NORMAL"),
         admission.get("pool_lambda", 1.0), json_mode=bool(getattr(args, "json", False)),
-        quiet=bool(getattr(args, "quiet", False)), fleet_only=bool(getattr(args, "fleet_only", False)),
-        is_resume=bool(getattr(args, "is_resume", False) or getattr(args, "session", None)))
+        quiet=bool(getattr(args, "quiet", False)), fleet_only=fleet_only, is_resume=is_resume)
     if notice:
         print(notice, file=sys.stderr)
 
 
-def _effective_budget(budget_mod, reg_mod, routing_mod, registry, now):
+def _effective_budget(budget_mod, reg_mod, routing_mod, registry, now, conv_id=None):
     """Use the same cache-only budget adapter as the routing engine."""
     view = (budget_mod if callable(getattr(budget_mod, "evaluate_budget", None))
             else routing_mod._LegacyReadOnlyBudget(budget_mod, reg_mod, registry))
-    return view.evaluate_budget(view.get_snapshot(refresh=False, now=now), now=now)
+    extra = {"conv_id": conv_id} if conv_id is not None else {}
+    return view.evaluate_budget(view.get_snapshot(refresh=False, now=now), now=now, **extra)
 
 def _find_warm_sticky_agent(budget_mod, reg_mod, registry, runs, outcomes, workspace, role,
                             specialty, owns, module, now, workflow_id, policy=None, complexity_tier=""):
@@ -1175,7 +1252,10 @@ def _find_warm_sticky_agent(budget_mod, reg_mod, registry, runs, outcomes, works
     conv = "" if scope == "workspace" else str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
     agents, routes = registry.get("agents") or {}, registry.get("routes") or {}
     routing = _load_sibling("agent-routing.py", "rt_warm_routing")
-    ev = _effective_budget(budget_mod, reg_mod, routing, registry, now)
+    ev = _effective_budget(budget_mod, reg_mod, routing, registry, now, conv_id=conv or None)
+    focus_rule = routing._normalize_gate_rule(ev.get("gate_rule") or ev.get("gate_pool"))
+    if focus_rule and focus_rule["expires_at"] is not None and focus_rule["expires_at"] <= now:
+        focus_rule = None
     policy = policy or {}
     cfg = routing.role_table(policy)[role]
     resolved, eval_tier = routing.routing_complexity(
@@ -1206,7 +1286,15 @@ def _find_warm_sticky_agent(budget_mod, reg_mod, registry, runs, outcomes, works
                        else f"{workspace}\0{module_key}\0{role}\0{aid}")
                 if entry.name != hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]:
                     continue
-                pool = (ev.get("pools") or {}).get(agents[aid].get("pool")) or {}
+                pool_name = agents[aid].get("pool") or ""
+                pool = (ev.get("pools") or {}).get(pool_name) or {}
+                if focus_rule:
+                    backend_fn = getattr(reg_mod, "pool_to_gate_backend", None)
+                    backend = backend_fn(pool_name) if callable(backend_fn) else pool_name
+                    in_list = pool_name in focus_rule["agents"] or backend in focus_rule["agents"]
+                    if ((focus_rule["mode"] == "only" and not in_list)
+                            or (focus_rule["mode"] == "exclude" and in_list)):
+                        continue
                 if aid in (policy.get("deny_agents") or []) or pool.get("state") == "COOLDOWN":
                     continue
                 if any(isinstance(pool.get(key), (int, float)) and pool[key] <= budget_mod.HARD_FLOOR_PCT
@@ -1249,7 +1337,9 @@ def cmd_admit_pin(args, *, budget_mod=None, reg_mod=None, routing_mod=None):
     routing_mod = routing_mod or _load_sibling("agent-routing.py", "rt_routing")
     try:
         registry = reg_mod.load_registry(reg_mod._config_path("agents.json", "AGY_AGENTS_REGISTRY", fallback=True))
-        aid, acfg, model = _resolve_pin(reg_mod, registry, args.agent, model_override=args.model)
+        aid, acfg, model = _resolve_pin(
+            reg_mod, registry, args.agent, model_override=args.model,
+            session_dir=getattr(args, "session", None))
         with budget_mod.reservation_transaction():
             role = normalize_role(args.role)
             now = time.time()
@@ -1439,8 +1529,25 @@ def cmd_run(
             timeout_s = int(args.timeout if args.timeout is not None else (plan.get("hard_timeout_s") or 300))
             auto_selected = not explicit
             ordered = list(admission_decision.get("ordered_candidates") or [])
+            winner = plan.get("winner") or {}
+            if plan.get("policy_mode") in ("guided", "manual"):
+                source = winner.get("source")
+                if (source == "pin_blocked_gate"
+                        or (not winner.get("pair_id") and winner.get("pinned_unavailable_reason"))):
+                    reason = winner.get("pinned_unavailable_reason") or "pin_blocked_gate"
+                    print(f"agent-runtime: planned pin is unavailable ({reason}); refusing automatic substitution",
+                          file=sys.stderr)
+                    return 3
+                if source in ("pin", "pin_fallback_cooldown", "pin_fallback_time_window") and winner.get("pair_id"):
+                    pair_id = winner["pair_id"]
+                    selected = next((c for c in ordered if c.get("pair_id") == pair_id), None)
+                    if selected is None:
+                        print(f"agent-runtime: planned winner '{pair_id}' is absent from the admission decision",
+                              file=sys.stderr)
+                        return 3
+                    ordered = [selected] + [c for c in ordered if c is not selected]
             if explicit:
-                aid, acfg, _ = _resolve_pin(reg_mod, reg_data, explicit)
+                aid, acfg, _ = _resolve_pin(reg_mod, reg_data, explicit, session_dir=args.session)
                 chosen_agent = aid
                 chosen_thinking = args.thinking or (warm[1] if warm else (
                     (pinned_meta or {}).get("thinking"))) or acfg.get("default_thinking") or ""
@@ -1480,7 +1587,8 @@ def cmd_run(
                 trial = _admit_agent(
                     budget_mod, agents, candidate.get("_admission_spec") or aid, timeout_s, allow_overflow=overflow,
                     reg_mod=reg_mod, registry=reg_data,
-                    estimated_usage=estimate, policy=run_policy, recovery_probe=probe, role=role)
+                    estimated_usage=estimate, policy=run_policy, recovery_probe=probe, role=role,
+                    session_dir=args.session)
                 trial.update(recovery_probe=probe, estimated_window_usage=estimate)
                 return trial
 
@@ -1519,7 +1627,7 @@ def cmd_run(
     model_name = (agents.get(chosen_agent) or {}).get("model") or plan.get("model") or ""
     execution_spec = chosen_agent
     if explicit:
-        _, resolved_cfg, model_name = _resolve_pin(reg_mod, reg_data, explicit)
+        _, resolved_cfg, model_name = _resolve_pin(reg_mod, reg_data, explicit, session_dir=args.session)
         original = agents.get(chosen_agent) or {}
         if any(resolved_cfg.get(key) != original.get(key) for key in ("route", "pool", "model")):
             execution_spec = explicit
@@ -1570,6 +1678,8 @@ def cmd_run(
     child_env = dict(os.environ)
     child_env["AGY_RUN_ID"] = run_id
     child_env["AGY_POOL_RESERVATION_ID"] = admission["reservation_id"]
+    if args.no_burn:
+        child_env["AGY_NO_BURN"] = "1"
     # Tell the delegate this STATE_DIR was already judged here; never leak an outer run's marker.
     for key in ("AGY_STICKY_MANAGED", "AGY_SESSION_POLICY", "AGY_SESSION_ROTATE_REASON"):
         child_env.pop(key, None)
@@ -1949,6 +2059,91 @@ def run_self_tests() -> int:
         check(f"rejected {state} pin receives an admission error rather than a successful notice",
               denied_rc == 3 and out.getvalue() == "" and "admission denied" in err.getvalue()
               and "Running as pinned" not in err.getvalue())
+
+    # P0-1A/P1-E08: raw delegate tails survive argparse and infer the same role as the shell delegate.
+    def captured_admit(tail, *prefix):
+        seen = {}
+        def capture(ns):
+            seen.update(vars(ns))
+            return 0
+        with patch(__name__ + ".cmd_admit_pin", side_effect=capture):
+            rc = main(["admit-pin", "--agent", "sol", *prefix, "--delegate-args", *tail])
+        return rc, seen
+
+    raw_tail = ["--write", "--", "--unknown-flag", "prompt -- --role scout"]
+    raw_rc, raw_seen = captured_admit(raw_tail)
+    check("P0-1A: admit-pin captures literal --, unknown flags and prompt text verbatim",
+          raw_rc == 0 and raw_seen.get("delegate_args") == raw_tail
+          and raw_seen.get("role") == "project-coding")
+    role_cases = [
+        ([], "review"),
+        (["--quick"], "scout"),
+        (["--write"], "project-coding"),
+        (["--eng", "--quick", "--ephemeral"], "fast-task"),
+        (["--write", "--read-only", "--quick"], "scout"),
+    ]
+    inferred_roles = [captured_admit(tail)[1].get("role") for tail, _ in role_cases]
+    explicit_role = captured_admit(["--write"], "--role", "review")[1].get("role")
+    check("P1-E08: omitted pin role follows write/eng, read-only and quick inference",
+          inferred_roles == [expected for _, expected in role_cases] and explicit_role == "review")
+
+    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or "/tmp") as pin_td:
+        fresh_dir = os.path.join(pin_td, "fresh")
+        resumed_dir = os.path.join(pin_td, "resumed")
+        sid_dir = os.path.join(pin_td, "sid")
+        os.makedirs(fresh_dir)
+        os.makedirs(resumed_dir)
+        os.makedirs(sid_dir)
+        with open(os.path.join(resumed_dir, "meta.json"), "w", encoding="utf-8") as stream:
+            json.dump({"turns": 1}, stream)
+        with open(os.path.join(sid_dir, "meta.json"), "w", encoding="utf-8") as stream:
+            json.dump({"turns": 0, "session_id": "sid-prior"}, stream)
+        resume_results = [captured_admit(["-s", path])[1].get("is_resume")
+                          for path in (fresh_dir, resumed_dir, sid_dir)]
+        notice_args = argparse.Namespace(
+            json=False, quiet=False, fleet_only=False, is_resume=False, session=fresh_dir)
+        admission = {"canonical_pool_id": "gpt-pi", "guard_state": "CONSERVE", "pool_lambda": 2.6}
+        fresh_err = io.StringIO()
+        with patch(__name__ + "._active_fleet_only", return_value=False), patch("sys.stderr", fresh_err):
+            _emit_pin_notice(notice_args, "sol", admission)
+        focused_err = io.StringIO()
+        with patch(__name__ + "._active_fleet_only", return_value=True), patch("sys.stderr", focused_err):
+            _emit_pin_notice(notice_args, "sol", admission)
+        check("P1-U04: only real prior turns count as resume; a fresh -s still emits its CONSERVE notice",
+              resume_results == [False, True, True]
+              and fresh_err.getvalue() == format_explicit_pin_notice(
+                  "sol", "gpt-pi", "CONSERVE", 2.6) + "\n")
+        check("P1-U04: an automatically detected active /fleet only allowlist suppresses the pin notice",
+              focused_err.getvalue() == "")
+
+        lookup_calls = []
+        def fake_lookup(registry, spec, **kwargs):
+            lookup_calls.append(kwargs)
+            return "sol", "omp", {"pool": "gpt-omp", "route": "omp"}, "model"
+        fake_reg = argparse.Namespace(_lookup_agent=fake_lookup)
+        fake_gate = argparse.Namespace(
+            load_config=lambda: {},
+            active_gate_rule=lambda cfg, conv_id=None: {"mode": "only", "agents": ["omp"]},
+            resolve_gpt_primary=lambda cfg, conv_id=None: "omp")
+        with patch.dict(os.environ, {"AGENT_DELEGATE_KIMI_ROUTE": "cli", "AGY_KIMI_ROUTE": "pi"}), \
+                patch(__name__ + "._load_sibling", return_value=fake_gate):
+            _resolve_pin(fake_reg, {}, "gpt")
+        session_meta_dir = os.path.join(pin_td, "backend")
+        os.makedirs(session_meta_dir)
+        with open(os.path.join(session_meta_dir, "meta.json"), "w", encoding="utf-8") as stream:
+            json.dump({"backend": "pi"}, stream)
+        with patch.dict(os.environ, {"AGENT_DELEGATE_GPT_PRIMARY": "omp"}):
+            _resolve_pin(fake_reg, {}, "gpt", session_dir=session_meta_dir)
+        with patch.dict(os.environ, {"AGY_GPT_PRIMARY": "omp", "AGY_KIMI_ROUTE": "cli"}) as env:
+            env.pop("AGENT_DELEGATE_GPT_PRIMARY", None)
+            env.pop("AGENT_DELEGATE_KIMI_ROUTE", None)
+            with patch(__name__ + "._load_sibling", side_effect=OSError("gate unavailable")):
+                _resolve_pin(fake_reg, {}, "gpt")
+        check("P0-1B: pin routes prefer AGENT_DELEGATE_* and resolve active GPT backend through fleet-gate",
+              lookup_calls[0]["kimi_route"] == "cli" and lookup_calls[0]["gpt_primary"] == "omp")
+        check("P0-1B: pinned session backend outranks gate/env and legacy AGY_* fallbacks remain supported",
+              lookup_calls[1]["gpt_primary"] == "pi" and lookup_calls[2]["gpt_primary"] == "omp"
+              and lookup_calls[2]["kimi_route"] == "cli")
 
     check("L4 E08: orphaned start rows classified lost never occupy the recovery probe",
           not has_active_recovery_probe([{"ev": "start", "status": "lost", "exit_class": "lost"}])
@@ -2598,7 +2793,8 @@ def run_self_tests() -> int:
                     "    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
                     "rows = json.load(open(os.path.join(bdir, 'reservations.json')))['reservations']\n"
                     "out = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'reservation-seen.json')\n"
-                    "json.dump({'agent': sys.argv[1], 'argv': sys.argv[1:], 'rows': rows}, open(out, 'w'))\n"
+                    "json.dump({'agent': sys.argv[1], 'argv': sys.argv[1:], 'rows': rows,\n"
+                "           'no_burn': os.environ.get('AGY_NO_BURN', '')}, open(out, 'w'))\n"
                 )
             os.chmod(stub_rsv, 0o755)
 
@@ -2633,6 +2829,11 @@ def run_self_tests() -> int:
                   and [r["state"] for r in settled] == ["settled_pending_telemetry"] and settled[0]["worker_pid"] > 1)
 
             reset_store()
+            no_burn_run = admitted_run(no_burn=True)
+            check("P1-NoBurn: cmd_run exports AGY_NO_BURN=1 so delegate failover preserves --no-burn",
+                  no_burn_run[0] == 0 and no_burn_run[1].get("no_burn") == "1")
+
+            reset_store()
             launch_failed = False
             try:
                 admitted_run(delegate=os.path.join(td, "missing-delegate"), agent="sol")
@@ -2659,6 +2860,43 @@ def run_self_tests() -> int:
                   == locked_summary['planned_decision_snapshot_id']
                   and locked_summary['executor'] == expected_decision['ordered_candidates'][0]['pair_id']
                   and locked_decision[1]['agent'] == expected_plan['agent_id'])
+
+            reset_store()
+            # Guided/manual dispatch must consume the plan's resolved pin, never raw EC order.
+            pin_plan = rtmod.plan_for_role(
+                bmod, rmod, 'project-coding', now=time.time(), timeout_budget_s=1200)
+            ordered_for_pin = pin_plan['decision']['ordered_candidates']
+            pin_candidate = next(c for c in ordered_for_pin[1:]
+                                 if c.get('pool') in ('gpt-pi', 'claude'))
+            rtmod.save_policy({'mode': 'manual', 'role_overrides': {
+                'project-coding': {'pin': pin_candidate['pair_id']}}}, reg_mod=rmod)
+            manual_pin_run = admitted_run(timeout=1200)
+            manual_argv = (manual_pin_run[1] or {}).get('argv') or []
+            manual_thinking = (manual_argv[manual_argv.index('--thinking') + 1]
+                               if '--thinking' in manual_argv else '')
+            check("P1 Regression #1: guided/manual run admits the exact plan winner pair, not raw ordered_candidates[0]",
+                  manual_pin_run[0] == 0 and manual_pin_run[1]['agent'] == pin_candidate['agent_id']
+                  and manual_thinking == pin_candidate.get('thinking', ''))
+            fallback_winner_results = []
+            for fallback_source in ('pin_fallback_cooldown', 'pin_fallback_time_window'):
+                reset_store()
+                fallback_plan = copy.deepcopy(pin_plan)
+                fallback_plan['policy_mode'] = 'guided'
+                fallback_plan['winner'] = dict(pin_candidate, source=fallback_source)
+                with patch.object(rtmod, 'plan_for_role', return_value=fallback_plan):
+                    fallback_run = admitted_run(timeout=1200)
+                fallback_winner_results.append(
+                    fallback_run[0] == 0 and fallback_run[1]['agent'] == pin_candidate['agent_id'])
+            check("P1 Regression #1: cooldown/time-window pin fallbacks also dispatch their exact resolved winner",
+                  fallback_winner_results == [True, True])
+            reset_store()
+            rtmod.save_policy({'deny_agents': [pin_candidate['agent_id']]}, reg_mod=rmod)
+            blocked_pin_run = admitted_run(timeout=1200)
+            check("P1 Regression #1: pin_blocked_gate fails closed with exit 3 and no delegate substitution",
+                  blocked_pin_run[0] == 3 and blocked_pin_run[1] is None
+                  and 'planned pin is unavailable' in blocked_pin_run[2])
+            rtmod.save_policy({'mode': 'auto', 'deny_agents': [], 'role_overrides': {
+                'project-coding': {'pin': None}}}, reg_mod=rmod)
 
             reset_store()
             # Deny every configured identity for one provider; even a favorable pool cannot revive it.
@@ -2810,12 +3048,14 @@ def run_self_tests() -> int:
             shutil.copy2(os.path.join(SCRIPT_DIR, "..", "bin", "aw"), launcher)
             os.symlink(os.path.realpath(__file__), os.path.join(launcher_root, "scripts", "agent-runtime.py"))
             shutil.copy2(stub_rsv, os.path.join(launcher_root, "scripts", "agent-delegate.sh"))
-            launched = subprocess.run([launcher, "l4-pin", "--json", "--", "do work"],
-                                      capture_output=True, text=True)
+            launched = subprocess.run(
+                [launcher, "l4-pin", "--json", "--", "--unknown", "prompt with --"],
+                capture_output=True, text=True)
             launcher_seen = json.load(open(os.path.join(launcher_root, "scripts", "reservation-seen.json")))
             launcher_rows = list(bmod.load_reservations().values())
-            check("L4 P0-1: aw pins admit before real execution and settle after the worker exits",
+            check("L4 P0-1/P0-1A: aw pins admit before execution, preserves raw prompt argv, and settles after exit",
                   launched.returncode == 0 and launcher_seen["rows"]
+                  and launcher_seen["argv"][-3:] == ["--", "--unknown", "prompt with --"]
                   and launcher_rows[0]["state"] == "settled_pending_telemetry")
             reset_store()
             bmod.set_override("gpt-pi", cooldown_min=30)
@@ -2893,6 +3133,21 @@ def run_self_tests() -> int:
                 bmod.set_override("gpt-pi", clear=True)
                 check("L4 WarmSession: cross-conversation and cooldown sessions are never preserved",
                       other_warm is None and cooled_lookup is None)
+                gate_warm_results = []
+                try:
+                    for gate_rule in (
+                            {"only_agents": {"agents": ["claude"], "mode": "only", "expires_at": None}},
+                            {"only_agents": {"agents": ["pi"], "mode": "exclude", "expires_at": None}}):
+                        with open(gate_path, "w", encoding="utf-8") as stream:
+                            json.dump(gate_rule, stream)
+                        gate_warm_results.append(original_warm_lookup(
+                            bmod, rmod, l4_registry, [], {}, warm_workspace, "project-coding", "", ["app.py"],
+                            "l4-module", time.time(), "", policy=rtmod.load_policy(rmod)))
+                finally:
+                    if os.path.exists(gate_path):
+                        os.unlink(gate_path)
+                check("P1-WarmSession: active only/exclude gate rules reject an excluded warm sticky identity",
+                      gate_warm_results == [None, None])
             reset_store()
 
             rc_hard, argv_hard = delegate_argv(specialty="backend-systems", timeout=120)
@@ -3785,7 +4040,7 @@ def main(argv=None) -> int:
 
     p_admit = sub.add_parser("admit-pin", help="Atomically admit an explicit agent or alias before dispatch")
     p_admit.add_argument("--agent", required=True)
-    p_admit.add_argument("--role", default="project-coding")
+    p_admit.add_argument("--role", default=None)
     p_admit.add_argument("-t", "--timeout", type=int, default=1200)
     p_admit.add_argument("--owner-pid", type=int, default=os.getppid())
     p_admit.add_argument("-m", "--model", default=None)
@@ -3814,7 +4069,23 @@ def main(argv=None) -> int:
     p_chk.add_argument("--force-resume", action="store_true", help="Downgrade policy blocks to warnings")
     p_chk.add_argument("--json", action="store_true")
 
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    captured_delegate_args = None
+    commands = {"run", "inspect", "pin-notice", "admit-pin", "attach-pin", "settle-pin", "session-check"}
+    command_index = next((i for i, token in enumerate(raw_argv) if token in commands), None)
+    if command_index is not None and raw_argv[command_index] == "admit-pin":
+        try:
+            delegate_index = raw_argv.index("--delegate-args", command_index + 1)
+        except ValueError:
+            pass
+        else:
+            # REMAINDER cannot be used here: argparse stops it at a literal `--`.
+            # Remove the raw tail before parsing so prompt text and unknown flags stay verbatim.
+            captured_delegate_args = raw_argv[delegate_index + 1:]
+            raw_argv = raw_argv[:delegate_index]
+    args = parser.parse_args(raw_argv)
+    if captured_delegate_args is not None:
+        args.delegate_args = captured_delegate_args
     if args.self_test:
         return run_self_tests()
     if args.cmd == "pin-notice":
@@ -3828,7 +4099,8 @@ def main(argv=None) -> int:
             opts.add_argument("--role")
             opts.add_argument("-m", "--model")
             opts.add_argument("-s", "--session")
-            for flag in ("--json", "--quiet", "--fleet-only", "--is-resume"):
+            for flag in ("--json", "--quiet", "--fleet-only", "--is-resume",
+                         "--quick", "--ephemeral", "--eng", "--write", "--read-only"):
                 opts.add_argument(flag, action="store_true")
             forwarded, _ = opts.parse_known_args(flags)
             for field in ("timeout", "role", "model"):
@@ -3836,7 +4108,13 @@ def main(argv=None) -> int:
                     setattr(args, field, getattr(forwarded, field))
             for field in ("json", "quiet", "fleet_only", "is_resume"):
                 setattr(args, field, getattr(args, field) or getattr(forwarded, field))
-            args.is_resume = args.is_resume or bool(forwarded.session)
+            args.session = forwarded.session
+            args.is_resume = args.is_resume or _session_has_prior_turns(forwarded.session)
+        if args.role is None:
+            write = bool(args.delegate_args and (forwarded.write or forwarded.eng) and not forwarded.read_only)
+            quick = bool(args.delegate_args and forwarded.quick)
+            args.role = (("fast-task" if quick else "project-coding") if write
+                         else ("scout" if quick else "review"))
         if args.timeout <= 0:
             parser.error("--timeout must be positive")
         return cmd_admit_pin(args)
