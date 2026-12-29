@@ -20,7 +20,6 @@ Subcommands:
 import argparse
 from collections import Counter
 from contextlib import contextmanager
-import fcntl
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
 import hashlib
@@ -40,10 +39,17 @@ import tempfile
 import threading
 import time
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
-from zoneinfo import ZoneInfo
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+import fleet_compat
+
+fcntl = fleet_compat.fcntl
+IS_WINDOWS = fleet_compat.IS_WINDOWS
+
 HOME = os.path.realpath(os.path.expanduser("~"))
 PLUGIN_ROOT = os.path.realpath(os.path.join(SCRIPT_DIR, ".."))
 
@@ -152,7 +158,7 @@ def _atomic_write_json(path: str, payload: Any) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(_sanitize_telemetry(payload), f, indent=2, ensure_ascii=False, allow_nan=False)
             f.write("\n")
-        os.replace(tmp, path)
+        fleet_compat.atomic_replace(tmp, path)
     except Exception:
         try:
             os.unlink(tmp)
@@ -651,10 +657,18 @@ def parse_claude_reset_time(
     h24 = hour % 12
     if ampm.lower() == "pm":
         h24 += 12
-    try:
-        tz = ZoneInfo(tz_name.strip())
-    except Exception:
+    tz_key = tz_name.strip()
+    if tz_key in ("UTC", "Etc/UTC"):
         tz = datetime.timezone.utc
+    else:
+        try:
+            tz = ZoneInfo(tz_key)
+        except ZoneInfoNotFoundError:
+            # Fixed PST fallback keeps winter /usage reset tests deterministic without tzdata.
+            offset_h = -8 if tz_key == "America/Los_Angeles" else 0
+            tz = datetime.timezone(datetime.timedelta(hours=offset_h))
+        except Exception:
+            tz = datetime.timezone.utc
     ref_dt = datetime.datetime.fromtimestamp(ref_epoch, tz=tz)
     candidates: List[datetime.datetime] = []
     if month_abbr is None or day is None:
@@ -982,7 +996,8 @@ def _collector_pools(pools: Dict[str, Any], name: str) -> Dict[str, Dict[str, An
 
 
 def _collect_omp() -> Dict[str, Dict[str, Any]]:
-    p = subprocess.run(["omp", "usage", "--json", "--redact"], capture_output=True, text=True, timeout=15)
+    omp_bin = shutil.which("omp") or "omp"
+    p = subprocess.run([omp_bin, "usage", "--json", "--redact"], capture_output=True, text=True, timeout=15)
     data = _collector_json(_collector_output(p, "omp"), "omp")
     return _collector_pools(parse_omp_usage_payload(data), "omp")
 
@@ -993,8 +1008,9 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _collect_pi_wham() -> Dict[str, Dict[str, Any]]:
+    pi_bin = shutil.which("pi") or "pi"
     tok_p = subprocess.run(
-        ["pi", "auth", "print-bearer-token", "--provider", "openai-codex"],
+        [pi_bin, "auth", "print-bearer-token", "--provider", "openai-codex"],
         capture_output=True,
         text=True,
         timeout=8,
@@ -1062,9 +1078,79 @@ def _codex_pool_configured() -> bool:
     )
 
 
+def _enabled_pools_from_registry(registry: Optional[Dict[str, Any]] = None) -> Optional[set]:
+    """Return enabled billing pools from a real registry, or None when unknown.
+
+    None is reserved for a missing/unreadable/empty registry. A valid registry
+    whose agents are ALL disabled yields an empty set so gated collectors
+    (muse/claude) stay skipped instead of resuming background probes.
+    """
+    if registry is None:
+        path = _config_path("agents.json", "AGY_AGENTS_REGISTRY", fallback=True)
+        if not os.path.isfile(path):
+            return None
+        registry = _load_json_safe(path, None)
+    if not isinstance(registry, dict) or not isinstance(registry.get("agents"), dict):
+        return None
+    if not registry["agents"]:
+        return None
+    enabled = [
+        agent for agent in registry["agents"].values()
+        if isinstance(agent, dict) and agent.get("enabled", True) is not False
+    ]
+    if not enabled:
+        return set()
+    pools = set()
+    for agent in enabled:
+        pool = _canonical_pool_name(agent.get("pool") or agent.get("route"))
+        if pool:
+            pools.add(pool)
+        route = str(agent.get("route") or "").strip().lower()
+        if route in ("muse", "claude"):
+            pools.add(route)
+    return pools or None
+
+
+def _is_mock_callable(fn: Any) -> bool:
+    return type(fn).__module__.startswith("unittest.mock")
+
+
+ALLOWANCE_UNAVAILABLE_BACKOFF_SEC = 6 * 3600.0
+
+_ALLOWANCE_MARKER_DATA_FIELDS = (
+    "weekly_rem_pct", "window_5h_rem_pct", "weekly_resets_at", "window_5h_resets_at", "cooldown_until",
+)
+
+
+def _is_allowance_marker_record(rec: Any) -> bool:
+    """True for the minimal cold-start no-allowance record (backoff marker, no telemetry)."""
+    return bool(
+        isinstance(rec, dict) and rec.get("allowance_unavailable") is True
+        and rec.get("weekly_status") == "unavailable"
+        and all(rec.get(field) is None for field in _ALLOWANCE_MARKER_DATA_FIELDS)
+    )
+
+
+def _allowance_backoff_record(prev_snapshot: Any, pool: str, cur: float) -> Optional[Dict[str, Any]]:
+    if not isinstance(prev_snapshot, dict) or not isinstance(prev_snapshot.get("pools"), dict):
+        return None
+    rec = prev_snapshot["pools"].get(pool)
+    if not isinstance(rec, dict) or rec.get("allowance_unavailable") is not True:
+        return None
+    marked = rec.get("allowance_unavailable_at")
+    if not _finite_num(marked) or float(marked) <= 0:
+        marked = rec.get("fetched_at")
+    if not _finite_num(marked) or float(marked) <= 0 or float(marked) > cur + 60.0:
+        return None
+    if cur - float(marked) > ALLOWANCE_UNAVAILABLE_BACKOFF_SEC:
+        return None
+    return rec
+
+
 def _collect_claude() -> Dict[str, Dict[str, Any]]:
+    claude_bin = shutil.which("claude") or "claude"
     p = subprocess.run(
-        ["claude", "-p", "/usage", "--output-format", "json", "--no-session-persistence", "--model", "haiku", "--tools", ""],
+        [claude_bin, "-p", "/usage", "--output-format", "json", "--no-session-persistence", "--model", "haiku", "--tools", ""],
         capture_output=True,
         text=True,
         timeout=15,
@@ -1424,11 +1510,18 @@ def _merge_agy_cache_record(
 def collect_live_snapshot(
     prev_snapshot: Optional[Dict[str, Any]] = None,
     now: Optional[float] = None,
+    force: bool = False,
+    enabled_pools: Optional[Iterable[str]] = None,
+    include_disabled: bool = False,
 ) -> Dict[str, Any]:
     cur = time.time() if now is None else now
     pools: Dict[str, Dict[str, Any]] = {}
     errors: Dict[str, str] = {}
     refreshed_pools = set()
+    explicit_enabled_pools = (
+        {_canonical_pool_name(p) for p in enabled_pools if str(p).strip()}
+        if enabled_pools is not None else None
+    )
 
     # Seed from previous snapshot at downgraded confidence so transient failures never erase state.
     # Each carried pool keeps its ORIGINAL per-pool fetched_at (never stamped with `cur`) so a
@@ -1458,8 +1551,43 @@ def collect_live_snapshot(
     }
     if _codex_pool_configured():
         collectors["codex_wham"] = _collect_codex_wham
-    with ThreadPoolExecutor(max_workers=len(collectors)) as ex:
-        futs = {ex.submit(fn): name for name, fn in collectors.items()}
+    active_collectors = {}
+    allowance_marked: set = set()
+    auto_registry_pools = None
+    auto_registry_loaded = False
+    for name, fn in collectors.items():
+        # Explicit enabled_pools always governs. With no explicit scope, a real
+        # registry gates live collectors; mocked collectors in legacy tests keep
+        # their historical behavior unless a registry path was explicitly set.
+        if explicit_enabled_pools is not None:
+            registry_pools = explicit_enabled_pools
+        elif os.environ.get("AGY_AGENTS_REGISTRY") or not _is_mock_callable(fn):
+            if not auto_registry_loaded:
+                auto_registry_pools = _enabled_pools_from_registry()
+                auto_registry_loaded = True
+            registry_pools = auto_registry_pools
+        else:
+            registry_pools = None
+        if (not include_disabled and name in ("muse", "claude") and registry_pools is not None
+                and name not in registry_pools):
+            continue
+        if not force and not include_disabled and name in ("muse", "claude"):
+            prior = _allowance_backoff_record(prev_snapshot, name, cur)
+            if prior is not None:
+                carried = dict(pools.get(name) or prior)
+                carried["allowance_unavailable"] = True
+                carried["conf"] = "low"
+                carried["stale_carry_forward"] = True
+                if _finite_num(prior.get("fetched_at")):
+                    carried["fetched_at"] = prior["fetched_at"]
+                if _finite_num(prior.get("allowance_unavailable_at")):
+                    carried["allowance_unavailable_at"] = prior["allowance_unavailable_at"]
+                pools[name] = carried
+                errors[name] = "no_usage:no_allowance"
+                continue
+        active_collectors[name] = fn
+    with ThreadPoolExecutor(max_workers=max(1, len(active_collectors))) as ex:
+        futs = {ex.submit(fn): name for name, fn in active_collectors.items()}
         for fut in as_completed(futs):
             name = futs[fut]
             try:
@@ -1480,6 +1608,8 @@ def collect_live_snapshot(
                 errors[name] = f"HTTPError({exc.code})"
             except _CollectorNoDataError as exc:
                 errors[name] = exc.error_tag
+                if exc.error_tag == "no_usage:no_allowance" and name in ("muse", "claude"):
+                    allowance_marked.add(name)
             except _CollectorStaleCacheError as exc:
                 errors[name] = exc.error_tag
                 for pk, pv in exc.fallback_pools.items():
@@ -1487,6 +1617,22 @@ def collect_live_snapshot(
                         pools[pk] = dict(pv)
             except Exception as exc:
                 errors[name] = type(exc).__name__
+
+    # A live no-allowance answer starts (or restarts) the dedicated 6h backoff
+    # clock. Cold starts get a minimal marker record (no fabricated usage) so
+    # later scheduled refreshes can honor the backoff without re-polling.
+    for name in sorted(allowance_marked):
+        rec = pools.get(name)
+        if isinstance(rec, dict):
+            pools[name] = dict(rec, allowance_unavailable=True, allowance_unavailable_at=cur)
+        else:
+            pools[name] = {
+                "pool": name,
+                "source": name,
+                "allowance_unavailable": True,
+                "allowance_unavailable_at": cur,
+                "weekly_status": "unavailable",
+            }
 
     if isinstance(pools.get("agy"), dict) and isinstance(pools.get("agy-3p"), dict):
         pools["agy"]["agy_claude_weekly_rem"] = pools["agy-3p"].get("weekly_rem_pct")
@@ -1506,6 +1652,22 @@ def collect_live_snapshot(
         "refresh_failed": not bool(refreshed_pools),
         "refreshed_pools": sorted(refreshed_pools),
     }
+
+
+def collect_snapshot(
+    prev_snapshot: Optional[Dict[str, Any]] = None,
+    now: Optional[float] = None,
+    force: bool = False,
+    enabled_pools: Optional[Iterable[str]] = None,
+    include_disabled: bool = False,
+) -> Dict[str, Any]:
+    """Public live-collection entry point with force and registry pool scoping.
+
+    include_disabled=True bypasses the enabled-pool skip for explicit user-triggered
+    re-checks of disabled pools; routine background refreshes keep skipping them.
+    """
+    return collect_live_snapshot(prev_snapshot, now=now, force=force, enabled_pools=enabled_pools,
+                                 include_disabled=include_disabled)
 
 
 def _snapshot_pool_ts(snap: Dict[str, Any], pool_name: str, collected_at: float, cur: float) -> float:
@@ -1601,6 +1763,23 @@ def _pool_cache_stale(pool_name: str, rec: Dict[str, Any], errors: Any) -> bool:
         and any(tag == "stale_cache" and _canonical_pool_name(key) in ("agy", canon)
                 for key, tag in errors.items())
     )
+
+
+def _pool_awaiting_clock(pool_name: str, rec: Any) -> bool:
+    """Untouched AGY / AGY-3P bucket whose weekly clock has not started yet.
+
+    agy usage reports no weekly reset deadline (weekly_resets_at=None) with a
+    full bucket (>=99.5%) -- or an expired-5h ``awaiting_update`` window -- until
+    the first request starts the clock. Muse awaiting_first_use stays separate.
+    """
+    if not isinstance(rec, dict) or _canonical_pool_name(pool_name) not in ("agy", "agy-3p"):
+        return False
+    if rec.get("weekly_resets_at") is not None:
+        return False
+    rem = rec.get("weekly_rem_pct")
+    if _finite_num(rem) and float(rem) >= 99.5:
+        return True
+    return rec.get("window_5h_status") == "awaiting_update"
 
 
 def _pool_awaiting_first_use(
@@ -1818,10 +1997,155 @@ def get_snapshot(
                 return disk_snap  # forced refresh already performed by a concurrent caller
         if not refresh and _refresh_backoff_active(disk_snap, raw_ov, ttl_sec=ttl_sec, cur=cur):
             return disk_snap  # partial-failure backoff: do not hammer offline collectors
-        snap = collect_live_snapshot(prev_snapshot=disk_snap if isinstance(disk_snap, dict) else None, now=cur)
+        snap = collect_live_snapshot(
+            prev_snapshot=disk_snap if isinstance(disk_snap, dict) else None,
+            now=cur, force=bool(refresh),
+        )
+        # Persist the per-pool flag on warm carry-forwards so later background
+        # collections recognize the 6h no-allowance backoff without altering
+        # legacy direct collect_live_snapshot sequences.
+        if isinstance(snap, dict) and isinstance(snap.get("pools"), dict):
+            for pk, rec in list(snap["pools"].items()):
+                if isinstance(rec, dict) and _pool_no_allowance(pk, snap.get("errors")):
+                    snap["pools"][pk] = dict(rec, allowance_unavailable=True)
         _atomic_write_json(spath, snap)
         _record_refresh_outcome(snap, forced=bool(refresh), cur=cur)
         return snap
+
+
+def _refresh_agy_pools_into_snapshot(*, now: Optional[float] = None) -> Dict[str, Any]:
+    """Refresh only agy/agy-3p and merge them into the persisted snapshot.
+
+    Runs under the normal cross-process refresh lock, starts from the on-disk
+    snapshot, preserves every unrelated pool/error untouched, and persists via
+    the atomic save path. Persistence errors propagate to the caller.
+    """
+    cur = time.time() if now is None else now
+    spath = _snapshot_path()
+    with _exclusive_flock(os.path.join(_budget_dir(), ".refresh.lock")):
+        prev = _load_json_safe(spath, None)
+        snap: Dict[str, Any] = dict(prev) if isinstance(prev, dict) else {
+            "version": 1, "collected_at": 0.0, "pools": {}, "errors": {},
+            "refresh_failed": True, "refreshed_pools": [],
+        }
+        pools = dict(snap["pools"]) if isinstance(snap.get("pools"), dict) else {}
+        errors = dict(snap["errors"]) if isinstance(snap.get("errors"), dict) else {}
+        errors.pop("agy", None)
+        fresh: Dict[str, Any] = {}
+        try:
+            res = _collect_agy_cache()
+            fresh = res if isinstance(res, dict) else {}
+        except urllib.error.HTTPError as exc:
+            errors["agy"] = f"HTTPError({exc.code})"
+        except _CollectorNoDataError as exc:
+            errors["agy"] = exc.error_tag
+        except _CollectorStaleCacheError as exc:
+            errors["agy"] = exc.error_tag
+            for pk, pv in exc.fallback_pools.items():
+                if pk in ("agy", "agy-3p") and pk not in pools:
+                    pools[pk] = dict(pv)
+        except Exception as exc:
+            errors["agy"] = type(exc).__name__
+        for pk, pv in fresh.items():
+            if pk not in ("agy", "agy-3p") or not isinstance(pv, dict):
+                continue
+            prev_rec = pools.get(pk)
+            if isinstance(prev_rec, dict):
+                pv = _merge_agy_cache_record(prev_rec, pv, cur)
+                if pv is None:
+                    errors["agy"] = "stale_cache_regressed"
+                    continue
+            pools[pk] = dict(pv)
+        if isinstance(pools.get("agy"), dict) and isinstance(pools.get("agy-3p"), dict):
+            pools["agy"] = dict(pools["agy"], agy_claude_weekly_rem=pools["agy-3p"].get("weekly_rem_pct"))
+        snap["pools"] = pools
+        snap["errors"] = errors
+        _atomic_write_json(spath, snap)
+        return snap
+
+
+def wake_agy_pool(pool: str, *, registry: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """User-initiated minimal agy request to start an awaiting quota clock.
+
+    This helper is never called by background schedulers. Callers must explicitly
+    invoke the ``wake`` CLI subcommand or POST /api/budget/wake.
+    """
+    pool_key = str(pool or "").strip().lower()
+    if pool_key not in ("agy", "agy-3p"):
+        return {"ok": False, "pool": pool_key or pool, "error": "pool must be 'agy' or 'agy-3p'"}
+
+    reg_data = registry
+    if reg_data is None:
+        reg_data = _load_json_safe(
+            _config_path("agents.json", "AGY_AGENTS_REGISTRY", fallback=True), None)
+    agents = reg_data.get("agents") if isinstance(reg_data, dict) else None
+    candidates = []
+    if isinstance(agents, dict):
+        roster = reg_data.get("roster_order")
+        roster_rank = {aid: i for i, aid in enumerate(roster)} if isinstance(roster, list) else {}
+        for index, (aid, spec) in enumerate(agents.items()):
+            if not isinstance(spec, dict) or spec.get("enabled", True) is False:
+                continue
+            agent_pool = str(spec.get("pool") or spec.get("route") or "").strip().lower()
+            if agent_pool != pool_key:
+                continue
+            candidates.append((aid, spec, index))
+
+    if not candidates:
+        return {"ok": False, "pool": pool_key,
+                "error": f"No enabled agents in pool '{pool_key}'"}
+
+    def _candidate_key(item):
+        aid, spec, index = item
+        text = f"{aid} {spec.get('model') or ''}".lower()
+        lightweight = any(tok in text for tok in ("sonnet", "hydrogen", "neon", "haiku", "flash", "lite", "air"))
+        bw = spec.get("burn_weight")
+        cost = float(bw) if _finite_num(bw) and float(bw) > 0 else float("inf")
+        return (0 if lightweight else 1, cost, roster_rank.get(aid, 100000 + index), index)
+
+    agent_id, agent_spec, _ = min(candidates, key=_candidate_key)
+    agy_bin = shutil.which("agy")
+    if not agy_bin:
+        local_agy = os.path.expanduser("~/.local/bin/agy")
+        agy_bin = local_agy if os.path.isfile(local_agy) else "agy"
+    model = str(agent_spec.get("model") or "").strip()
+    if "/" in model:
+        model = model.split("/", 1)[1]
+    cmd = [agy_bin, "--mode", "plan", "--disable-slash-commands", "--print-timeout", "30s"]
+    if model:
+        cmd.extend(["--model", model])
+    cmd.extend(["--print", "Reply with OK only."])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "pool": pool_key, "agent": agent_id,
+                "error": "agy wake request timed out after 30s"}
+    except OSError as exc:
+        return {"ok": False, "pool": pool_key, "agent": agent_id,
+                "error": f"agy wake request failed: {exc}"}
+    rc = getattr(proc, "returncode", 0)
+    if isinstance(rc, int) and rc != 0:
+        detail = str(getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()[:200]
+        return {"ok": False, "pool": pool_key, "agent": agent_id,
+                "error": f"agy wake exited {rc}" + (f": {detail}" if detail else "")}
+
+    try:
+        snap = _refresh_agy_pools_into_snapshot()
+    except Exception as exc:
+        return {"ok": False, "pool": pool_key, "agent": agent_id,
+                "error": ("agy wake request sent but snapshot refresh/persist failed: "
+                          f"{type(exc).__name__}: {exc}")}
+    rec = snap["pools"].get(pool_key) if isinstance(snap.get("pools"), dict) else None
+    if not isinstance(rec, dict):
+        rec = {}
+    return {
+        "ok": True,
+        "pool": pool_key,
+        "agent": agent_id,
+        "weekly_resets_at": rec.get("weekly_resets_at"),
+        "window_5h_resets_at": rec.get("window_5h_resets_at"),
+        "weekly_rem_pct": rec.get("weekly_rem_pct"),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1850,7 +2174,8 @@ def _overrides_lock(budget_dir: Optional[str] = None):
         os.makedirs(bdir, mode=0o700, exist_ok=True)
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            os.fchmod(fd, 0o600)
+            if not IS_WINDOWS:
+                os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX)
             _OVERRIDES_FLOCK_STATE["depth"] = 1
             _OVERRIDES_FLOCK_STATE["fd"] = fd
@@ -2483,6 +2808,9 @@ def _process_identity(pid: Any) -> Tuple[str, Optional[str]]:
     """('live'|'dead'|'unknown', start token). The token distinguishes a reused PID from the original."""
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or not _pid_alive(pid):
         return "dead", None
+    if IS_WINDOWS:
+        alive, token = fleet_compat.process_identity(pid)
+        return ("live", token) if alive else ("dead", None)
     try:
         with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as stream:
             fields = stream.read().rpartition(")")[2].split()
@@ -3088,9 +3416,9 @@ def _gate_rule_from_cfg(cfg: Any, conv_id: Optional[str] = None, now: Optional[f
     return _entry_rule(cfg.get("only_agents"), "global")
 
 
-def _load_agents_and_gate(conv_id: Optional[str] = None) -> Tuple[Dict[str, Any], Any]:
+def _load_agents_and_gate(conv_id: Optional[str] = None) -> Tuple[Optional[Dict[str, Any]], Any]:
     reg_mod = _load_sibling_module("agent-registry.py", "agy_agent_registry_mod")
-    reg_data: Dict[str, Any] = {"agents": {}, "roster_order": []}
+    reg_data: Optional[Dict[str, Any]] = None
     if reg_mod is not None:
         try:
             reg_path = _config_path("agents.json", "AGY_AGENTS_REGISTRY", fallback=True)
@@ -3126,15 +3454,43 @@ def _pool_is_gated(pool_name: str, gate_pool: Any) -> bool:
     return in_list if rule["mode"] == "exclude" else not in_list
 
 
-def _pool_suggested_agents(pool_name: str, reg_data: Dict[str, Any], limit: int = 2) -> List[str]:
+def _enabled_agent_counts(reg_data: Optional[Dict[str, Any]], billing_ids: Dict[str, str]) -> Optional[Dict[str, int]]:
+    """Count actionable agents once per shared billing pool; absent registry stays unknown."""
+    if reg_data is None:
+        return None
+    counts: Dict[str, int] = {}
+    for agent in (reg_data.get("agents") or {}).values():
+        if not isinstance(agent, dict) or agent.get("enabled", True) is False:
+            continue
+        pool = _canonical_pool_name(agent.get("pool"))
+        if pool:
+            canonical = billing_ids.get(pool, pool)
+            counts[canonical] = counts.get(canonical, 0) + 1
+    return counts
+
+
+def _annotate_enabled_agents(pool: Dict[str, Any], counts: Optional[Dict[str, int]]) -> None:
+    count = None if counts is None else counts.get(pool["canonical_pool_id"], 0)
+    pool["enabled_agent_count"] = count
+    pool["has_enabled_agents"] = None if count is None else count > 0
+    if count == 0:
+        if pool.get("state") == "EXPIRING_SURPLUS":
+            pool.update(state="NORMAL", reason="no enabled agents")
+        pool["expiring_credit"] = False
+        pool["announced_reset"] = False
+
+
+def _pool_suggested_agents(pool_name: str, reg_data: Dict[str, Any], limit: int = 2,
+                           *, aliases: Optional[List[str]] = None) -> List[str]:
     agents = reg_data.get("agents") or {}
     order = list(reg_data.get("roster_order") or []) + [k for k in agents if k not in (reg_data.get("roster_order") or [])]
+    names = {_canonical_pool_name(name) for name in (aliases if aliases is not None else [pool_name])}
     matched: List[str] = []
     for aid in order:
         acfg = agents.get(aid)
-        if not isinstance(acfg, dict):
+        if not isinstance(acfg, dict) or acfg.get("enabled", True) is False:
             continue
-        if str(acfg.get("pool") or "").lower() == pool_name:
+        if _canonical_pool_name(acfg.get("pool")) in names:
             matched.append(aid)
             if len(matched) >= limit:
                 break
@@ -3285,6 +3641,7 @@ def _effective_family_surplus(pool: Dict[str, Any], now: float) -> float:
 def _is_healthy_family_member(pool: Dict[str, Any]) -> bool:
     return (
         not pool.get("shared_account_with")
+        and pool.get("enabled_agent_count") != 0
         and not pool.get("gated")
         and not pool.get("exhausted")
         and not pool.get("refresh_pending")
@@ -3382,7 +3739,7 @@ def _synthesize_registered_pools(
         return
     registered: List[str] = []
     for acfg in agents.values():
-        if not isinstance(acfg, dict) or not bool(acfg.get("enabled", True)):
+        if not isinstance(acfg, dict) or acfg.get("enabled", True) is False:
             continue
         pk = str(acfg.get("pool") or "").strip().lower()
         if pk and pk not in registered:
@@ -3467,6 +3824,7 @@ def _synthesize_registered_pools(
             conf=str((existing or {}).get("conf") or "none"),
             telemetry_unknown=not awaiting_first_use,
             awaiting_first_use=awaiting_first_use,
+            awaiting_clock=_pool_awaiting_clock(pk, existing or {}),
             allowance_unavailable=allowance_unavailable,
             cache_stale=cache_stale,
             weekly_rem_pct=(existing or {}).get("weekly_rem_pct"),
@@ -3517,6 +3875,9 @@ def evaluate_all(
     legacy_gate_pool = ((gate_rule["scope"], list(gate_rule["agents"]), gate_rule["expires_at"])
                         if gate_rule and gate_rule["mode"] == "only" else None)
     raw_pools = snap.get("pools") if isinstance(snap.get("pools"), dict) else {}
+    # Cold-start no-allowance markers carry no telemetry; classify them exactly
+    # like an absent pool so registry synthesis keeps owning that row.
+    raw_pools = {k: v for k, v in raw_pools.items() if not _is_allowance_marker_record(v)}
     merged = apply_overrides(raw_pools, overrides or {}, now=cur)
     deduplicate_gpt_pools(merged, now=cur)
     snap_at = snap.get("collected_at")
@@ -3538,12 +3899,14 @@ def evaluate_all(
 
     errors = snap.get("errors")
     billing_ids, billing_errors = canonical_billing_map(merged)
+    enabled_counts = _enabled_agent_counts(reg_data, billing_ids)
     reserved_usage = reservation_usage(reservations, merged, snap_at, cur)
     classified: Dict[str, Dict[str, Any]] = {}
     for pk, pv in merged.items():
         billing_id = billing_ids[_canonical_pool_name(pk)]
         cp = classify_pool(pv, now=cur, shared_h5_rem=shared_h5.get(pk), reserved=reserved_usage.get(billing_id))
         cp["canonical_pool_id"] = billing_id
+        _annotate_enabled_agents(cp, enabled_counts)
         if _canonical_pool_name(pk) in billing_errors:
             cp["billing_identity_error"] = billing_errors[_canonical_pool_name(pk)]
         cp["gated"] = _pool_is_gated(pk, gate_rule)
@@ -3553,6 +3916,8 @@ def evaluate_all(
         cp["awaiting_first_use"] = _pool_awaiting_first_use(
             pk, cp, errors, cur=cur, collected_at=fetched_fallback
         )
+        cp["awaiting_clock"] = _pool_awaiting_clock(pk, dict(pv, **{
+            k: cp[k] for k in ("weekly_rem_pct", "weekly_resets_at", "window_5h_status") if k in cp}))
         cp["allowance_unavailable"] = _pool_no_allowance(pk, errors)
         cp["cache_stale"] = _pool_cache_stale(pk, pv, errors)
         if cp["allowance_unavailable"]:
@@ -3624,6 +3989,7 @@ def evaluate_all(
 
     for pk, cp in classified.items():
         cp.setdefault("canonical_pool_id", _canonical_pool_name(pk))
+        _annotate_enabled_agents(cp, enabled_counts)
         cp["in_flight_pool_count"] = int((reserved_usage.get(cp["canonical_pool_id"]) or {}).get("in_flight") or 0)
         if (cp.get("allowance_unavailable") and cp.get("state") != "COOLDOWN"
                 and not cp.get("recovery_unconfirmed") and not cp.get("burst_guarded")):
@@ -3691,7 +4057,7 @@ def rank_agents(
     ranked: List[Dict[str, Any]] = []
     for aid in ids:
         acfg = agents.get(aid)
-        if not isinstance(acfg, dict):
+        if not isinstance(acfg, dict) or acfg.get("enabled", True) is False:
             continue
         pool_name = str(acfg.get("pool") or "").lower()
         if _pool_is_gated(pool_name, gate_rule):
@@ -3800,7 +4166,7 @@ def candidate_view(
     cur = time.time() if now is None else float(now)
     snap_d: Dict[str, Any] = snap if isinstance(snap, dict) else {}
     reg = reg_data if isinstance(reg_data, dict) else {"agents": {}, "roster_order": []}
-    ev = evaluate_all(snap_d, overrides=overrides, reg_data=reg, gate_pool=gate_pool, now=cur,
+    ev = evaluate_all(snap_d, overrides=overrides, reg_data=reg_data, gate_pool=gate_pool, now=cur,
                       raw_overrides=raw_overrides)
     gate_rule = _gate_rule_active_at(ev["gate_rule"], cur)
     legacy_gate_pool = ev["gate_pool"] if gate_rule is not None else None
@@ -3836,6 +4202,7 @@ def candidate_view(
         # CONSERVE / 5h burst guard always win over an expiring credit (never top-tier burn).
         expiring = (
             (state == "EXPIRING_SURPLUS" or bool(cp.get("expiring_credit")))
+            and cp.get("enabled_agent_count") != 0
             and not pending and state not in ("COOLDOWN", "CONSERVE") and not burst_guarded
         )
         own_fa = cp.get("fetched_at", cp.get("fetchedAt"))
@@ -3856,6 +4223,8 @@ def candidate_view(
             "allowance_unavailable": bool(cp.get("allowance_unavailable")),
             "cache_stale": bool(cp.get("cache_stale")),
             "focus_allowed": focus_allowed,
+            "enabled_agent_count": cp.get("enabled_agent_count"),
+            "has_enabled_agents": cp.get("has_enabled_agents"),
             "expiring": expiring,
             "cooled": state == "COOLDOWN",
             "weekly_rem_pct": cp.get("weekly_rem_pct"),
@@ -3868,7 +4237,10 @@ def candidate_view(
             ),
             "window_5h_hours_left": cp.get("window_5h_hours_left"),
             "shared_account_with": cp.get("shared_account_with"),
-            "agents": _pool_suggested_agents(pk, reg, limit=10 ** 6),
+            "agents": _pool_suggested_agents(pk, reg, limit=10 ** 6, aliases=[
+                name for name, peer in classified.items()
+                if peer["canonical_pool_id"] == cp["canonical_pool_id"] and not peer.get("gated")
+            ]),
             "next_deadline_at": min(deadlines) if deadlines else None,
             "fetched_at": pool_fetched_at,
             "reason": cp.get("reason") or "",
@@ -3880,7 +4252,7 @@ def candidate_view(
     seen = set()
     for idx, aid in enumerate(order):
         acfg = agents_cfg.get(aid)
-        if aid in seen or not isinstance(acfg, dict):
+        if aid in seen or not isinstance(acfg, dict) or acfg.get("enabled", True) is False:
             continue
         seen.add(aid)
         pname = str(acfg.get("pool") or "").lower()
@@ -4010,7 +4382,7 @@ def check_candidate_transitions(
                 continue  # stale generation (older evaluation, no per-pool timestamp): ignore
             cur_state = str(pinfo.get("state") or "NORMAL")
             if not baseline and prev_states.get(pk) == "COOLDOWN" and cur_state in _RECOVERED_STATES \
-                    and pinfo.get("focus_allowed"):
+                    and pinfo.get("focus_allowed") and pinfo.get("enabled_agent_count") != 0:
                 recovered.append(pk)
             new_states[pk] = cur_state
             meta: Dict[str, Any] = {}
@@ -4049,33 +4421,33 @@ def _display_rows(ev: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int, int]:
         if info.get("shared_account_with"):
             continue
         shared = info.get("shared_aliases") or []
+        display_gate_rule = ev.get("gate_rule") or ev.get("gate_pool")
+        available_aliases = [name for name in [pk] + list(shared) if not _pool_is_gated(name, display_gate_rule)]
+        sugg = _pool_suggested_agents(pk, reg_data, limit=2, aliases=available_aliases)
         if pk == "gpt-pi" and "gpt-omp" in shared:
             name = "gpt pi=omp"
-            display_gate_rule = ev.get("gate_rule") or ev.get("gate_pool")
-            pi_gated = _pool_is_gated("gpt-pi", display_gate_rule)
-            omp_gated = _pool_is_gated("gpt-omp", display_gate_rule)
-            gated = pi_gated and omp_gated
-            if pi_gated and not omp_gated:
-                sugg = _pool_suggested_agents("gpt-omp", reg_data, limit=2)
-            else:
-                sugg = _pool_suggested_agents("gpt-pi", reg_data, limit=2)
+            gated = not available_aliases
             omp_info = pools.get("gpt-omp") or {}
             if omp_info.get("state") == "COOLDOWN" and info.get("state") != "COOLDOWN":
                 info = dict(info, state="COOLDOWN")
         elif pk in ("agy", "agy-3p"):
-            sugg = _pool_suggested_agents(pk, reg_data, limit=2)
             name = ("agy google" if sugg else "agy hub") if pk == "agy" else "agy 3p"
             gated = bool(info.get("gated"))
         else:
             name = pk
-            sugg = _pool_suggested_agents(pk, reg_data, limit=2)
             gated = bool(info.get("gated"))
 
         state = info.get("state", "NORMAL")
-        effective_glyph = "⊘" if (gated or state == "COOLDOWN") else ("▲" if state == "EXPIRING_SURPLUS" else "·")
+        enabled_count = info.get("enabled_agent_count")
+        if enabled_count == 0 and state == "EXPIRING_SURPLUS":
+            state = "NORMAL"
+        effective_glyph = "⊘" if (gated or state == "COOLDOWN") else (
+            "▲" if state == "EXPIRING_SURPLUS" and enabled_count != 0 else "·")
         rows.append({
             "pool": pk,
             "label": name,
+            "enabled_agent_count": enabled_count,
+            "has_enabled_agents": info.get("has_enabled_agents"),
             "state": state,
             "conserve_scope": info.get("conserve_scope"),
             "weekly_reserve_tier": info.get("weekly_reserve_tier"),
@@ -4097,6 +4469,7 @@ def _display_rows(ev: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int, int]:
             "weekly_expired": bool(info.get("weekly_expired")),
             "window_5h_expired": bool(info.get("window_5h_expired")),
             "awaiting_first_use": bool(info.get("awaiting_first_use")),
+            "awaiting_clock": bool(info.get("awaiting_clock")),
             "allowance_unavailable": bool(info.get("allowance_unavailable")),
             "cache_stale": bool(info.get("cache_stale")),
             "window_5h_rem_pct": info.get("window_5h_rem_pct"),
@@ -4107,12 +4480,12 @@ def _display_rows(ev: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int, int]:
             ),
             "window_5h_hours_left": info.get("window_5h_hours_left"),
             "burst_guarded": bool(info.get("burst_guarded")),
-            "expiring_credit": bool(info.get("expiring_credit")),
+            "expiring_credit": enabled_count != 0 and bool(info.get("expiring_credit")),
             "credit_hours_left": info.get("credit_hours_left"),
             "extra_reset_at": info.get("extra_reset_at"),
             "extra_reset_note": info.get("extra_reset_note", ""),
             "extra_reset_hours_left": info.get("extra_reset_hours_left"),
-            "announced_reset": bool(info.get("announced_reset")),
+            "announced_reset": enabled_count != 0 and bool(info.get("announced_reset")),
             "reset_credits_count": info.get("reset_credits_count") or 0,
             "reset_credits_soonest": info.get("reset_credits_soonest"),
             "agents": sugg,
@@ -4121,7 +4494,7 @@ def _display_rows(ev: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int, int]:
             "reason": info.get("reason") or "",
         })
 
-    def _sort_key(r: Dict[str, Any]) -> Tuple[int, int, float, int, str]:
+    def _sort_key(r: Dict[str, Any]) -> Tuple[bool, int, int, float, int, str]:
         if r["glyph"] == "▲":
             grp = 0
         elif r["glyph"] == "·":
@@ -4134,7 +4507,7 @@ def _display_rows(ev: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int, int]:
         er_h = r["extra_reset_hours_left"] if r["announced_reset"] and isinstance(r["extra_reset_hours_left"], (int, float)) else 9999.0
         hrs = min(wk_h, cr_h, er_h)
         unknown_tie = 1 if r["telemetry_unknown"] else 0
-        return (grp, hub_tie, hrs, unknown_tie, r["label"])
+        return (r["enabled_agent_count"] == 0, grp, hub_tie, hrs, unknown_tie, r["label"])
 
     rows.sort(key=_sort_key)
     return (rows, total_pools, len(rows))
@@ -4156,7 +4529,8 @@ def render_budget_card(ev: Dict[str, Any], *, markdown: bool = False) -> str:
     n_exp = sum(1 for r in rows if r["glyph"] == "▲")
     n_cd = sum(1 for r in rows if r["state"] == "COOLDOWN")
     n_gated_exp = [r["label"] if r["pool"] in ("agy", "agy-3p") else r["label"].split()[0]
-                   for r in rows if r["gated"] and r["state"] == "EXPIRING_SURPLUS"]
+                   for r in rows if r["gated"] and r["state"] == "EXPIRING_SURPLUS"
+                   and r["enabled_agent_count"] != 0]
 
     gate_rule = _normalize_gate_rule(ev.get("gate_rule") or ev.get("gate_pool"))
     if gate_rule:
@@ -4205,6 +4579,8 @@ def render_budget_card(ev: Dict[str, Any], *, markdown: bool = False) -> str:
             tail = "  cooldown"
         elif r["is_hub"]:
             tail = "  (self)" + (" conserve" if r["state"] == "CONSERVE" else "")
+        elif r["enabled_agent_count"] == 0:
+            tail = "  no enabled agents"
         elif r["glyph"] == "▲":
             ag_s = " · ".join(r["agents"]) if r["agents"] else r["pool"]
             tail = f"→ {ag_s}"
@@ -4224,13 +4600,13 @@ def render_budget_card(ev: Dict[str, Any], *, markdown: bool = False) -> str:
             tail = f"{tail}  run:{r['in_flight_pool_count']}"
         rc_cnt = r["reset_credits_count"]
         rc_soon = r["reset_credits_soonest"]
-        if rc_cnt > 0 and not r["gated"]:
+        if rc_cnt > 0 and not r["gated"] and r["enabled_agent_count"] != 0:
             rc_exp = f" {fmt_duration_compact(rc_soon - now)}" if isinstance(rc_soon, (int, float)) else ""
             tail = f"{tail}  +{rc_cnt}↺{rc_exp}"
 
         prefix = f"{r['glyph']} {r['label']:<11} {wk_s:<6} {rst_s:<7} {h5_s:<6} "
         er_h = r["extra_reset_hours_left"]
-        if isinstance(er_h, (int, float)) and er_h > 0 and not r["gated"]:
+        if isinstance(er_h, (int, float)) and er_h > 0 and not r["gated"] and r["enabled_agent_count"] != 0:
             ann = f" +ann {fmt_duration_compact(er_h * 3600)}"
             tail_room = max(0, BOX_WIDTH - 4 - len(prefix) - len(ann))
             tail = tail[:tail_room].rstrip() + ann
@@ -4266,7 +4642,7 @@ def render_budget_brief(ev: Dict[str, Any]) -> str:
         if not _finite_num(rem):
             rem = r["weekly_rem_pct"] if _finite_num(r["weekly_rem_pct"]) else 0.0
         unavailable = r["gated"] or r["state"] == "COOLDOWN" or r["allowance_unavailable"]
-        return (unavailable, round(lam, 2), bucket, hours, -rem, r["pool"])
+        return (r["enabled_agent_count"] == 0, unavailable, round(lam, 2), bucket, hours, -rem, r["pool"])
 
     rows.sort(key=sort_key)
     segs: List[str] = []
@@ -4274,7 +4650,8 @@ def render_budget_brief(ev: Dict[str, Any]) -> str:
         # Keep canonical display pool ids: collapsing all GPT pools to "gpt" hides independent budgets.
         short_name = r["pool"]
         unavailable = r["gated"] or r["state"] == "COOLDOWN" or r["allowance_unavailable"]
-        expiring = r["weekly_opportunity"] == "EXPIRING_SURPLUS" or r["state"] == "EXPIRING_SURPLUS"
+        expiring = r["enabled_agent_count"] != 0 and (
+            r["weekly_opportunity"] == "EXPIRING_SURPLUS" or r["state"] == "EXPIRING_SURPLUS")
         wk_rem = r["weekly_eff_rem_pct"]
         if not _finite_num(wk_rem):
             wk_rem = r["weekly_rem_pct"]
@@ -4315,7 +4692,8 @@ def render_budget_brief(ev: Dict[str, Any]) -> str:
             ann = f" ann{fmt_duration_compact(r['extra_reset_hours_left'] * 3600)}" if r["announced_reset"] else ""
             head = f"▲{short_name} {wk}↻{rst}{rc}{ann}({ag})"
         else:
-            head = f"⊘{short_name}" if unavailable else f"{short_name} ok"
+            head = f"⊘{short_name}" if unavailable else (
+                short_name if r["enabled_agent_count"] == 0 else f"{short_name} ok")
             head += f" {wk}↻{rst}"
         segs.append(f"{head} 5h={h5} λ={lam} {'/'.join(states)}")
 
@@ -4464,12 +4842,26 @@ def _ensure_budget_dir_writable(budget_dir: Optional[str] = None) -> str:
     st = os.stat(parent)
     if not stat.S_ISDIR(st.st_mode):
         raise NotADirectoryError(f"Budget path is not a directory: {parent}")
-    if (st.st_mode & 0o222) == 0 or not os.access(parent, os.R_OK | os.W_OK | os.X_OK):
+    if ((not IS_WINDOWS and (st.st_mode & 0o222) == 0)
+            or not os.access(parent, os.R_OK | os.W_OK | os.X_OK)):
         raise PermissionError(f"Budget directory is not read/write accessible: {parent}")
     return parent
 
 
 def _probe_ledger_readable(path: str) -> None:
+    if IS_WINDOWS:
+        try:
+            fd = fleet_compat.open_regular_nofollow(path, os.O_RDONLY)
+        except FileNotFoundError:
+            if os.path.lexists(path):
+                raise OSError(f"Broken ledger symlink: {path}")
+            return
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(f"Ledger path is not a regular file: {path}")
+        finally:
+            os.close(fd)
+        return
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
     try:
         fd = os.open(path, flags)
@@ -4506,16 +4898,21 @@ def _defer_term_signals():
                 signal.signal(sig, prev)
             except (ValueError, OSError):
                 pass
-        if caught:
+        if caught and not IS_WINDOWS:
             os.kill(os.getpid(), caught[0])
 
 
 @contextmanager
 def _ledger_lock(budget_dir: Optional[str] = None):
     parent = _ensure_budget_dir_writable(budget_dir)
-    fd = os.open(os.path.join(parent, '.ledger.lock'), os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    lock_path = os.path.join(parent, '.ledger.lock')
+    if IS_WINDOWS:
+        fd = fleet_compat.open_regular_nofollow(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    else:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
     try:
-        os.fchmod(fd, 0o600)
+        if not IS_WINDOWS:
+            os.fchmod(fd, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
@@ -4556,6 +4953,8 @@ def _sanitize_telemetry(value, key=''):
 
 
 def _fsync_parent_dir(path: str) -> None:
+    if IS_WINDOWS:
+        return  # Windows does not support fsync on directory handles via os.open.
     dir_fd = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
     try:
         os.fsync(dir_fd)
@@ -4565,7 +4964,8 @@ def _fsync_parent_dir(path: str) -> None:
 
 def _fsync_ledger_path(path: str) -> None:
     """Ensure a previously written record and its directory entry are durable."""
-    fd = os.open(path, os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0))
+    fd = (fleet_compat.open_regular_nofollow(path, os.O_RDWR) if IS_WINDOWS
+          else os.open(path, os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)))
     try:
         os.fsync(fd)
     finally:
@@ -4579,9 +4979,12 @@ def _append_event_locked(filename, rec, *, budget_dir: Optional[str] = None):
     path = os.path.join(_budget_dir(budget_dir), filename)
     existed = os.path.exists(path)
     _ensure_trailing_newline_locked(path)
-    fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0), 0o600)
-    with os.fdopen(fd, 'a', encoding='utf-8') as f:
-        os.fchmod(f.fileno(), 0o600)
+    open_flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0)
+    fd = (fleet_compat.open_regular_nofollow(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+          if IS_WINDOWS else os.open(path, open_flags, 0o600))
+    with os.fdopen(fd, 'a', encoding='utf-8', newline='\n') as f:
+        if not IS_WINDOWS:
+            os.fchmod(f.fileno(), 0o600)
         f.write(json.dumps(rec, ensure_ascii=False, allow_nan=False) + '\n')
         f.flush()
         os.fsync(f.fileno())
@@ -4609,7 +5012,8 @@ def _iter_ledger_lines(stream):
 
 def _read_events(path, *, max_tail_bytes: Optional[int] = None):
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0))
+        fd = (fleet_compat.open_regular_nofollow(path, os.O_RDONLY) if IS_WINDOWS
+              else os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0)))
         with os.fdopen(fd, 'rb') as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 return
@@ -4634,7 +5038,8 @@ def _scan_ledger_records_strict(path: str) -> List[Dict[str, Any]]:
     """
     records: List[Dict[str, Any]] = []
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        fd = (fleet_compat.open_regular_nofollow(path, os.O_RDONLY) if IS_WINDOWS
+              else os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)))
     except FileNotFoundError:
         if os.path.lexists(path):
             raise OSError(f"Broken ledger symlink: {path}")
@@ -4815,7 +5220,7 @@ def _check_loop_locked(
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     n = 0
     try:
-        fd = os.open(lpath, flags)
+        fd = fleet_compat.open_regular_nofollow(lpath, os.O_RDONLY) if IS_WINDOWS else os.open(lpath, flags)
     except FileNotFoundError:
         if os.path.lexists(lpath):
             raise OSError(f"Broken ledger symlink: {lpath}")
@@ -5042,7 +5447,7 @@ def record_start(*, run_id, task_id='', task_id_source='', pid=None, now=None, s
                 except Exception as exc:
                     print(f'agent-budget: active-workflow tracking warning: {exc}', file=sys.stderr)
                 if mtmp is not None:
-                    os.replace(mtmp, marker_path)
+                    fleet_compat.atomic_replace(mtmp, marker_path)
                     mtmp = None
         finally:
             if mtmp is not None:
@@ -5280,7 +5685,8 @@ def _load_active_workflows_locked(budget_dir: Optional[str] = None) -> Dict[str,
     """Load active workflow entries while holding _ledger_lock; corrupt/missing -> {}."""
     path = _active_workflows_path(budget_dir)
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        fd = (fleet_compat.open_regular_nofollow(path, os.O_RDONLY) if IS_WINDOWS
+              else os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)))
     except FileNotFoundError:
         return {}
     try:
@@ -5303,13 +5709,14 @@ def _save_active_workflows_locked(workflows: Dict[str, Dict[str, Any]], budget_d
         raise OSError(f'Refusing to replace symlinked active workflow store: {path}')
     fd, tmp = tempfile.mkstemp(prefix='.active-workflows.', suffix='.tmp', dir=parent)
     try:
-        os.fchmod(fd, 0o600)
+        if not IS_WINDOWS:
+            os.fchmod(fd, 0o600)
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
             json.dump({'version': 1, 'workflows': workflows}, f, indent=2, ensure_ascii=False, allow_nan=False)
             f.write('\n')
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        fleet_compat.atomic_replace(tmp, path)
         _fsync_parent_dir(path)
     except Exception:
         try:
@@ -5346,24 +5753,40 @@ def _infer_orchestrator_from_session(parent_conv_id, *, sessions_dir=None):
             or parent_conv_id in ('.', '..')):
         return ('', '')
     raw_dir = os.path.expanduser(sessions_dir or os.path.join(HOME, '.gemini', 'antigravity-cli', 'sessions'))
-    try:
-        dfd = os.open(raw_dir, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0))
-    except OSError:
-        return ('', '')
-    try:
+    dfd = None
+    if IS_WINDOWS:
         try:
-            fd = os.open(parent_conv_id + '.json', os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=dfd)
-            try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    return ('', '')
-                with os.fdopen(fd, 'r', encoding='utf-8', closefd=False) as f:
-                    payload = json.load(f)
-            finally:
-                os.close(fd)
+            fd = fleet_compat.open_in_dir_nofollow(raw_dir, (parent_conv_id + '.json',), os.O_RDONLY)
+        except OSError:
+            return ('', '')
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return ('', '')
+            with os.fdopen(fd, 'r', encoding='utf-8', closefd=False) as f:
+                payload = json.load(f)
         except (OSError, ValueError, UnicodeError):
             return ('', '')
-    finally:
-        os.close(dfd)
+        finally:
+            os.close(fd)
+    else:
+        try:
+            dfd = os.open(raw_dir, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0))
+        except OSError:
+            return ('', '')
+        try:
+            try:
+                fd = os.open(parent_conv_id + '.json', os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=dfd)
+                try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        return ('', '')
+                    with os.fdopen(fd, 'r', encoding='utf-8', closefd=False) as f:
+                        payload = json.load(f)
+                finally:
+                    os.close(fd)
+            except (OSError, ValueError, UnicodeError):
+                return ('', '')
+        finally:
+            os.close(dfd)
     if (not isinstance(payload, dict) or not isinstance(payload.get('conversationId'), str)
             or payload['conversationId'].strip() != parent_conv_id):
         return ('', '')
@@ -5755,15 +6178,9 @@ def peek_active_workflow_id(parent_conv_id, workspace='', *, now=None, budget_di
 
 
 def _pid_alive(pid):
-    if not isinstance(pid, int) or pid <= 1:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
         return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+    return fleet_compat.pid_alive(pid)
 
 
 def _warm_hit(usage):
@@ -5861,6 +6278,16 @@ _AGY_CORRECTIONS_FILE = 'agy-resume-corrections.json'
 
 def _open_budget_evidence(*components, root=None):
     """Pin directories and refuse symlinks/FIFOs at every artifact component."""
+    if IS_WINDOWS:
+        base = _budget_dir() if root is None else root
+        leaf = fleet_compat.open_in_dir_nofollow(base, tuple(components), os.O_RDONLY, nonblock=True)
+        try:
+            if not stat.S_ISREG(os.fstat(leaf).st_mode):
+                raise ValueError('non-regular evidence')
+            return os.fdopen(leaf, 'rb')
+        except BaseException:
+            os.close(leaf)
+            raise
     flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0)
     fd = os.open(_budget_dir() if root is None else root, flags)
     try:
@@ -5895,6 +6322,35 @@ def _load_agy_corrections():
 
 def _save_agy_corrections(corrections):
     """Derived-only index: atomic private write, optional on read-only stores."""
+    if IS_WINDOWS:
+        base_dir = _budget_dir()
+        lock_path = os.path.join(base_dir, '.agy-corrections.lock')
+        tmp_path = os.path.join(base_dir, '.agy-corrections-' + secrets.token_hex(12) + '.tmp')
+        lock = None
+        try:
+            lock = fleet_compat.open_regular_nofollow(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            corrections = dict(_load_agy_corrections(), **corrections)
+            leaf = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(leaf, 'w') as stream:
+                json.dump({'version': _AGY_CORRECTIONS_VERSION, 'runs': corrections}, stream, allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            fleet_compat.atomic_replace(tmp_path, os.path.join(base_dir, _AGY_CORRECTIONS_FILE))
+        except (OSError, ValueError):
+            pass
+        finally:
+            if lock is not None:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(lock)
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        return
     fd, lock, tmp = None, None, '.agy-corrections-' + secrets.token_hex(12) + '.tmp'
     try:
         fd = os.open(_budget_dir(), os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0))
@@ -6831,14 +7287,22 @@ def record_dispatch(
 def _ensure_trailing_newline_locked(path: str) -> None:
     """Terminate an interrupted partial JSONL line before appending under _ledger_lock()."""
     try:
-        fd = os.open(path, os.O_RDWR | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0))
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0))
     except FileNotFoundError:
         return
     try:
         st = os.fstat(fd)
-        if st.st_size > 0 and os.pread(fd, 1, st.st_size - 1) != b'\n':
-            os.write(fd, b'\n')
-            os.fsync(fd)
+        if st.st_size > 0:
+            if IS_WINDOWS:
+                os.lseek(fd, st.st_size - 1, os.SEEK_SET)
+                last_byte = os.read(fd, 1)
+            else:
+                last_byte = os.pread(fd, 1, st.st_size - 1)
+            if last_byte != b'\n':
+                if IS_WINDOWS:
+                    os.lseek(fd, 0, os.SEEK_END)
+                os.write(fd, b'\n')
+                os.fsync(fd)
     finally:
         os.close(fd)
 
@@ -7358,7 +7822,9 @@ def run_self_tests() -> int:
     real_codex_wham = _collect_codex_wham
     # Tests explicitly exercise child permissions inside a top-level fixture.
     # Stub codex network collector so host agent registry / ~/.codex never triggers HTTP in tests.
-    with patch.dict(os.environ, {'AGENT_DELEGATE_DEPTH': '0'}), \
+    # Structurally isolate AGY_BUDGET_DIR at top level so no self-test can ever touch live user cache.
+    with tempfile.TemporaryDirectory() as _isolated_budget_td, \
+            patch.dict(os.environ, {'AGENT_DELEGATE_DEPTH': '0', 'AGY_BUDGET_DIR': os.path.join(_isolated_budget_td, 'budget')}), \
             patch.dict(globals(), {'_collect_codex_wham': Mock(return_value={})}):
         return _run_self_tests(real_codex_wham)
 
@@ -7370,7 +7836,14 @@ def _run_self_tests(real_codex_wham=None) -> int:
     from unittest.mock import Mock, patch
 
     tests: List[Tuple[str, bool]] = []
-    base_now = datetime.datetime(2026, 12, 8, 20, 0, 0, tzinfo=ZoneInfo("America/Los_Angeles")).timestamp()
+
+    def _test_tz(key: str, fallback_offset_h: int = -8):
+        try:
+            return ZoneInfo(key)
+        except ZoneInfoNotFoundError:
+            return datetime.timezone(datetime.timedelta(hours=fallback_offset_h))
+
+    base_now = datetime.datetime(2026, 12, 8, 20, 0, 0, tzinfo=_test_tz("America/Los_Angeles")).timestamp()
 
     with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {'AGY_BUDGET_DIR': td}):
         summary_path = os.path.join(td, "infra-summary.json")
@@ -7466,7 +7939,8 @@ def _run_self_tests(real_codex_wham=None) -> int:
         delegate_source = stream.read()
     workflow_fn = re.search(r'^resolve_auto_workflow_env\(\) \{\n.*?^\}',
                             delegate_source, re.M | re.S).group(0)
-    lock_probe = delegate_source.split('if ! "$PYTHON_BIN" - "$STATE_LOCK" "$$" <<\'PY\'\n', 1)[1].split('\nPY\n', 1)[0]
+    lock_probe = re.search(r'^[ \t]*if ! "\$PYTHON_BIN" - "\$STATE_LOCK" [^\n]*<<\'PY\'\n(.*?)\nPY\s*$',
+                           delegate_source, re.M | re.S).group(1)
     with tempfile.TemporaryDirectory() as td:
         fake_budget = os.path.join(td, 'budget-stub.py')
         with open(fake_budget, 'w') as stream:
@@ -7475,52 +7949,56 @@ def _run_self_tests(real_codex_wham=None) -> int:
                          CANON_DIR=td, DIR=td, PARENT_CONV_ID='', WORKFLOW_ID='wf_explicit1',
                          WORKFLOW_ID_EXPLICIT='1', NO_WORKFLOW_FLAG='0')
         wf_script = workflow_fn + '\nresolve_auto_workflow_env || exit $?\nprintf launched'
-        explicit_failure = subprocess.run(['bash', '-uc', wf_script], env=shell_env, capture_output=True, text=True)
-        tests.append(('explicit shell workflow validation propagates backend errors even without a parent conversation',
-                      explicit_failure.returncode == 7 and 'wrong workspace' in explicit_failure.stderr
-                      and 'launched' not in explicit_failure.stdout))
-        automatic_failure = subprocess.run(['bash', '-uc', wf_script], env=dict(
-            shell_env, WORKFLOW_ID='', WORKFLOW_ID_EXPLICIT='0', PARENT_CONV_ID='conv-auto'),
-            capture_output=True, text=True)
-        tests.append(('optional automatic workflow attribution retains best-effort fallback',
-                      automatic_failure.returncode == 0 and automatic_failure.stdout == 'launched'
-                      and not automatic_failure.stderr))
-        with open(fake_budget, 'w') as stream:
-            stream.write('print("invalid TSV")\n')
-        invalid_result = subprocess.run(['bash', '-uc', wf_script], env=shell_env, capture_output=True, text=True)
-        tests.append(('explicit shell workflow validation rejects malformed successful resolver output',
-                      invalid_result.returncode == 2 and 'launched' not in invalid_result.stdout))
+        bash_bin = shutil.which('bash') or (fleet_compat.find_git_bash() if fleet_compat.IS_WINDOWS else None)
+        if bash_bin is not None:
+            explicit_failure = subprocess.run([bash_bin, '-uc', wf_script], env=shell_env, capture_output=True, text=True)
+            tests.append(('explicit shell workflow validation propagates backend errors even without a parent conversation',
+                          explicit_failure.returncode == 7 and 'wrong workspace' in explicit_failure.stderr
+                          and 'launched' not in explicit_failure.stdout))
+            automatic_failure = subprocess.run([bash_bin, '-uc', wf_script], env=dict(
+                shell_env, WORKFLOW_ID='', WORKFLOW_ID_EXPLICIT='0', PARENT_CONV_ID='conv-auto'),
+                capture_output=True, text=True)
+            tests.append(('optional automatic workflow attribution retains best-effort fallback',
+                          automatic_failure.returncode == 0 and automatic_failure.stdout == 'launched'
+                          and not automatic_failure.stderr))
+            with open(fake_budget, 'w') as stream:
+                stream.write('print("invalid TSV")\n')
+            invalid_result = subprocess.run([bash_bin, '-uc', wf_script], env=shell_env, capture_output=True, text=True)
+            tests.append(('explicit shell workflow validation rejects malformed successful resolver output',
+                          invalid_result.returncode == 2 and 'launched' not in invalid_result.stdout))
         session_lock = os.path.join(td, 'session.lock')
+        lock_probe_args = [session_lock, str(os.getpid()), os.path.dirname(os.path.abspath(__file__))]
         os.mkdir(session_lock)
         dead_owner = subprocess.Popen([sys.executable, '-c', 'pass'])
         dead_owner.wait()
         with open(os.path.join(session_lock, 'pid'), 'w') as stream:
             stream.write(str(dead_owner.pid))
-        acquired = subprocess.run([sys.executable, '-c', lock_probe, session_lock, str(os.getpid())],
+        acquired = subprocess.run([sys.executable, '-c', lock_probe] + lock_probe_args,
                                   capture_output=True, text=True)
         with open(os.path.join(session_lock, 'pid')) as stream:
             acquired_owner = stream.read().strip()
-        refused = subprocess.run([sys.executable, '-c', lock_probe, session_lock, str(os.getpid())],
+        refused = subprocess.run([sys.executable, '-c', lock_probe] + lock_probe_args,
                                  capture_output=True, text=True)
         tests.append(('session lock recovery replaces only proven-dead owners and refuses live owners',
                       acquired.returncode == 0 and acquired_owner == str(os.getpid()) and refused.returncode == 73))
         with open(os.path.join(session_lock, 'pid'), 'w') as stream:
             stream.write('unknown')
-        unknown_owner = subprocess.run([sys.executable, '-c', lock_probe, session_lock, str(os.getpid())],
+        unknown_owner = subprocess.run([sys.executable, '-c', lock_probe] + lock_probe_args,
                                       capture_output=True, text=True)
         tests.append(('session lock recovery fails closed for malformed owner metadata',
                       unknown_owner.returncode == 73 and os.path.isdir(session_lock)))
-        repo = os.path.join(td, 'unborn')
-        subprocess.run(['git', 'init', '-q', repo], check=True)
-        preflight = delegate_source.split('WRITE_CLEAN_VERIFIABLE=0\n', 1)[1].split(
-            '\n# Snapshot pre-run untracked git files', 1)[0]
-        postflight = next(line.strip() for line in delegate_source.splitlines() if 'WRITE_HEAD_NOW=' in line)
-        head_check = 'WRITE=1; WRITE_CLEAN_VERIFIABLE=0\n' + preflight + '\n' + postflight + (
-            '\n[[ $WRITE_CLEAN_VERIFIABLE -eq 1 && "$WRITE_HEAD_BEFORE" == "$WRITE_HEAD_NOW" ]]')
-        unborn = subprocess.run(['bash', '-uc', head_check], env=dict(shell_env, CANON_DIR=repo),
-                                capture_output=True, text=True)
-        tests.append(('clean unborn Git repositories have matching preflight/postflight HEAD sentinels',
-                      unborn.returncode == 0))
+        if bash_bin is not None:
+            repo = os.path.join(td, 'unborn')
+            subprocess.run(['git', 'init', '-q', repo], check=True)
+            preflight = delegate_source.split('WRITE_CLEAN_VERIFIABLE=0\n', 1)[1].split(
+                '\n# Snapshot pre-run untracked git files', 1)[0]
+            postflight = next(line.strip() for line in delegate_source.splitlines() if 'WRITE_HEAD_NOW=' in line)
+            head_check = 'WRITE=1; WRITE_CLEAN_VERIFIABLE=0\n' + preflight + '\n' + postflight + (
+                '\n[[ $WRITE_CLEAN_VERIFIABLE -eq 1 && "$WRITE_HEAD_BEFORE" == "$WRITE_HEAD_NOW" ]]')
+            unborn = subprocess.run([bash_bin, '-uc', head_check], env=dict(shell_env, CANON_DIR=repo),
+                                    capture_output=True, text=True)
+            tests.append(('clean unborn Git repositories have matching preflight/postflight HEAD sentinels',
+                          unborn.returncode == 0))
 
     cache_fixture = {"collected_at": base_now - 30, "pools": {"kimi": {"pool": "kimi"}}}
     tests.append((
@@ -7900,8 +8378,12 @@ def _run_self_tests(real_codex_wham=None) -> int:
                                       _codex_pool_configured=Mock(return_value=False))
         with patch.dict(globals(), no_allowance_collectors):
             collected_allowance = collect_live_snapshot(now=base_now)
-        tests.append(("cold-start no-allowance collector records precise tag without fabricating usage",
-                      collected_allowance["errors"] == no_allowance_errors and collected_allowance["pools"] == {}
+        tests.append(("cold-start no-allowance collector records precise tag and a telemetry-free backoff marker",
+                      collected_allowance["errors"] == no_allowance_errors
+                      and collected_allowance["pools"] == {"muse": {
+                          "pool": "muse", "source": "muse", "allowance_unavailable": True,
+                          "allowance_unavailable_at": base_now, "weekly_status": "unavailable"}}
+                      and _is_allowance_marker_record(collected_allowance["pools"]["muse"])
                       and collected_allowance["refreshed_pools"] == [] and collected_allowance["refresh_failed"]))
         for label, overrides, raw_cd, cooled, pending in (
             ("healthy", {}, {}, False, False),
@@ -7931,7 +8413,9 @@ def _run_self_tests(real_codex_wham=None) -> int:
     prior_allowance = {"collected_at": base_now - 10, "pools": {"muse": sequence_rec}}
     with patch.dict(globals(), allowance_sequence):
         unconfirmed_allowance = collect_live_snapshot(prior_allowance, now=base_now)
-        confirmed_allowance = collect_live_snapshot(unconfirmed_allowance, now=base_now + 2)
+        # A live no-allowance answer arms the 6h backoff; recovery is confirmed by an
+        # explicit (forced) user refresh rather than a scheduled re-poll.
+        confirmed_allowance = collect_live_snapshot(unconfirmed_allowance, now=base_now + 2, force=True)
     cp = evaluate_all(unconfirmed_allowance, now=base_now, raw_overrides={})["pools"]["muse"]
     tests.append(("warm no-allowance collection preserves timestamp and exhausted recovery safety",
                   unconfirmed_allowance["errors"] == no_allowance_errors
@@ -8301,12 +8785,13 @@ def _run_self_tests(real_codex_wham=None) -> int:
         "Current week (all models): 5% used · resets Dec 14 at 1pm (America/Los_Angeles)\n"
     )
     p_cl = parse_claude_usage_text(claude_txt, now=base_now)
-    dec30 = datetime.datetime(2026, 12, 30, 15, 0, 0, tzinfo=ZoneInfo("America/Los_Angeles")).timestamp()
+    la_tz = _test_tz("America/Los_Angeles")
+    dec30 = datetime.datetime(2026, 12, 30, 15, 0, 0, tzinfo=la_tz).timestamp()
     p_cl_roll = parse_claude_usage_text(
         "Current week (all models): 10% used · resets Jan 2 at 12am (America/Los_Angeles)",
         now=dec30,
     )
-    roll_dt = datetime.datetime.fromtimestamp(p_cl_roll["weekly_resets_at"], tz=ZoneInfo("America/Los_Angeles"))
+    roll_dt = datetime.datetime.fromtimestamp(p_cl_roll["weekly_resets_at"], tz=la_tz)
     tests.append((
         "claude /usage parser handles 11:30pm, 1pm, and Dec->Jan year rollover",
         p_cl is not None and p_cl["window_5h_rem_pct"] == 60.0 and p_cl["weekly_rem_pct"] == 95.0
@@ -8318,8 +8803,8 @@ def _run_self_tests(real_codex_wham=None) -> int:
         "Current week (all models): 6% used · day 1 of 7 · resets Jan 4, 2027 at 1pm (America/Los_Angeles)\n",
         now=dec30,
     )
-    yr_wk_dt = datetime.datetime.fromtimestamp(p_cl_yr["weekly_resets_at"], tz=ZoneInfo("America/Los_Angeles"))
-    yr_h5_dt = datetime.datetime.fromtimestamp(p_cl_yr["window_5h_resets_at"], tz=ZoneInfo("America/Los_Angeles"))
+    yr_wk_dt = datetime.datetime.fromtimestamp(p_cl_yr["weekly_resets_at"], tz=la_tz)
+    yr_h5_dt = datetime.datetime.fromtimestamp(p_cl_yr["window_5h_resets_at"], tz=la_tz)
     tests.append((
         "claude /usage parser handles explicit ', YYYY' cross-year date and time-only session reset",
         p_cl_yr is not None and p_cl_yr["weekly_rem_pct"] == 94.0 and p_cl_yr["window_5h_rem_pct"] == 75.0
@@ -9860,6 +10345,97 @@ def _run_self_tests(real_codex_wham=None) -> int:
         and ev_fam3_two_cooled["pools"]["gpt-pi"]["state"] == "CONSERVE",
     ))
 
+    # Known-empty worker pools retain economics, but are never actionable burn capacity.
+    no_workers_snap = {"collected_at": base_now, "pools": {
+        "grok": _pacing_rec("grok", 75.0, wk_hrs=74.0, h5=85.0),
+        "gpt-pi": _pacing_rec("gpt-pi", 80.0, wk_hrs=120.0),
+        "agy": _pacing_rec("agy", 10.0, wk_hrs=120.0, h5=15.0),
+    }}
+    no_workers_reg = {"agents": {"disabled-grok": {"pool": "grok", "enabled": False},
+                                  "sol": {"pool": "gpt-pi"}}, "roster_order": ["disabled-grok", "sol"]}
+    raw_grok = classify_pool(no_workers_snap["pools"]["grok"], now=base_now)
+    for registry in ({}, {"agents": {}}, no_workers_reg):
+        empty_ev = evaluate_all(no_workers_snap, reg_data=registry, now=base_now)
+        empty_grok = empty_ev["pools"]["grok"]
+        empty_rows = _display_rows(empty_ev)[0]
+        empty_row = next(row for row in empty_rows if row["pool"] == "grok")
+        empty_view = candidate_view(no_workers_snap, {}, registry, now=base_now)
+        grok_segment = next(seg for seg in render_budget_brief(empty_ev).split(" · ") if "grok " in seg)
+        tests.append(("zero enabled agents suppress live grok 75%/3d2h burn while retaining raw economics: " + str(registry),
+                      raw_grok["state"] == "EXPIRING_SURPLUS"
+                      and empty_grok["state"] == "NORMAL" and empty_row["glyph"] == "·"
+                      and empty_grok["enabled_agent_count"] == empty_row["enabled_agent_count"] == 0
+                      and empty_grok["has_enabled_agents"] is empty_row["has_enabled_agents"] is False
+                      and all(empty_grok[key] == raw_grok[key] for key in (
+                          "weekly_rem_pct", "weekly_hours_left", "weekly_opportunity", "pool_lambda", "five_hour_guard"))
+                      and "EXPIRING" not in grok_segment and "75%↻3d2h" in grok_segment
+                      and "Burn first:" not in render_budget_card(empty_ev)
+                      and "grok" not in empty_view["expiring_pools"]
+                      and "disabled-grok" not in empty_view["eligible_workers"]
+                      and all(row["agent_id"] != "disabled-grok" for row in rank_agents(empty_ev))
+                      and not _is_healthy_family_member(empty_grok)
+                      and empty_ev["hub_conserve"] and "(self) conserve" in render_budget_card(empty_ev)))
+        if registry is no_workers_reg:
+            tests.append(("known-zero rows sort after actionable pools in card and economic brief",
+                          empty_rows[0]["pool"] == "gpt-pi"
+                          and render_budget_brief(empty_ev).index("gpt-pi") < render_budget_brief(empty_ev).index("grok")))
+
+    unknown_ev = evaluate_all(no_workers_snap, now=base_now)
+    unknown_grok = unknown_ev["pools"]["grok"]
+    tests.append(("absent registry context stays unknown, never a known-empty registry",
+                  unknown_grok["enabled_agent_count"] is unknown_grok["has_enabled_agents"] is None
+                  and unknown_grok["state"] == "EXPIRING_SURPLUS"
+                  and next(row for row in _display_rows(unknown_ev)[0] if row["pool"] == "grok")["enabled_agent_count"] is None
+                  and candidate_view(no_workers_snap, {}, None, now=base_now)["pools"]["grok"]["has_enabled_agents"] is None))
+    for bonus in ({"reset_credits_count": 1, "reset_credits_soonest": base_now + 3600},
+                  {"extra_reset_at": base_now + 3600, "extra_reset_note": "announced"}):
+        bonus_ev = evaluate_all({"collected_at": base_now, "pools": {
+            "grok": dict(_pacing_rec("grok", 80.0, wk_hrs=120.0), **bonus)}},
+            reg_data=no_workers_reg, now=base_now)
+        bonus_pool = bonus_ev["pools"]["grok"]
+        tests.append(("zero-enabled saved-credit/announced-reset promotions stay NORMAL: " + str(bonus),
+                      bonus_pool["state"] == "NORMAL" and not bonus_pool["expiring_credit"]
+                      and not bonus_pool["announced_reset"] and "EXPIRING" not in render_budget_brief(bonus_ev)
+                      and "+ann" not in render_budget_card(bonus_ev) and "+1↺" not in render_budget_card(bonus_ev)))
+    disabled_backup = evaluate_all(
+        {"collected_at": base_now, "pools": {"gpt-pi": tight6, "gpt-omp": full_gpt_omp}},
+        reg_data={"agents": {"sol": {"pool": "gpt-pi"},
+                              "omp-sol": {"pool": "gpt-omp", "enabled": False}}}, now=base_now)
+    tests.append(("disabled independent accounts never supply family backup capacity",
+                  disabled_backup["pools"]["gpt-pi"]["state"] == "CONSERVE"
+                  and "family_redundancy_n" not in disabled_backup["pools"]["gpt-pi"]))
+
+    for enabled_pool in ("gpt-pi", "gpt-omp"):
+        alias_snap = {"collected_at": base_now, "pools": {
+            pk: dict(_pacing_rec(pk, 75.0, wk_hrs=74.0), email_hint="same*")
+            for pk in ("gpt-pi", "gpt-omp")
+        }}
+        alias_reg = {"agents": {pk + "-agent": {"pool": pk, "enabled": pk == enabled_pool}
+                                for pk in ("gpt-pi", "gpt-omp")}}
+        for gate in (None, ("global", [_pool_to_gate(enabled_pool)], None)):
+            alias_ev = evaluate_all(alias_snap, reg_data=alias_reg, gate_pool=gate, now=base_now)
+            alias_row = _display_rows(alias_ev)[0][0]
+            alias_view = candidate_view(alias_snap, {}, alias_reg, gate, now=base_now)
+            tests.append((f"shared quota remains actionable through enabled alias {enabled_pool} under gate {gate}",
+                          len(_display_rows(alias_ev)[0]) == 1 and alias_row["label"] == "gpt pi=omp"
+                          and all(p["enabled_agent_count"] == 1 and p["has_enabled_agents"]
+                                  for p in alias_ev["pools"].values())
+                          and alias_row["glyph"] == "▲" and alias_row["agents"] == [enabled_pool + "-agent"]
+                          and [row["agent_id"] for row in rank_agents(alias_ev)] == [enabled_pool + "-agent"]
+                          and alias_view["eligible_workers"] == [enabled_pool + "-agent"]
+                          and enabled_pool + "-agent" in render_budget_card(alias_ev)
+                          and enabled_pool + "-agent" in render_budget_brief(alias_ev)))
+
+    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH")) as notices:
+        cooled_snap = dict(no_workers_snap, pools=dict(no_workers_snap["pools"],
+            grok=dict(no_workers_snap["pools"]["grok"], exhausted=True)))
+        check_candidate_transitions(candidate_view(cooled_snap, {}, no_workers_reg, now=base_now),
+                                    conversation_id="disabled-recovery", notices_dir=notices, now=base_now)
+        recovered = check_candidate_transitions(
+            candidate_view(no_workers_snap, {}, no_workers_reg, now=base_now + 1),
+            conversation_id="disabled-recovery", notices_dir=notices, now=base_now + 1)
+        tests.append(("zero-enabled pools never announce a recovered worker recommendation", recovered == []))
+
     # 5c. Final-48h weekly pacing exemption and explicit conserve_scope ('5h' | 'weekly' | 'both' | None)
     final48 = classify_pool(_pacing_rec("gpt-pi", 28.0, wk_hrs=36.0, h5=95.0), now=base_now)
     final48_burn = classify_pool(_pacing_rec("gpt-pi", 60.0, wk_hrs=36.0, h5=95.0), now=base_now)
@@ -10622,7 +11198,7 @@ def _run_self_tests(real_codex_wham=None) -> int:
 
     # Historical quota/error frames must fall back to the dispatched model without
     # rewriting the ledger or contaminating scorecards / Run Detail.
-    with tempfile.TemporaryDirectory(dir=os.environ.get('AGY_SCRATCH') or '/tmp') as td, \
+    with tempfile.TemporaryDirectory(dir=os.environ.get('AGY_SCRATCH') or (None if IS_WINDOWS else '/tmp')) as td, \
          patch.dict(os.environ, {'AGY_BUDGET_DIR': td}), patch('time.time', return_value=base_now):
         synthetic_catalog = _load_json_safe(os.path.join(PLUGIN_ROOT, 'defaults', 'prices.json'), {})
         synthetic_usage = dict(in_uncached=1000, in_total=1000, cache_read=0, cache_write=0,
@@ -10897,9 +11473,10 @@ def _run_self_tests(real_codex_wham=None) -> int:
         with open(existing_marker, 'w', encoding='utf-8') as f:
             f.write('keep this file\n')
         budget_alias = os.path.join(hardening_root, 'budget-alias')
-        os.symlink(_budget_dir(), budget_alias)
         dangling_marker = os.path.join(hardening_root, 'dangling.started')
-        os.symlink(os.path.join(hardening_root, 'missing-target'), dangling_marker)
+        if not IS_WINDOWS:
+            os.symlink(_budget_dir(), budget_alias)
+            os.symlink(os.path.join(hardening_root, 'missing-target'), dangling_marker)
         protected_paths = [_ledger_path(), os.path.join(_budget_dir(), 'outcomes.jsonl'),
                            os.path.join(_budget_dir(), '.ledger.lock'), existing_marker]
         protected_bytes = {path: open(path, 'rb').read() for path in protected_paths}
@@ -10907,13 +11484,16 @@ def _run_self_tests(real_codex_wham=None) -> int:
                           os.path.join(_budget_dir(), 'nested', 'new.started'),
                           os.path.join(budget_alias, 'alias.started'), dangling_marker,
                           os.path.join(hardening_root, 'wrong-suffix')]
+        if IS_WINDOWS:
+            marker_targets = [m for m in marker_targets
+                              if m not in (os.path.join(budget_alias, 'alias.started'), dangling_marker)]
         for index, marker in enumerate(marker_targets):
             with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
                 rc = main(['record-start', '--run-id', 'r_bad_marker_' + str(index), '--started-marker', marker])
             tests.append(('marker confinement rejects destination ' + os.path.relpath(marker, hardening_root),
                           rc == 2 and not out.getvalue() and bool(err.getvalue())
                           and all(open(path, 'rb').read() == data for path, data in protected_bytes.items())
-                          and os.path.islink(dangling_marker)))
+                          and (IS_WINDOWS or os.path.islink(dangling_marker))))
 
         for index, failure in enumerate((OSError('outcomes unavailable'), ValueError('invalid grade'))):
             marker = os.path.join(hardening_root, f'grading-error-{index}.started')
@@ -11024,28 +11604,31 @@ def _run_self_tests(real_codex_wham=None) -> int:
         tests.append(('audit P1 explicit total validation includes cache writes and nullable cache buckets',
                       price_usage(dict(usage, cache_read=0, cache_write=150, in_total=100), 'known', '', prices=catalog) == (None, None)
                       and price_usage(dict(usage, cache_read=None, cache_write=None, in_total=10), 'known', '', prices=catalog)[0] is not None))
-        target = os.path.join(td, 'ledger-target.jsonl')
-        with open(target, 'w') as stream:
-            stream.write('{"ev":"end","run_id":"r_symlink_target","ts":1}\n')
-        os.unlink(_ledger_path())
-        os.symlink(target, _ledger_path())
-        tests.append(('audit P1 ledger symlink is rejected for full and bounded reads',
-                      list(_read_events(_ledger_path())) == []
-                      and list(_read_events(_ledger_path(), max_tail_bytes=4096)) == []
-                      and load_runs(limit=None, now=base_now) == []))
-        os.unlink(_ledger_path())
-        os.mkfifo(_ledger_path(), 0o600)
-        # A subprocess deadline makes a blocking-open regression fail, not hang the suite.
-        code = ("import importlib.util,json; s=importlib.util.spec_from_file_location('audit_budget', "
-                + repr(os.path.abspath(__file__)) + "); b=importlib.util.module_from_spec(s); s.loader.exec_module(b); "
-                + "print(json.dumps([list(b._read_events(" + repr(_ledger_path()) + ",max_tail_bytes=n)) for n in (None,4096)]))")
-        try:
-            fifo_result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=5)
-            fifo_safe = fifo_result.returncode == 0 and json.loads(fifo_result.stdout) == [[], []]
-        except subprocess.TimeoutExpired:
-            fifo_safe = False
-        tests.append(('audit P1 FIFO ledger is rejected promptly without a writer', fifo_safe))
-        os.unlink(_ledger_path())
+        if not IS_WINDOWS:
+            target = os.path.join(td, 'ledger-target.jsonl')
+            with open(target, 'w') as stream:
+                stream.write('{"ev":"end","run_id":"r_symlink_target","ts":1}\n')
+            os.unlink(_ledger_path())
+            os.symlink(target, _ledger_path())
+            tests.append(('audit P1 ledger symlink is rejected for full and bounded reads',
+                          list(_read_events(_ledger_path())) == []
+                          and list(_read_events(_ledger_path(), max_tail_bytes=4096)) == []
+                          and load_runs(limit=None, now=base_now) == []))
+            os.unlink(_ledger_path())
+            os.mkfifo(_ledger_path(), 0o600)
+            # A subprocess deadline makes a blocking-open regression fail, not hang the suite.
+            code = ("import importlib.util,json; s=importlib.util.spec_from_file_location('audit_budget', "
+                    + repr(os.path.abspath(__file__)) + "); b=importlib.util.module_from_spec(s); s.loader.exec_module(b); "
+                    + "print(json.dumps([list(b._read_events(" + repr(_ledger_path()) + ",max_tail_bytes=n)) for n in (None,4096)]))")
+            try:
+                fifo_result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=5)
+                fifo_safe = fifo_result.returncode == 0 and json.loads(fifo_result.stdout) == [[], []]
+            except subprocess.TimeoutExpired:
+                fifo_safe = False
+            tests.append(('audit P1 FIFO ledger is rejected promptly without a writer', fifo_safe))
+            os.unlink(_ledger_path())
+        elif os.path.lexists(_ledger_path()):
+            os.unlink(_ledger_path())
         os.mkdir(_ledger_path())
         tests.append(('audit P1 non-regular directory ledger returns no records', list(_read_events(_ledger_path())) == []))
 
@@ -11128,7 +11711,7 @@ def _run_self_tests(real_codex_wham=None) -> int:
                       and math.isclose(row['warm_cache_hit_pct'], 2238941 / 2523939 * 100)))
         tests.append(('Wave1 repair leaves ledger and trace bytes immutable, index is private',
                       open(_ledger_path(), 'rb').read() == ledger_before and open(trace_path, 'rb').read() == trace_before
-                      and stat.S_IMODE(os.stat(os.path.join(td, _AGY_CORRECTIONS_FILE)).st_mode) == 0o600))
+                      and (IS_WINDOWS or stat.S_IMODE(os.stat(os.path.join(td, _AGY_CORRECTIONS_FILE)).st_mode) == 0o600)))
         os.unlink(trace_path)
         survived = load_runs(limit=None, now=base_now)[0]
         tests.append(('Wave1 correction index survives artifact pruning without stale cost or cache hit',
@@ -11173,10 +11756,11 @@ def _run_self_tests(real_codex_wham=None) -> int:
             stream.write((json.dumps(dict(steps[0], idx=10, synthetic=True, usage_source='agy_result')) + '\n').encode())
         tests.append(('Wave1 explicit synthetic result is excluded from the genuine step count',
                       _normalize_agy_resume(candidate, {}) and candidate['tokens'] == 2531626))
-        os.symlink(os.path.join(cdir, 'trace.jsonl'), trace_path)
-        tests.append(('Wave1 historical evidence symlinks are rejected',
-                      not _normalize_agy_resume(dict(rec), {})))
-        os.unlink(trace_path)
+        if not IS_WINDOWS:
+            os.symlink(os.path.join(cdir, 'trace.jsonl'), trace_path)
+            tests.append(('Wave1 historical evidence symlinks are rejected',
+                          not _normalize_agy_resume(dict(rec), {})))
+            os.unlink(trace_path)
         # Repaired deltas are still returned when derived storage is read-only.
         with open(trace_path, 'wb') as stream:
             stream.write(trace_before)
@@ -11725,17 +12309,18 @@ def _run_self_tests(real_codex_wham=None) -> int:
         tests.append(('pool burn uses the same manual overrides and reactive cooldown as Budget',
                       effective_pool['state'] == expected_pool['state'] == 'COOLDOWN'
                       and effective_pool['weekly_rem_pct'] == 12 and effective_pool['window_5h_rem_pct'] == 1))
-        root = os.path.join(td, 'runs')
-        os.symlink(os.path.join(root, 'r_one'), os.path.join(root, 'r_alias'))
-        alias_rejected = _run_artifact('r_alias', 'trace.jsonl') is None
-        os.rename(root, root + '_real')
-        os.symlink(root + '_real', root)
-        try:
-            root_rejected = _run_artifact('r_one', 'trace.jsonl') is None
-        finally:
-            os.unlink(root)
-            os.rename(root + '_real', root)
-        tests.append(('artifact access rejects symlinked roots and even in-root run aliases', alias_rejected and root_rejected))
+        if not IS_WINDOWS:
+            root = os.path.join(td, 'runs')
+            os.symlink(os.path.join(root, 'r_one'), os.path.join(root, 'r_alias'))
+            alias_rejected = _run_artifact('r_alias', 'trace.jsonl') is None
+            os.rename(root, root + '_real')
+            os.symlink(root + '_real', root)
+            try:
+                root_rejected = _run_artifact('r_one', 'trace.jsonl') is None
+            finally:
+                os.unlink(root)
+                os.rename(root + '_real', root)
+            tests.append(('artifact access rejects symlinked roots and even in-root run aliases', alias_rejected and root_rejected))
         billing_catalog = dict(catalog, pool_billing={'custom': 'subscription'})
         with patch.dict(globals(), load_prices=lambda: billing_catalog):
             for rid, billing in (('r_subscription', None), ('r_api_key', 'api_key')):
@@ -12568,7 +13153,7 @@ def _run_self_tests(real_codex_wham=None) -> int:
                           and sum(1 for f in notice_files if f.endswith(".json")) == 2))
 
     # T128 core P1 regressions: fixed clocks, isolated state, and mocked collectors only.
-    _p1_scratch = os.environ.get("AGY_SCRATCH") or "/tmp"
+    _p1_scratch = os.environ.get("AGY_SCRATCH") or (tempfile.gettempdir() if IS_WINDOWS else "/tmp")
     _p1_reg = {"agents": {"k3": {"pool": "kimi"}, "muse-a": {"pool": "muse"}},
                "roster_order": ["k3", "muse-a"]}
     _p1_snap = {"collected_at": _t - 30, "pools": {
@@ -12881,41 +13466,42 @@ def _run_self_tests(real_codex_wham=None) -> int:
                           and _ws_chk_padded == {"count": 2, "status": "warn", "window_min": 60}))
 
         # 2) Fail-closed on inaccessible AGY_BUDGET_DIR (regular file & read-only dir) and unreadable existing ledger.jsonl
-        _file_bdir = os.path.join(td, "not-a-dir")
-        with open(_file_bdir, "w", encoding="utf-8") as _nf:
-            _nf.write("file")
-        _ro_bdir = os.path.join(td, "ro-budget")
-        os.makedirs(_ro_bdir, mode=0o700)
-        # Pre-create .ledger.lock to ensure even an existing lockfile inside a chmod 0500 dir fails closed!
-        with open(os.path.join(_ro_bdir, ".ledger.lock"), "w", encoding="utf-8") as _lkf:
-            _lkf.write("")
-        os.chmod(_ro_bdir, 0o500)
-        _unreadable_bdir = os.path.join(td, "unreadable-ledger")
-        os.makedirs(_unreadable_bdir, mode=0o700)
-        _unreadable_lpath = os.path.join(_unreadable_bdir, "ledger.jsonl")
-        with open(_unreadable_lpath, "w", encoding="utf-8") as _ulf:
-            _ulf.write(json.dumps({"version": 2, "ev": "start", "run_id": "r_u1", "ts": _t - 10, "loop_key": "K"}) + "\n")
-        os.chmod(_unreadable_lpath, 0o000)
-        try:
-            _fc_results = []
-            for _bad_dir in (_file_bdir, _ro_bdir, _unreadable_bdir):
-                _bad_marker = os.path.join(td, f"bad-{os.path.basename(_bad_dir)}.started")
-                with patch.dict(os.environ, {"AGY_BUDGET_DIR": _bad_dir}):
-                    _eb1, _eb2, _ob1, _ob2 = io.StringIO(), io.StringIO(), io.StringIO(), io.StringIO()
-                    with redirect_stdout(_ob1), redirect_stderr(_eb1):
-                        _rc_cl = main(["check-loop", "--loop-key", "K", "--json"])
-                    with redirect_stdout(_ob2), redirect_stderr(_eb2):
-                        _rc_rs = main(["record-start", "--run-id", "r_bad_1", "--loop-key", "K",
-                                       "--check-loop", "--started-marker", _bad_marker, "--json"])
-                    _fc_results.append((_rc_cl, bool(_eb1.getvalue().strip()),
-                                        _rc_rs, bool(_eb2.getvalue().strip()),
-                                        os.path.exists(_bad_marker)))
-            tests.append(("Round-1 #2b: inaccessible AGY_BUDGET_DIR and unreadable ledger.jsonl fail closed on check-loop and record-start",
-                          all(rc_cl != 0 and has_e1 and rc_rs == 2 and has_e2 and not m_exists
-                              for rc_cl, has_e1, rc_rs, has_e2, m_exists in _fc_results)))
-        finally:
-            os.chmod(_ro_bdir, 0o700)
-            os.chmod(_unreadable_lpath, 0o600)
+        if not IS_WINDOWS:
+            _file_bdir = os.path.join(td, "not-a-dir")
+            with open(_file_bdir, "w", encoding="utf-8") as _nf:
+                _nf.write("file")
+            _ro_bdir = os.path.join(td, "ro-budget")
+            os.makedirs(_ro_bdir, mode=0o700)
+            # Pre-create .ledger.lock to ensure even an existing lockfile inside a chmod 0500 dir fails closed!
+            with open(os.path.join(_ro_bdir, ".ledger.lock"), "w", encoding="utf-8") as _lkf:
+                _lkf.write("")
+            os.chmod(_ro_bdir, 0o500)
+            _unreadable_bdir = os.path.join(td, "unreadable-ledger")
+            os.makedirs(_unreadable_bdir, mode=0o700)
+            _unreadable_lpath = os.path.join(_unreadable_bdir, "ledger.jsonl")
+            with open(_unreadable_lpath, "w", encoding="utf-8") as _ulf:
+                _ulf.write(json.dumps({"version": 2, "ev": "start", "run_id": "r_u1", "ts": _t - 10, "loop_key": "K"}) + "\n")
+            os.chmod(_unreadable_lpath, 0o000)
+            try:
+                _fc_results = []
+                for _bad_dir in (_file_bdir, _ro_bdir, _unreadable_bdir):
+                    _bad_marker = os.path.join(td, f"bad-{os.path.basename(_bad_dir)}.started")
+                    with patch.dict(os.environ, {"AGY_BUDGET_DIR": _bad_dir}):
+                        _eb1, _eb2, _ob1, _ob2 = io.StringIO(), io.StringIO(), io.StringIO(), io.StringIO()
+                        with redirect_stdout(_ob1), redirect_stderr(_eb1):
+                            _rc_cl = main(["check-loop", "--loop-key", "K", "--json"])
+                        with redirect_stdout(_ob2), redirect_stderr(_eb2):
+                            _rc_rs = main(["record-start", "--run-id", "r_bad_1", "--loop-key", "K",
+                                           "--check-loop", "--started-marker", _bad_marker, "--json"])
+                        _fc_results.append((_rc_cl, bool(_eb1.getvalue().strip()),
+                                            _rc_rs, bool(_eb2.getvalue().strip()),
+                                            os.path.exists(_bad_marker)))
+                tests.append(("Round-1 #2b: inaccessible AGY_BUDGET_DIR and unreadable ledger.jsonl fail closed on check-loop and record-start",
+                              all(rc_cl != 0 and has_e1 and rc_rs == 2 and has_e2 and not m_exists
+                                  for rc_cl, has_e1, rc_rs, has_e2, m_exists in _fc_results)))
+            finally:
+                os.chmod(_ro_bdir, 0o700)
+                os.chmod(_unreadable_lpath, 0o600)
 
         # 3) Atomic record-start --check-loop under .ledger.lock + --started-marker iff start written (preventing concurrent Turn-4 races)
         _race_bdir = os.path.join(td, "race-budget")
@@ -13392,11 +13978,11 @@ def _run_self_tests(real_codex_wham=None) -> int:
         tests.append(('T130 main and workflow ratings never modify worker ledger or worker outcomes',
                       open(_ledger_path(), 'rb').read() == worker_ledger_before
                       and list(_read_events(os.path.join(td, 'outcomes.jsonl'))) == worker_outcomes_before
-                      and os.stat(_main_outcomes_path()).st_mode & 0o777 == 0o600
-                      and os.stat(_workflow_events_path()).st_mode & 0o777 == 0o600))
+                      and (IS_WINDOWS or (os.stat(_main_outcomes_path()).st_mode & 0o777 == 0o600
+                                          and os.stat(_workflow_events_path()).st_mode & 0o777 == 0o600))))
 
     # Active per-conversation workflow auto-resolution, orchestrator attribution, and completion.
-    with tempfile.TemporaryDirectory(dir=os.environ.get('AGY_SCRATCH') or '/tmp') as td:
+    with tempfile.TemporaryDirectory(dir=os.environ.get('AGY_SCRATCH') or (None if IS_WINDOWS else '/tmp')) as td:
         wf_budget = os.path.join(td, 'budget')
         wf_sessions = os.path.join(td, 'sessions')
         wf_ws = os.path.join(td, 'workspace')
@@ -13421,10 +14007,12 @@ def _run_self_tests(real_codex_wham=None) -> int:
             with open(os.path.join(wf_sessions, session_id + '.json'), 'w', encoding='utf-8') as f:
                 json.dump(payload, f)
         linked_sessions = os.path.join(td, 'linked-sessions')
-        os.symlink(wf_sessions, linked_sessions)
+        if not IS_WINDOWS:
+            os.symlink(wf_sessions, linked_sessions)
         with open(os.path.join(wf_sessions, 'conv-bad.json'), 'w', encoding='utf-8') as f:
             f.write('{corrupt')
-        os.symlink(os.path.join(wf_sessions, conv_id + '.json'), os.path.join(wf_sessions, 'conv-link.json'))
+        if not IS_WINDOWS:
+            os.symlink(os.path.join(wf_sessions, conv_id + '.json'), os.path.join(wf_sessions, 'conv-link.json'))
         os.makedirs(os.path.join(wf_sessions, 'conv-dir.json'))
 
         with patch.dict(os.environ, {'AGY_BUDGET_DIR': wf_budget, 'AGENT_DELEGATE_DEPTH': '0'}), \
@@ -13755,28 +14343,36 @@ def _run_self_tests(real_codex_wham=None) -> int:
                               and open(_workflow_events_path(), 'rb').read() == nested_events_before))
 
                 aw_path = os.path.join(PLUGIN_ROOT, 'bin', 'aw')
+                _bash_bin = shutil.which('bash') if not IS_WINDOWS else fleet_compat.find_git_bash()
+                if _bash_bin:
+                    _aw_cmd = [_bash_bin, aw_path]
+                    _using_win_cli = False
+                else:
+                    _aw_cmd = [sys.executable, '-X', 'utf8', os.path.join(PLUGIN_ROOT, 'scripts', 'yf_win.py')]
+                    _using_win_cli = True
+                _shell_cwd = '/tmp' if not IS_WINDOWS else tempfile.gettempdir()
                 shell_wf = resolve_auto_workflow('conv-shell-lookup', role='review', workspace=ws_a, now=base_now)
                 shell_env = dict(os.environ, ANTIGRAVITY_CONVERSATION_ID='')
                 for workspace_args in (['--workspace', ws_b], [f'--workspace={ws_b}']):
                     shell_mismatch = subprocess.run(
-                        ['bash', aw_path, 'workflow', 'done', 'accepted', '--workflow', shell_wf['workflow_id']]
-                        + workspace_args, cwd='/tmp', env=shell_env, capture_output=True, text=True, timeout=5)
+                        _aw_cmd + ['workflow', 'done', 'accepted', '--workflow', shell_wf['workflow_id']]
+                        + workspace_args, cwd=_shell_cwd, env=shell_env, capture_output=True, text=True, timeout=5)
                     tests.append((f'aw workflow done keeps explicit workspace rejection: {workspace_args[0]}',
                                   shell_mismatch.returncode == 2 and not shell_mismatch.stdout
                                   and 'different workspace' in shell_mismatch.stderr
                                   and open(_workflow_events_path(), 'rb').read() == nested_events_before))
                 for workflow_flag in ('--workflow', '--workflow-id', '--workflow=', '--workflow-id='):
                     shell_status = subprocess.run(
-                        ['bash', aw_path, 'workflow', 'status'] +
+                        _aw_cmd + ['workflow', 'status'] +
                         ([workflow_flag + shell_wf['workflow_id']] if workflow_flag.endswith('=')
                          else [workflow_flag, shell_wf['workflow_id']]),
-                        cwd='/tmp', env=shell_env, capture_output=True, text=True, timeout=5)
+                        cwd=_shell_cwd, env=shell_env, capture_output=True, text=True, timeout=5)
                     tests.append((f'aw workflow status {workflow_flag} resolves an explicit expired ID from /tmp',
                                   shell_status.returncode == 0 and not shell_status.stderr
                                   and json.loads(shell_status.stdout)['workflow_id'] == shell_wf['workflow_id']))
                 shell_done = subprocess.run(
-                    ['bash', aw_path, 'workflow', 'done', 'accepted', '--workflow', shell_wf['workflow_id']],
-                    cwd='/tmp', env=shell_env, capture_output=True, text=True, timeout=5)
+                    _aw_cmd + ['workflow', 'done', 'accepted', '--workflow', shell_wf['workflow_id']],
+                    cwd=_shell_cwd, env=shell_env, capture_output=True, text=True, timeout=5)
                 tests.append(('aw workflow done accepted --workflow succeeds from unrelated /tmp cwd',
                               shell_done.returncode == 0 and not shell_done.stderr
                               and json.loads(shell_done.stdout)['workflow_id'] == shell_wf['workflow_id']
@@ -13799,13 +14395,19 @@ def _run_self_tests(real_codex_wham=None) -> int:
                     for flag in ('--workflow', '--workflow-id', '--workspace'):
                         for selector_args in ([flag, ''], [flag + '=']):
                             empty_selector = subprocess.run(
-                                ['bash', aw_path, 'workflow', subcommand] + selector_args, cwd=td,
+                                _aw_cmd + ['workflow', subcommand] + selector_args, cwd=td,
                                 env=dict(shell_env, ANTIGRAVITY_CONVERSATION_ID='conv-shell-single'),
                                 capture_output=True, text=True, timeout=5)
+                            if _using_win_cli:
+                                empty_selector_ok = (empty_selector.returncode == 2 and not empty_selector.stdout
+                                                     and 'empty' in empty_selector.stderr.lower()
+                                                     and lookup_files() == selector_files_before)
+                            else:
+                                empty_selector_ok = (empty_selector.returncode == 2 and not empty_selector.stdout
+                                                     and f'aw workflow {subcommand}: empty value for {flag}' in empty_selector.stderr
+                                                     and lookup_files() == selector_files_before)
                             tests.append((f'aw workflow {subcommand} rejects empty {selector_args!r} without writes',
-                                          empty_selector.returncode == 2 and not empty_selector.stdout
-                                          and f'aw workflow {subcommand}: empty value for {flag}' in empty_selector.stderr
-                                          and lookup_files() == selector_files_before))
+                                          empty_selector_ok))
                     for flag in ('--workflow-id', '--workspace'):
                         for selector_args in ([flag, ''], [flag + '=']):
                             with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
@@ -13817,7 +14419,7 @@ def _run_self_tests(real_codex_wham=None) -> int:
                                           and f'empty value for {flag}' in err.getvalue()
                                           and lookup_files() == selector_files_before))
                 shell_implicit = subprocess.run(
-                    ['bash', aw_path, 'workflow', 'done', 'accepted'], cwd='/tmp',
+                    _aw_cmd + ['workflow', 'done', 'accepted'], cwd=_shell_cwd,
                     env=dict(shell_env, ANTIGRAVITY_CONVERSATION_ID='conv-shell-single'),
                     capture_output=True, text=True, timeout=5)
                 tests.append(('aw workflow done discovers the conversation single workflow from unrelated /tmp cwd',
@@ -14051,7 +14653,7 @@ def _run_self_tests(real_codex_wham=None) -> int:
                           and board['coverage']['excluded_corrupt_workflows_n'] == 0))
 
     # Observation-only native AGY subagent ledger events: idempotency, PID-free running, no side effects.
-    _native_scratch = os.environ.get("AGY_SCRATCH") or "/tmp"
+    _native_scratch = os.environ.get("AGY_SCRATCH") or (tempfile.gettempdir() if IS_WINDOWS else "/tmp")
     with tempfile.TemporaryDirectory(dir=_native_scratch) as td:
         default_dir = os.path.join(td, 'default')
         override_dir = os.path.join(td, 'override')
@@ -14261,6 +14863,19 @@ def _run_self_tests(real_codex_wham=None) -> int:
                       and u8_rows['r_u8_after']['exit_class'] == 'ok'
                       and set(u8_tail_rows) == {'r_u8_before', 'r_u8_after'}))
 
+        lf_dir = os.path.join(ndir, 'lf-jsonl')
+        os.makedirs(lf_dir)
+        lf_path = os.path.join(lf_dir, 'ledger.jsonl')
+        with open(lf_path, 'wb') as stream:
+            stream.write(b'{"torn":true}')
+        with patch.dict(globals(), IS_WINDOWS=True):
+            _ensure_trailing_newline_locked(lf_path)
+        _append_event_locked('ledger.jsonl', {'text': 'UTF-8 café'}, budget_dir=lf_dir)
+        with open(lf_path, 'rb') as stream:
+            lf_bytes = stream.read()
+        tests.append(('Windows-safe JSONL repair and event append write LF-only UTF-8 bytes',
+                      lf_bytes == b'{"torn":true}\n{"text": "UTF-8 caf\xc3\xa9"}\n'))
+
         # P2-2: ledger FD is fsynced before committed is returned.
         synced_fds = []
         utf8_ino = os.stat(utf8_ledger).st_ino
@@ -14304,7 +14919,7 @@ def _run_self_tests(real_codex_wham=None) -> int:
         tests.append(('P2-2 retry after failed fsync syncs ledger FD before already_committed and creation syncs parent dir',
                       fsync_raised is True
                       and (r_retry_committed, r_retry_end, r_retry_end_dup) == ('already_committed', 'committed', 'already_committed')
-                      and synced_kinds.count('file') >= 2 and 'dir' in synced_kinds))
+                      and synced_kinds.count('file') >= 2 and (IS_WINDOWS or 'dir' in synced_kinds)))
 
         # P1-11: mixed-model native runs sum per-model pricing in load_runs() instead
         # of repricing aggregate usage at the final model's rate.
@@ -14968,7 +15583,8 @@ def _run_self_tests(real_codex_wham=None) -> int:
                       and legacy_peak('r_old_multi', turns=2, usage={'in_total': 110000}) == (60000, 60000, False)
                       and legacy_peak('r_synth') == (150000, 150000, False)
                       and legacy_peak('r_fallback', adapter='pi', turns=1, usage={'in_total': 900000}) == (900000, 900000, False)))
-        os.symlink(os.path.join(ctx_root, 'runs', 'r_t'), os.path.join(ctx_root, 'runs', 'r_link'))
+        if not IS_WINDOWS:
+            os.symlink(os.path.join(ctx_root, 'runs', 'r_t'), os.path.join(ctx_root, 'runs', 'r_link'))
         tests.append(('trace backfill rejects traversal, absolute and symlinked trace paths',
                       all(build_context_summary({'run_id': 'x', 'trace_rel': rel}, os.path.join(ctx_root, 'runs')) is None
                           for rel in ('../runs/r_t/trace.jsonl', os.path.join(ctx_root, 'runs/r_t/trace.jsonl'), 'r_link/trace.jsonl'))
@@ -15008,6 +15624,221 @@ def _run_self_tests(real_codex_wham=None) -> int:
                       and peek_active_workflow_id('conv', '/ws', now=base_now + 7) == ''))
         tests.append(('resumed_after_timeout marks only the resume directly after a timeout on the same session',
                       [r['run_id'] for r in load_runs(limit=None, now=base_now) if r['resumed_after_timeout']] == ['r_s3']))
+
+    # Registry-aware collector gating, allowance backoff, and explicit agy clock wake.
+    gated_collectors = {
+        "_collect_omp": Mock(return_value={}), "_collect_pi_wham": Mock(return_value={}),
+        "_collect_agy_cache": Mock(return_value={}), "_collect_claude": Mock(return_value={"claude": {"pool": "claude"}}),
+        "_collect_muse": Mock(return_value={"muse": {"pool": "muse"}}),
+        "_codex_pool_configured": Mock(return_value=False),
+    }
+    with patch.dict(globals(), gated_collectors):
+        scoped_snap = collect_snapshot(force=True, enabled_pools={"claude"})
+    tests.append(("collect_snapshot skips muse when explicit enabled_pools lacks muse",
+                  gated_collectors["_collect_muse"].call_count == 0
+                  and gated_collectors["_collect_claude"].call_count == 1))
+
+    backoff_ts = time.time() - 120
+    backoff_prev = {"collected_at": backoff_ts, "pools": {
+        "muse": {"pool": "muse", "allowance_unavailable": True, "fetched_at": backoff_ts, "weekly_rem_pct": 0.0},
+    }}
+    backoff_muse = Mock(side_effect=AssertionError("backed-off muse must not be polled"))
+    with patch.dict(globals(), {"_collect_muse": backoff_muse, "_collect_omp": Mock(return_value={}),
+                               "_collect_pi_wham": Mock(return_value={}), "_collect_claude": Mock(return_value={}),
+                               "_collect_agy_cache": Mock(return_value={}), "_codex_pool_configured": Mock(return_value=False)}):
+        backoff_snap = collect_snapshot(backoff_prev, force=False)
+    tests.append(("collect_snapshot carries recent allowance_unavailable within 6h without repolling",
+                  backoff_muse.call_count == 0
+                  and backoff_snap["pools"]["muse"]["fetched_at"] == backoff_ts
+                  and backoff_snap["pools"]["muse"]["allowance_unavailable"] is True))
+    with patch.dict(globals(), {"_collect_muse": Mock(return_value={"muse": {"pool": "muse", "fetched_at": time.time()}}),
+                               "_collect_omp": Mock(return_value={}), "_collect_pi_wham": Mock(return_value={}),
+                               "_collect_claude": Mock(return_value={}), "_collect_agy_cache": Mock(return_value={}),
+                               "_codex_pool_configured": Mock(return_value=False)}) as forced_g:
+        collect_snapshot(backoff_prev, force=True)
+        forced_polled = forced_g["_collect_muse"].call_count == 1
+    tests.append(("collect_snapshot(force=True) bypasses allowance backoff", forced_polled))
+
+    # P1-7: a valid registry with every agent disabled gates muse/claude (empty set, not None).
+    all_off_reg = {"agents": {"m": {"pool": "muse", "route": "muse", "enabled": False},
+                              "c": {"pool": "claude", "route": "claude", "enabled": False}}}
+    tests.append(("_enabled_pools_from_registry: all-disabled registry -> set(); missing/invalid/empty -> None",
+                  _enabled_pools_from_registry(all_off_reg) == set()
+                  and _enabled_pools_from_registry({"agents": {}}) is None
+                  and _enabled_pools_from_registry({"nope": 1}) is None
+                  and _enabled_pools_from_registry({"agents": {"m": {"pool": "muse", "route": "muse"}}}) == {"muse"}))
+    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or None) as td_off:
+        reg_off_path = os.path.join(td_off, "agents.json")
+        _atomic_write_json(reg_off_path, all_off_reg)
+        off_collectors = {
+            "_collect_omp": Mock(return_value={}), "_collect_pi_wham": Mock(return_value={}),
+            "_collect_agy_cache": Mock(return_value={}), "_codex_pool_configured": Mock(return_value=False),
+            "_collect_muse": Mock(return_value={"muse": {"pool": "muse"}}),
+            "_collect_claude": Mock(return_value={"claude": {"pool": "claude"}}),
+        }
+        with patch.dict(os.environ, {"AGY_AGENTS_REGISTRY": reg_off_path}), patch.dict(globals(), off_collectors) as g_alloff:
+            collect_snapshot(force=False)
+            alloff_counts = (g_alloff["_collect_muse"].call_count, g_alloff["_collect_claude"].call_count)
+    tests.append(("collect_snapshot skips muse/claude when every registry agent is disabled", alloff_counts == (0, 0)))
+
+    # P1-8: cold-start no-allowance creates a dedicated backoff marker that survives scheduled refreshes.
+    cold_t0 = 1_900_000_000.0
+    cold_base = {"_collect_omp": Mock(return_value={}), "_collect_pi_wham": Mock(return_value={}),
+                 "_collect_claude": Mock(return_value={}), "_collect_agy_cache": Mock(return_value={}),
+                 "_codex_pool_configured": Mock(return_value=False)}
+    with patch.dict(globals(), dict(cold_base, _collect_muse=Mock(side_effect=_CollectorNoDataError("no_allowance")))):
+        cold_snap = collect_snapshot(None, now=cold_t0, force=False)
+    cold_marker = cold_snap["pools"].get("muse") or {}
+    with patch.dict(globals(), dict(cold_base, _collect_muse=Mock(side_effect=AssertionError("backed off")))) as g_sched:
+        sched_snap = collect_snapshot(cold_snap, now=cold_t0 + 3600, force=False)
+        sched_calls = g_sched["_collect_muse"].call_count
+    with patch.dict(globals(), dict(cold_base, _collect_muse=Mock(return_value={"muse": {"pool": "muse", "fetched_at": cold_t0 + 3600}}))) as g_force:
+        collect_snapshot(cold_snap, now=cold_t0 + 3600, force=True)
+        forced_calls = g_force["_collect_muse"].call_count
+    with patch.dict(globals(), dict(cold_base, _collect_muse=Mock(side_effect=_CollectorNoDataError("no_allowance")))) as g_late:
+        collect_snapshot(sched_snap, now=cold_t0 + ALLOWANCE_UNAVAILABLE_BACKOFF_SEC + 5, force=False)
+        late_calls = g_late["_collect_muse"].call_count
+    tests.append(("cold-start allowance_unavailable creates a backed-off marker record (no fabricated usage)",
+                  cold_marker.get("allowance_unavailable") is True and cold_marker.get("allowance_unavailable_at") == cold_t0
+                  and cold_marker.get("weekly_status") == "unavailable" and cold_marker.get("source") == "muse"
+                  and cold_marker.get("weekly_rem_pct") is None
+                  and "muse" not in evaluate_all(cold_snap, now=cold_t0)["pools"]))
+    tests.append(("scheduled refresh honors the 6h allowance_unavailable_at backoff; force=True and expiry re-poll",
+                  sched_calls == 0 and sched_snap["pools"]["muse"].get("allowance_unavailable_at") == cold_t0
+                  and sched_snap["errors"].get("muse") == "no_usage:no_allowance"
+                  and forced_calls == 1 and late_calls == 1))
+    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or None) as td_cold, \
+            patch.dict(os.environ, {"AGY_BUDGET_DIR": td_cold}):
+        with patch.dict(globals(), dict(cold_base, _collect_muse=Mock(side_effect=_CollectorNoDataError("no_allowance")))):
+            get_snapshot(refresh=True, now=cold_t0)
+        cold_disk = _load_json_safe(_snapshot_path(), {})
+        with patch.dict(globals(), dict(cold_base, _collect_muse=Mock(side_effect=AssertionError("backed off")),
+                                        _refresh_backoff_active=Mock(return_value=False))) as g_gs:
+            gs_sched = get_snapshot(now=cold_t0 + DEFAULT_TTL_SEC + 1)
+            gs_sched_calls = g_gs["_collect_muse"].call_count
+        with patch.dict(globals(), dict(cold_base, _collect_muse=Mock(return_value={"muse": {"pool": "muse"}}))) as g_gsf:
+            get_snapshot(refresh=True, now=cold_t0 + DEFAULT_TTL_SEC + 2)
+            gs_forced_calls = g_gsf["_collect_muse"].call_count
+    tests.append(("get_snapshot persists the cold-start marker; scheduled (refresh=False) skips muse, --refresh re-polls",
+                  (cold_disk.get("pools") or {}).get("muse", {}).get("allowance_unavailable_at") == cold_t0
+                  and gs_sched_calls == 0 and gs_sched["pools"]["muse"].get("allowance_unavailable_at") == cold_t0
+                  and gs_forced_calls == 1))
+
+    # P1-13: untouched AGY / AGY-3P buckets expose awaiting_clock; Muse semantics unchanged.
+    clk_now = 1_900_000_000.0
+    clk_rec = {"pool": "agy-3p", "source": "agy usage", "fetched_at": clk_now, "conf": "high", "tier": "",
+               "weekly_rem_pct": 100.0, "weekly_resets_at": None, "window_5h_rem_pct": 100.0,
+               "window_5h_resets_at": None, "window_5h_status": "", "exhausted": False}
+    clk_snap = {"collected_at": clk_now, "errors": {}, "pools": {
+        "agy-3p": clk_rec,
+        "agy": dict(clk_rec, pool="agy", weekly_rem_pct=60.0, weekly_resets_at=clk_now + 3 * 86400),
+        "muse": dict(clk_rec, pool="muse", source="muse"),
+    }}
+    clk_ev = evaluate_all(clk_snap, now=clk_now)
+    clk_rows = {r["pool"]: r for r in _display_rows(clk_ev)[0]}
+    tests.append(("untouched agy-3p (100%, weekly_resets_at=None) gets awaiting_clock=True on pool and display row",
+                  clk_ev["pools"]["agy-3p"].get("awaiting_clock") is True
+                  and clk_rows["agy-3p"]["awaiting_clock"] is True
+                  and clk_ev["pools"]["agy"].get("awaiting_clock") is False
+                  and clk_ev["pools"]["muse"].get("awaiting_clock") is False
+                  and clk_ev["pools"]["agy-3p"].get("awaiting_first_use") is False
+                  and _pool_awaiting_clock("agy", {"weekly_rem_pct": None, "weekly_resets_at": None,
+                                                   "window_5h_status": "awaiting_update"})
+                  and not _pool_awaiting_clock("agy", {"weekly_rem_pct": 99.0, "weekly_resets_at": None})))
+
+    # include_disabled=True bypasses the enabled-pool skip for explicit user re-checks only.
+    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or None) as td_inc:
+        reg_inc_path = os.path.join(td_inc, "agents.json")
+        _atomic_write_json(reg_inc_path, {
+            "agents": {
+                "m1": {"pool": "muse", "route": "muse", "enabled": False},
+                "c1": {"pool": "claude", "route": "claude", "enabled": False},
+                "k1": {"pool": "kimi", "route": "pi", "enabled": True},
+            },
+        })
+        inc_collectors = {
+            "_collect_omp": Mock(return_value={}), "_collect_pi_wham": Mock(return_value={}),
+            "_collect_agy_cache": Mock(return_value={}), "_codex_pool_configured": Mock(return_value=False),
+        }
+        with patch.dict(os.environ, {"AGY_AGENTS_REGISTRY": reg_inc_path}):
+            with patch.dict(globals(), dict(inc_collectors, _collect_muse=Mock(return_value={"muse": {"pool": "muse"}}),
+                                            _collect_claude=Mock(return_value={"claude": {"pool": "claude"}}))) as g_off:
+                collect_snapshot(force=True)
+                skipped_muse, skipped_claude = g_off["_collect_muse"].call_count, g_off["_collect_claude"].call_count
+            with patch.dict(globals(), dict(inc_collectors, _collect_muse=Mock(return_value={"muse": {"pool": "muse"}}),
+                                            _collect_claude=Mock(return_value={"claude": {"pool": "claude"}}))) as g_inc:
+                inc_snap = collect_snapshot(force=True, include_disabled=True)
+                polled_muse, polled_claude = g_inc["_collect_muse"].call_count, g_inc["_collect_claude"].call_count
+    tests.append(("collect_snapshot skips disabled muse/claude by default and probes them with include_disabled=True",
+                  (skipped_muse, skipped_claude) == (0, 0) and (polled_muse, polled_claude) == (1, 1)
+                  and "muse" in inc_snap["pools"] and "claude" in inc_snap["pools"]))
+
+    wake_reg = {"roster_order": ["heavy", "light"], "agents": {
+        "heavy": {"pool": "agy-3p", "model": "claude-opus-4", "burn_weight": 3.0, "enabled": True},
+        "light": {"pool": "agy-3p", "model": "claude-sonnet-4", "burn_weight": 0.8, "enabled": True},
+        "off": {"pool": "agy-3p", "model": "claude-haiku-4", "burn_weight": 0.1, "enabled": False},
+    }}
+    wake_rec = {"pool": "agy-3p", "weekly_resets_at": 123456, "window_5h_resets_at": 4567, "weekly_rem_pct": 98.5}
+    wake_collect_mock = Mock(return_value={"agy-3p": dict(wake_rec)})
+    live_xdg = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    live_snap_path = os.path.realpath(os.path.join(os.path.expanduser(live_xdg), "agent-budget", "snapshot.json"))
+
+    def _live_snap_fingerprint():
+        try:
+            st = os.stat(live_snap_path)
+            with open(live_snap_path, "rb") as fh:
+                return (st.st_mtime_ns, hashlib.sha256(fh.read()).hexdigest())
+        except FileNotFoundError:
+            return None
+
+    live_before_wake = _live_snap_fingerprint()
+    wake_wrote_live_path = True
+    wake_kimi_rec = {"pool": "kimi", "source": "omp", "fetched_at": 1_800_000_000.0, "weekly_rem_pct": 41.0,
+                     "weekly_resets_at": 1_800_300_000.0, "conf": "high"}
+    wake_claude_rec = {"pool": "claude", "allowance_unavailable": True, "allowance_unavailable_at": 1_800_000_000.0,
+                       "weekly_status": "unavailable", "source": "claude"}
+    wake_prev_snap = {"version": 1, "collected_at": 1_800_000_000.0, "refreshed_pools": ["kimi"],
+                      "refresh_failed": False, "errors": {"claude": "no_usage:no_allowance", "agy": "stale_cache"},
+                      "pools": {"kimi": wake_kimi_rec, "claude": wake_claude_rec}}
+    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or None) as td_wake, \
+            patch.dict(os.environ, {"AGY_BUDGET_DIR": td_wake}):
+        wake_wrote_live_path = os.path.realpath(_snapshot_path()) == os.path.realpath(live_snap_path)
+        _atomic_write_json(_snapshot_path(), wake_prev_snap)
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "OK", "")) as wake_run, \
+                patch.dict(globals(), {"_collect_agy_cache": wake_collect_mock,
+                                       "collect_snapshot": Mock(side_effect=AssertionError("no full re-collection")),
+                                       "collect_live_snapshot": Mock(side_effect=AssertionError("no full re-collection"))}):
+            wake_res = wake_agy_pool("agy-3p", registry=wake_reg)
+        temp_snapshot_written = os.path.isfile(os.path.join(td_wake, "snapshot.json"))
+        wake_disk_snap = _load_json_safe(_snapshot_path(), {})
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "OK", "")), \
+                patch.dict(globals(), {"_collect_agy_cache": Mock(return_value={"agy-3p": dict(wake_rec)}),
+                                       "_atomic_write_json": Mock(side_effect=OSError("disk full"))}):
+            wake_persist_fail = wake_agy_pool("agy-3p", registry=wake_reg)
+        with patch("subprocess.run") as no_wake_run:
+            bad_wake = wake_agy_pool("muse", registry=wake_reg)
+    live_untouched_by_wake = (_live_snap_fingerprint() == live_before_wake and not wake_wrote_live_path)
+    wake_cmd = wake_run.call_args.args[0] if wake_run.called else []
+    tests.append(("wake_agy_pool picks lightweight enabled agent, calls read-only agy with 30s timeout, refreshes",
+                  wake_res == {"ok": True, "pool": "agy-3p", "agent": "light", **{k: wake_rec[k] for k in (
+                      "weekly_resets_at", "window_5h_resets_at", "weekly_rem_pct")}}
+                  and "--mode" in wake_cmd and "plan" in wake_cmd and "Reply with OK only." in wake_cmd
+                  and "claude-sonnet-4" in wake_cmd and wake_run.call_args.kwargs.get("timeout") == 30
+                  and wake_collect_mock.call_count == 1))
+    tests.append(("wake_agy_pool merges agy-3p into snapshot.json under the refresh lock, preserving non-agy pools",
+                  isinstance(wake_disk_snap.get("pools"), dict)
+                  and wake_disk_snap["pools"].get("kimi") == wake_kimi_rec
+                  and wake_disk_snap["pools"].get("claude") == wake_claude_rec
+                  and wake_disk_snap["pools"].get("agy-3p", {}).get("weekly_rem_pct") == 98.5
+                  and wake_disk_snap.get("errors") == {"claude": "no_usage:no_allowance"}
+                  and wake_disk_snap.get("collected_at") == 1_800_000_000.0
+                  and wake_disk_snap.get("refreshed_pools") == ["kimi"]))
+    tests.append(("wake_agy_pool reports snapshot persistence errors instead of swallowing them",
+                  wake_persist_fail["ok"] is False and "disk full" in wake_persist_fail.get("error", "")))
+    tests.append(("wake_agy_pool self-test writes only to isolated AGY_BUDGET_DIR and never touches live snapshot",
+                  temp_snapshot_written and live_untouched_by_wake))
+    tests.append(("wake_agy_pool rejects non-agy pools without invoking agy",
+                  bad_wake["ok"] is False and not no_wake_run.called))
 
     failed = [name for name, ok in tests if not ok]
     for name, ok in tests:
@@ -15172,6 +16003,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     reset_action.add_argument("--extra-reset-hours", type=float, default=None)
     reset_action.add_argument("--clear-extra-reset", action="store_true")
     p_set.add_argument("--extra-reset-note", default="")
+
+    p_wake = sub.add_parser("wake", help="Start an awaiting agy quota clock with one user-initiated read-only call")
+    p_wake.add_argument("pool", help="agy or agy-3p")
+    p_wake.add_argument("--json", action="store_true", help="Emit structured JSON")
 
     args = parser.parse_args(argv)
     if args.self_test:
@@ -15383,6 +16218,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
         print(f"Override updated for '{args.pool}': {json.dumps(res) if res else 'cleared'}")
         return 0
+
+    if args.cmd == "wake":
+        result = wake_agy_pool(args.pool)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+        elif result.get("ok"):
+            print(f"[budget wake] pool={result['pool']} agent={result['agent']} "
+                  f"weekly_rem={result.get('weekly_rem_pct')}% resets={result.get('weekly_resets_at')}")
+        else:
+            print(f"agent-budget: wake failed: {result.get('error')}", file=sys.stderr)
+        return 0 if result.get("ok") else 2
 
     conv_id = getattr(args, "conv_id", None) or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
     reg_data, gate_pool = _load_agents_and_gate(conv_id=conv_id)

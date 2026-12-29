@@ -10,7 +10,6 @@ Responsibilities:
 
 import argparse
 import copy
-import fcntl
 import hashlib
 import importlib.util
 import json
@@ -27,6 +26,13 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+import fleet_compat
+
+fcntl = fleet_compat.fcntl
+IS_WINDOWS = fleet_compat.IS_WINDOWS
+
 DELEGATE_SH = os.path.join(SCRIPT_DIR, "agent-delegate.sh")
 DEGRADED_WINDOW_SEC = 86400.0
 INSPECT_MAX_AGE_SEC = 86400.0
@@ -100,7 +106,8 @@ def _safe_atomic_write_text(path: str, content: str) -> None:
         raise ValueError(f"refusing symlink target: {path}")
     fd, tmp = tempfile.mkstemp(prefix=".rt.", suffix=".tmp", dir=parent)
     try:
-        os.fchmod(fd, 0o600)
+        if not IS_WINDOWS:
+            os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(content)
             f.flush()
@@ -125,7 +132,8 @@ def _safe_append_jsonl(path: str, record: Dict[str, Any]) -> None:
         flags |= os.O_NOFOLLOW
     fd = os.open(path, flags, 0o600)
     try:
-        os.fchmod(fd, 0o600)
+        if not IS_WINDOWS:
+            os.fchmod(fd, 0o600)
         os.write(fd, line.encode("utf-8"))
     finally:
         os.close(fd)
@@ -252,7 +260,7 @@ def capture_artifact(
             rel = os.path.relpath(ap, ws)
         except ValueError:
             rel = s
-        if not (rel == ".." or rel.startswith("../")):
+        if not (rel == ".." or rel.startswith("../") or rel.startswith("..\\")):
             rel_owned.append(rel)
 
     git_root = _git_out(ws, ["rev-parse", "--show-toplevel"])
@@ -703,7 +711,7 @@ def _context_limits(window: Optional[int]) -> Tuple[int, int, bool]:
     if cap > 0:
         return cap, cap, True
     if window:
-        return min(120000, int(0.45 * window)), int(0.80 * window), False
+        return min(120000, int(0.45 * window)), min(500000, int(0.80 * window)), False
     return 120000, 220000, False
 
 
@@ -955,7 +963,8 @@ def _prepare_sticky_slot(budget_mod, runs: List[Dict[str, Any]], outcomes: Dict[
         _private_dir(slot_dir)
         lock_fd = os.open(os.path.join(slot_dir, "slot.lock"), os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            os.fchmod(lock_fd, 0o600)
+            if not IS_WINDOWS:
+                os.fchmod(lock_fd, 0o600)
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             os.close(lock_fd)
@@ -1176,6 +1185,8 @@ def _resolve_pin(reg_mod, registry, spec, *, model_override=None, session_dir=No
         registry, spec, model_override=model_override,
         kimi_route=(os.environ.get("AGENT_DELEGATE_KIMI_ROUTE") or "pi"),
         gpt_primary=gpt_primary)
+    if acfg.get("enabled", True) is False:
+        raise ValueError(f"agent '{aid}' is disabled")
     return aid, acfg, model
 
 
@@ -1279,7 +1290,8 @@ def _find_warm_sticky_agent(budget_mod, reg_mod, registry, runs, outcomes, works
                     slot = json.load(stream)
                 aid = slot.get("agent_id")
                 if (slot.get("workspace") != workspace or slot.get("module_key") != module_key
-                        or slot.get("role") != role or aid not in agents):
+                        or slot.get("role") != role or aid not in agents
+                        or agents[aid].get("enabled", True) is False):
                     continue
                 key = (f"{workspace}\0{conv}\0{module_key}\0{role}\0{aid}" if conv
                        else f"{workspace}\0{module_key}\0{role}\0{aid}")
@@ -1379,9 +1391,32 @@ def cmd_settle_pin(args):
     return 0
 
 
+def cmd_release_pin(args):
+    budget_mod = _load_sibling("agent-budget.py", "rt_budget")
+    rec = budget_mod.release_reservation(args.reservation_id)
+    print(json.dumps({"reservation_id": args.reservation_id, "released": rec is not None}))
+    return 0
+
+
 def _admission_message(agent_id: str, admission: Dict[str, Any]) -> str:
     return (f"'{agent_id}' (billing pool {admission.get('canonical_pool_id') or '?'}): "
             f"{admission.get('reason')} — {admission.get('detail') or 'no detail'}")
+
+
+def _delegate_command(delegate_path: str, args: List[str]) -> List[str]:
+    """Build the subprocess argv for a delegate script on POSIX or native Windows."""
+    if IS_WINDOWS and delegate_path.lower().endswith(".sh"):
+        bash_bin = fleet_compat.find_git_bash()
+        if not bash_bin:
+            raise RuntimeError(
+                f"agent-runtime: Git Bash (bash.exe) is required on Windows to run {delegate_path}. "
+                "Install Git for Windows (https://git-scm.com/download/win) or set AGY_GIT_BASH "
+                "to the full path of bash.exe."
+            )
+        return [bash_bin, delegate_path] + list(args)
+    if IS_WINDOWS and delegate_path.lower().endswith(".py"):
+        return [sys.executable, delegate_path] + list(args)
+    return [delegate_path] + list(args)
 
 
 def _run_admitted(budget_mod, reservation_id: Optional[str], argv: List[str], env: Dict[str, str],
@@ -1408,6 +1443,8 @@ def _run_admitted(budget_mod, reservation_id: Optional[str], argv: List[str], en
     pipe = subprocess.PIPE if capture else None
     proc = beat = None
     try:
+        if IS_WINDOWS:
+            argv = fleet_compat.resolve_windows_command(argv)
         proc = subprocess.Popen(argv, env=env, stdout=pipe, stderr=pipe, text=True if capture else None)
         upkeep("attach_reservation_worker", proc.pid)
         if reservation_id is not None:
@@ -1417,8 +1454,19 @@ def _run_admitted(budget_mod, reservation_id: Optional[str], argv: List[str], en
         return subprocess.CompletedProcess(argv, proc.returncode, out, err)
     except BaseException:
         if proc is not None and proc.poll() is None:
-            proc.kill()
-            proc.wait()
+            try:
+                fleet_compat.kill_process_group(proc.pid, force=True)
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                pass
         raise
     finally:
         stop.set()
@@ -1648,9 +1696,11 @@ def cmd_run(
             sticky = {"policy": "stateless", "module_key": "", "sticky_dir": None, "slot_dir": None,
                       "lock_fd": None, "gen": 0, "reason": "", "turns": 0, "age_sec": 0}
 
-    argv = [delegate_path, execution_spec, "--role", role, "--role-source", "explicit",
-            "--write" if mode == "write" else "--read-only",
-            "-t", str(timeout_s), "-C", workspace]
+    argv = _delegate_command(delegate_path, [
+        execution_spec, "--role", role, "--role-source", "explicit",
+        "--write" if mode == "write" else "--read-only",
+        "-t", str(timeout_s), "-C", workspace,
+    ])
     if not auto_selected:
         argv.append("--no-fallback")  # Explicit agents and resumed identities are never substituted.
     if timeout_is_planner:
@@ -1696,6 +1746,8 @@ def cmd_run(
     os.close(result_fd)
     os.unlink(result_file)
     child_env["AGY_DELEGATE_RESULT_FILE"] = result_file
+    if IS_WINDOWS:
+        child_env["PYTHONUTF8"] = "1"
 
     failed_over = False
     try:
@@ -1949,13 +2001,17 @@ def cmd_inspect(
     )
 
     insp_run_id = f"r_{int(time.time())}_{secrets.token_hex(6)}"
-    argv = [delegate_path, reviewer["agent_id"], "--read-only", "--stateless", "--no-fallback",
-            "--role", "review", "-t", "300", "--dynamic-timeout", "-C", ws, "-L", f"inspect {target_id}"]
+    argv = _delegate_command(delegate_path, [
+        reviewer["agent_id"], "--read-only", "--stateless", "--no-fallback",
+        "--role", "review", "-t", "300", "--dynamic-timeout", "-C", ws, "-L", f"inspect {target_id}",
+    ])
     if reviewer.get("thinking"):
         argv += ["--thinking", reviewer["thinking"]]
     argv += ["--", review_prompt]
 
     child_env = dict(os.environ)
+    if IS_WINDOWS:
+        child_env["PYTHONUTF8"] = "1"
     child_env["AGY_RUN_ID"] = insp_run_id
     child_env["AGY_POOL_RESERVATION_ID"] = admission["reservation_id"]
     proc = _run_admitted(budget_mod, admission["reservation_id"], argv, child_env, capture=True,
@@ -2022,6 +2078,17 @@ def run_self_tests() -> int:
 
     def check(name: str, ok: bool) -> None:
         tests.append((name, bool(ok)))
+
+    win_prompt = 'inspect this patch:\n+& | %PATH% ^ "quoted"\n' + "x" * 9000
+    original_cmd = ["npm-tool", "--inspect", win_prompt]
+    native_cmd = [sys.executable, "-c", "import json, sys; print(json.dumps(sys.argv[1:]))",
+                  "--inspect", win_prompt]
+    with patch.dict(globals(), {"IS_WINDOWS": True}), \
+            patch.object(fleet_compat, "resolve_windows_command", return_value=native_cmd) as resolve_cmd:
+        native_result = _run_admitted(None, None, original_cmd, dict(os.environ), capture=True)
+    check("Windows admitted spawn preserves the full native Node prefix and arbitrary prompt argv",
+          native_result.returncode == 0 and json.loads(native_result.stdout) == original_cmd[1:]
+          and native_result.args == native_cmd and resolve_cmd.call_args.args == (original_cmd,))
 
     now = 1800000000.0
     import io
@@ -2097,7 +2164,7 @@ def run_self_tests() -> int:
           [captured_admit(tail)[1].get("role") for tail, _ in alias_role_cases]
           == [expected for _, expected in alias_role_cases])
 
-    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or "/tmp") as pin_td:
+    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or (None if IS_WINDOWS else "/tmp")) as pin_td:
         fresh_dir = os.path.join(pin_td, "fresh")
         resumed_dir = os.path.join(pin_td, "resumed")
         sid_dir = os.path.join(pin_td, "sid")
@@ -2345,7 +2412,7 @@ def run_self_tests() -> int:
           v_bad["verdict"] == "unrated" and v_take["verdict"] == "takeover")
 
     # 3. End-to-end mocked git artifact + drift + cmd_run + cmd_inspect
-    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or "/tmp") as td:
+    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or (None if IS_WINDOWS else "/tmp")) as td:
         repo = os.path.join(td, "repo")
         bdir = os.path.join(td, "budget")
         reg_path = os.path.join(td, "agents.json")
@@ -2801,8 +2868,10 @@ def run_self_tests() -> int:
             with open(stub_rsv, "w") as f:
                 f.write(
                     "#!/usr/bin/env python3\n"
-                    "import fcntl, json, os, sys\n"
-                    "bdir = os.environ['AGY_BUDGET_DIR']\n"
+                    + f"import sys; sys.path.insert(0, {SCRIPT_DIR!r})\n"
+                    + "import fleet_compat, json, os, sys\n"
+                    + "fcntl = fleet_compat.fcntl\n"
+                    + "bdir = os.environ['AGY_BUDGET_DIR']\n"
                     "with open(os.path.join(bdir, '.reservations.lock')) as lock:\n"
                     "    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
                     "rows = json.load(open(os.path.join(bdir, 'reservations.json')))['reservations']\n"
@@ -3065,6 +3134,23 @@ def run_self_tests() -> int:
                       settlement.returncode == 0 and json.loads(settlement.stdout)["settled"]
                       and bmod.load_reservations()[doc["reservation_id"]]["settled_window_usage"] == doc["estimated_window_usage"])
             reset_store()
+            fresh_admit = subprocess.run(
+                [sys.executable, os.path.realpath(__file__), "admit-pin", "--agent", "l4-pin",
+                 "--owner-pid", str(os.getpid()), "--timeout", "120"],
+                capture_output=True, text=True)
+            fresh_doc = json.loads(fresh_admit.stdout) if fresh_admit.stdout else {}
+            fresh_rid = fresh_doc.get("reservation_id")
+            release_cli = subprocess.run(
+                [sys.executable, os.path.realpath(__file__), "release-pin", "--reservation-id", str(fresh_rid)],
+                capture_output=True, text=True)
+            released_rec = bmod.load_reservations().get(fresh_rid) or {}
+            check("P1-11: release-pin immediately frees an active reservation without retaining phantom quota",
+                  fresh_admit.returncode == 0 and release_cli.returncode == 0
+                  and json.loads(release_cli.stdout or "{}").get("released") is True
+                  and released_rec.get("state") == "released"
+                  and released_rec.get("release_reason") == "not_dispatched"
+                  and bmod._reservation_release_reason(released_rec, None, time.time()) == "released")
+            reset_store()
             bmod.set_override("gpt-pi", weekly_rem=2)
             floor_alias = subprocess.run(
                 [sys.executable, os.path.realpath(__file__), "admit-pin", "--agent", "l4-pin"],
@@ -3076,31 +3162,32 @@ def run_self_tests() -> int:
             reset_store()
 
             # Exercise the real launcher surface in an isolated install, never the real delegate.
-            launcher_root = os.path.join(td, "launcher")
-            os.makedirs(os.path.join(launcher_root, "bin"))
-            os.makedirs(os.path.join(launcher_root, "scripts"))
-            launcher = os.path.join(launcher_root, "bin", "aw")
-            shutil.copy2(os.path.join(SCRIPT_DIR, "..", "bin", "aw"), launcher)
-            os.symlink(os.path.realpath(__file__), os.path.join(launcher_root, "scripts", "agent-runtime.py"))
-            shutil.copy2(stub_rsv, os.path.join(launcher_root, "scripts", "agent-delegate.sh"))
-            launched = subprocess.run(
-                [launcher, "l4-pin", "--json", "--", "--unknown", "prompt with --"],
-                capture_output=True, text=True)
-            launcher_seen = json.load(open(os.path.join(launcher_root, "scripts", "reservation-seen.json")))
-            launcher_rows = list(bmod.load_reservations().values())
-            check("L4 P0-1/P0-1A: aw pins admit before execution, preserves raw prompt argv, and settles after exit",
-                  launched.returncode == 0 and launcher_seen["rows"]
-                  and launcher_seen["argv"][-3:] == ["--", "--unknown", "prompt with --"]
-                  and launcher_rows[0]["state"] == "settled_pending_telemetry")
-            reset_store()
-            bmod.set_override("gpt-pi", cooldown_min=30)
-            os.unlink(os.path.join(launcher_root, "scripts", "reservation-seen.json"))
-            refused_launch = subprocess.run([launcher, "l4-pin", "--", "do work"], capture_output=True, text=True)
-            check("L4 P0-1: aw refuses cooled alias without launching its worker",
-                  refused_launch.returncode == 3 and "Running as pinned" not in refused_launch.stderr
-                  and not os.path.exists(os.path.join(launcher_root, "scripts", "reservation-seen.json")))
-            bmod.set_override("gpt-pi", clear=True)
-            reset_store()
+            if not IS_WINDOWS:
+                launcher_root = os.path.join(td, "launcher")
+                os.makedirs(os.path.join(launcher_root, "bin"))
+                os.makedirs(os.path.join(launcher_root, "scripts"))
+                launcher = os.path.join(launcher_root, "bin", "aw")
+                shutil.copy2(os.path.join(SCRIPT_DIR, "..", "bin", "aw"), launcher)
+                os.symlink(os.path.realpath(__file__), os.path.join(launcher_root, "scripts", "agent-runtime.py"))
+                shutil.copy2(stub_rsv, os.path.join(launcher_root, "scripts", "agent-delegate.sh"))
+                launched = subprocess.run(
+                    [launcher, "l4-pin", "--json", "--", "--unknown", "prompt with --"],
+                    capture_output=True, text=True)
+                launcher_seen = json.load(open(os.path.join(launcher_root, "scripts", "reservation-seen.json")))
+                launcher_rows = list(bmod.load_reservations().values())
+                check("L4 P0-1/P0-1A: aw pins admit before execution, preserves raw prompt argv, and settles after exit",
+                      launched.returncode == 0 and launcher_seen["rows"]
+                      and launcher_seen["argv"][-3:] == ["--", "--unknown", "prompt with --"]
+                      and launcher_rows[0]["state"] == "settled_pending_telemetry")
+                reset_store()
+                bmod.set_override("gpt-pi", cooldown_min=30)
+                os.unlink(os.path.join(launcher_root, "scripts", "reservation-seen.json"))
+                refused_launch = subprocess.run([launcher, "l4-pin", "--", "do work"], capture_output=True, text=True)
+                check("L4 P0-1: aw refuses cooled alias without launching its worker",
+                      refused_launch.returncode == 3 and "Running as pinned" not in refused_launch.stderr
+                      and not os.path.exists(os.path.join(launcher_root, "scripts", "reservation-seen.json")))
+                bmod.set_override("gpt-pi", clear=True)
+                reset_store()
             bmod._atomic_write_json(os.path.join(bdir, "snapshot.json"), l4_snapshot)
 
             lock_observations = []
@@ -3157,6 +3244,30 @@ def run_self_tests() -> int:
                       preserved[0] == 0 and preserved[1]["agent"] == "sol"
                       and preserved_summary["session_policy"] == "sticky_reuse"
                       and warm_slot["sticky_dir"] in preserved[1]["argv"] and warm_order == ["warm", "plan"])
+                disabled_registry = copy.deepcopy(l4_registry)
+                disabled_registry["agents"]["sol"]["enabled"] = False
+                with patch.object(rmod, "load_registry", return_value=disabled_registry):
+                    disabled_lookup = original_warm_lookup(
+                        bmod, rmod, disabled_registry, [], {}, warm_workspace, "project-coding", "", ["app.py"],
+                        "l4-module", time.time(), "", policy=rtmod.load_policy(rmod))
+                    reset_store()
+                    disabled_auto = admitted_run(fresh=False, owns=["app.py"], module="l4-module")
+                    disabled_pins = [
+                        admitted_run(agent="sol"),
+                        admitted_run(agent="l4-pin"),
+                        admitted_run(session=warm_slot["sticky_dir"]),
+                    ]
+                disabled_summary = json.loads(disabled_auto[3]) if disabled_auto[0] == 0 else {}
+                check("disabled warm sticky agent is skipped and automatic dispatch rotates to an enabled identity",
+                      disabled_lookup is None and disabled_auto[0] == 0 and disabled_auto[1] is not None
+                      and disabled_auto[1]["agent"] != "sol"
+                      and disabled_registry["agents"][disabled_auto[1]["agent"]].get("enabled", True) is not False
+                      and warm_slot["sticky_dir"] not in disabled_auto[1]["argv"]
+                      and disabled_summary.get("session_policy") in ("sticky_fresh", "stateless"))
+                check("disabled explicit agent, alias and pinned session fail cleanly without dispatch",
+                      all(result[0] == 3 and result[1] is None and "disabled" in result[2]
+                          and "Running as pinned" not in result[2] for result in disabled_pins))
+                reset_store()
                 with patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "other-conversation"}):
                     other_warm = original_warm_lookup(
                         bmod, rmod, l4_registry, [], {}, warm_workspace, "project-coding", "", ["app.py"],
@@ -3893,7 +4004,9 @@ def run_self_tests() -> int:
     big_1m, big_unknown = (policy([session_run(180000, model=m)], model=m, enforce=True) for m in (K3, "mystery-model"))
     check("a 1M window keeps the 180k session that 272k or unknown windows would block",
           brief(big_1m) == ("REUSE_WITH_WARNING", "soft_context_high")
-          and (big_1m["window_tokens"], big_1m["soft_limit"], big_1m["hard_limit"], big_1m["projected_peak"]) == (1000000, 120000, 800000, 245000)
+          and (big_1m["window_tokens"], big_1m["soft_limit"], big_1m["hard_limit"], big_1m["projected_peak"]) == (1000000, 120000, 500000, 245000)
+          and _context_limits(1000000) == (120000, 500000, False)
+          and _context_limits(200000) == (90000, 160000, False)
           and brief(policy([session_run(180000)], enforce=True)) == ("RESUME_BLOCKED", "context_limit")
           and brief(big_unknown) == ("RESUME_BLOCKED", "context_limit")
           and (big_unknown["window_tokens"], big_unknown["hard_limit"]) == (None, 220000)
@@ -3949,7 +4062,7 @@ def run_self_tests() -> int:
           brief(policy(run_total, enforce=True)) == ("REUSE", "healthy") and policy(run_total)["last_ctx"] is None
           and brief(policy(run_total, sticky=True)) == ("ROTATE", "context_limit"))
 
-    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or "/tmp") as td:
+    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or (None if IS_WINDOWS else "/tmp")) as td:
         chk_env = {k: v for k, v in os.environ.items() if not k.startswith("AGY_STICKY_")}
         chk_env["AGY_BUDGET_DIR"] = os.path.join(td, "budget")
         os.makedirs(chk_env["AGY_BUDGET_DIR"])
@@ -4124,6 +4237,9 @@ def main(argv=None) -> int:
     p_settle.add_argument("--reservation-id", required=True)
     p_settle.add_argument("--usage", help="Actual or estimated window usage JSON")
 
+    p_release = sub.add_parser("release-pin", help="Release an un-dispatched or failed explicit pin reservation immediately")
+    p_release.add_argument("--reservation-id", required=True)
+
     p_chk = sub.add_parser("session-check", help="Read-only reuse verdict for an explicit -s STATE_DIR "
                            f"(exit 0=resume, 2=corrupt meta.json, {SESSION_BLOCKED_EXIT}=blocked under enforce)")
     p_chk.add_argument("--state-dir", required=True)
@@ -4137,7 +4253,7 @@ def main(argv=None) -> int:
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     captured_delegate_args = None
-    commands = {"run", "inspect", "pin-notice", "admit-pin", "attach-pin", "settle-pin", "session-check"}
+    commands = {"run", "inspect", "pin-notice", "admit-pin", "attach-pin", "settle-pin", "release-pin", "session-check"}
     command_index = next((i for i, token in enumerate(raw_argv) if token in commands), None)
     if command_index is not None and raw_argv[command_index] == "admit-pin":
         try:
@@ -4190,6 +4306,8 @@ def main(argv=None) -> int:
         return cmd_admit_pin(args)
     if args.cmd == "settle-pin":
         return cmd_settle_pin(args)
+    if args.cmd == "release-pin":
+        return cmd_release_pin(args)
     if args.cmd == "attach-pin":
         budget_mod = _load_sibling("agent-budget.py", "rt_budget")
         budget_mod.attach_reservation_worker(args.reservation_id, args.pid)

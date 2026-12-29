@@ -917,7 +917,7 @@ def run_self_tests() -> int:
     tests: List[Tuple[str, bool]] = []
     with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH")) as td, \
             patch.dict(globals(), {"PLUGIN_ROOT": os.path.realpath(td)}), \
-            patch.dict(os.environ, {"HOME": td, "PLUGIN_DATA": os.path.join(td, "plugin-data"),
+            patch.dict(os.environ, {"HOME": td, "USERPROFILE": td, "PLUGIN_DATA": os.path.join(td, "plugin-data"),
                                     "PLUGIN_ROOT": td}, clear=True):
         marker_path = os.path.join(td, ".agy-fleet-install.json")
         for dirname in ("custom-config", "plugin-data"):

@@ -11,7 +11,8 @@ responses, tool arguments, and error prose.
 import argparse
 import contextlib
 import datetime
-import fcntl
+import fleet_compat
+from fleet_compat import fcntl
 import hashlib
 import importlib.util
 import json
@@ -77,7 +78,38 @@ def _count(value):
     return int(n) if n is not None else None
 
 
+class _WindowsDir:
+    """Validated directory identity for platforms without directory descriptors."""
+    def __init__(self, path):
+        self.path = os.path.abspath(path)
+        self.info = os.lstat(self.path)
+        if not stat.S_ISDIR(self.info.st_mode) or stat.S_ISLNK(self.info.st_mode):
+            raise OSError("unsafe directory")
+
+    def __fspath__(self):
+        current = os.lstat(self.path)
+        if stat.S_ISLNK(current.st_mode) or not os.path.samestat(self.info, current):
+            raise OSError("directory changed")
+        return self.path
+
+
+def _close_dir(directory):
+    if not fleet_compat.IS_WINDOWS:
+        os.close(directory)
+
+
+def _path_at(directory, name):
+    if os.path.basename(name) != name or name in {".", ".."}:
+        raise ValueError("not a leaf")
+    return os.path.join(os.fspath(directory), name)
+
+
 def _open_dir(path, *, dir_fd=None, create=False):
+    if fleet_compat.IS_WINDOWS:
+        full = _path_at(dir_fd, path) if dir_fd is not None else os.fspath(path)
+        if create:
+            os.makedirs(full, mode=0o700, exist_ok=True)
+        return _WindowsDir(full)
     if create:
         if dir_fd is None:
             os.makedirs(path, mode=0o700, exist_ok=True)
@@ -90,7 +122,7 @@ def _open_dir(path, *, dir_fd=None, create=False):
 
 
 def _private_dir(path):
-    os.close(_open_dir(path, create=True))
+    _close_dir(_open_dir(path, create=True))
 
 
 class _At:
@@ -114,30 +146,42 @@ def _leaf(path, *, create=False):
         try:
             yield fd, os.path.basename(path)
         finally:
-            os.close(fd)
+            _close_dir(fd)
 
 
 def _atomic(path, value):
     with _leaf(path, create=True) as (directory, name):
         tmp = ".native-" + uuid.uuid4().hex
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                     0o600, dir_fd=directory)
+        if fleet_compat.IS_WINDOWS:
+            fd = fleet_compat.open_in_dir_nofollow(
+                os.fspath(directory), (tmp,), os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        else:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o600, dir_fd=directory)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 json.dump(value, stream, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
-            os.fsync(directory)
+            if fleet_compat.IS_WINDOWS:
+                os.replace(_path_at(directory, tmp), _path_at(directory, name))
+            else:
+                os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
+                os.fsync(directory)
         finally:
             with contextlib.suppress(FileNotFoundError):
-                os.unlink(tmp, dir_fd=directory)
+                if fleet_compat.IS_WINDOWS:
+                    os.unlink(_path_at(directory, tmp))
+                else:
+                    os.unlink(tmp, dir_fd=directory)
 
 
 def _load(path, default=None):
     try:
         with _leaf(path) as (directory, name):
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            fd = (fleet_compat.open_in_dir_nofollow(os.fspath(directory), (name,), nonblock=True)
+                  if fleet_compat.IS_WINDOWS else
+                  os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory))
             with os.fdopen(fd, "rb") as stream:
                 if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                     return default
@@ -153,8 +197,13 @@ def _unlink(path):
             raise ValueError("unrecognized spool filename")
         with contextlib.suppress(FileNotFoundError):
             # Never follow or delete a symlink/special file, even with a known name.
-            if stat.S_ISREG(os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode):
-                os.unlink(name, dir_fd=directory)
+            info = (os.lstat(_path_at(directory, name)) if fleet_compat.IS_WINDOWS else
+                    os.stat(name, dir_fd=directory, follow_symlinks=False))
+            if stat.S_ISREG(info.st_mode):
+                if fleet_compat.IS_WINDOWS:
+                    os.unlink(_path_at(directory, name))
+                else:
+                    os.unlink(name, dir_fd=directory)
 
 
 class _NativeIO:
@@ -170,9 +219,13 @@ def _reap_temps(directory, now):
         if not _TEMP.fullmatch(name):
             continue
         try:
-            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            info = (os.lstat(_path_at(directory, name)) if fleet_compat.IS_WINDOWS else
+                    os.stat(name, dir_fd=directory, follow_symlinks=False))
             if stat.S_ISREG(info.st_mode) and now - info.st_mtime > 300:
-                os.unlink(name, dir_fd=directory)
+                if fleet_compat.IS_WINDOWS:
+                    os.unlink(_path_at(directory, name))
+                else:
+                    os.unlink(name, dir_fd=directory)
         except FileNotFoundError:
             pass
 
@@ -181,6 +234,16 @@ def _transcript(brain_root, child_id):
     """Open beneath a pinned directory chain, refusing symlinks and special files."""
     if not safe_child_id(child_id):
         raise ValueError("invalid conversation id")
+    if fleet_compat.IS_WINDOWS:
+        leaf = fleet_compat.open_in_dir_nofollow(
+            brain_root, (child_id, ".system_generated", "logs", "transcript.jsonl"), nonblock=True)
+        try:
+            if not stat.S_ISREG(os.fstat(leaf).st_mode):
+                raise ValueError("non-regular transcript")
+            return os.fdopen(leaf, "rb")
+        except BaseException:
+            os.close(leaf)
+            raise
     flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(brain_root, flags)
     try:
@@ -456,11 +519,11 @@ class NativeBridge:
     def _io(self, *, create_active=False):
         with contextlib.ExitStack() as stack:
             root = _open_dir(self.root, create=True)
-            stack.callback(os.close, root)
+            stack.callback(_close_dir, root)
             active = _open_dir("active", dir_fd=root, create=create_active)
-            stack.callback(os.close, active)
+            stack.callback(_close_dir, active)
             state = _open_dir("state", dir_fd=root, create=True)
-            stack.callback(os.close, state)
+            stack.callback(_close_dir, state)
             yield _NativeIO(self, root, active, state)
 
     def _enqueue(self, name, value):
@@ -546,13 +609,17 @@ class NativeBridge:
     def _lock(self):
         root = _open_dir(self.root, create=True)
         try:
-            fd = os.open("reconcile.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=root)
+            fd = (fleet_compat.open_in_dir_nofollow(
+                os.fspath(root), ("reconcile.lock",), os.O_CREAT | os.O_RDWR)
+                if fleet_compat.IS_WINDOWS else
+                os.open("reconcile.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=root))
         finally:
-            os.close(root)
+            _close_dir(root)
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise ValueError("unsafe lock")
-            os.fchmod(fd, 0o600)
+            if not fleet_compat.IS_WINDOWS:
+                os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BaseException:
             os.close(fd)
@@ -569,13 +636,15 @@ class NativeBridge:
             return False
         os.close(fd)
         child_env = dict(os.environ)
+        if fleet_compat.IS_WINDOWS:
+            child_env["PYTHONUTF8"] = "1"
         child_env.update(AGY_NATIVE_STATE_DIR=self.root, AGENT_DELEGATE_STATUS_DIR=self.status,
                          AGY_BRAIN_DIR=self.brain)
         if self.budget_dir is not None:
             child_env["AGY_BUDGET_DIR"] = self.budget_dir
         subprocess.Popen([sys.executable, os.path.abspath(__file__), "--reconcile-bg"],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True, close_fds=True, env=child_env)
+                         **fleet_compat.detached_popen_kwargs(), close_fds=True, env=child_env)
         return True
 
     def _commit(self, event, child):
@@ -821,6 +890,12 @@ class NativeBridge:
             return False
 
     def _pass_io(self, io):
+        if fleet_compat.IS_WINDOWS:
+            try:
+                for directory in (io.root, io.active, io.state):
+                    os.fspath(directory)
+            except OSError:
+                return True  # Redirected/replaced state must never authorize deletion.
         now = self.clock()
         for directory in (io.root, io.active, io.state):
             _reap_temps(directory, now)
@@ -946,11 +1021,15 @@ class NativeBridge:
         # Empty-directory existence is the O(1) active-work sentinel. Never rm -r:
         # concurrent producers either prevent rmdir or retry their atomic write.
         try:
-            current = os.stat("active", dir_fd=io.root, follow_symlinks=False)
-            pinned = os.fstat(io.active)
+            current = (os.lstat(_path_at(io.root, "active")) if fleet_compat.IS_WINDOWS else
+                       os.stat("active", dir_fd=io.root, follow_symlinks=False))
+            pinned = io.active.info if fleet_compat.IS_WINDOWS else os.fstat(io.active)
             if (current.st_dev, current.st_ino) != (pinned.st_dev, pinned.st_ino):
                 return True
-            os.rmdir("active", dir_fd=io.root)
+            if fleet_compat.IS_WINDOWS:
+                os.rmdir(os.fspath(io.active))
+            else:
+                os.rmdir("active", dir_fd=io.root)
             return False
         except FileNotFoundError:
             return False
@@ -1019,6 +1098,13 @@ def reconcile_once(**kwargs):
 
 
 def main(argv=None):
+    if fleet_compat.IS_WINDOWS:
+        for stream in (sys.stdin, sys.stdout):
+            if hasattr(stream, "reconfigure"):
+                try:
+                    stream.reconfigure(encoding="utf-8", errors="replace")
+                except (OSError, ValueError):
+                    pass
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("post-tool", "stop"))
     parser.add_argument("--reconcile-once", action="store_true")
@@ -1298,7 +1384,10 @@ def _run_self_test_suite(scratch):
             with self.assertRaises((ValueError, OSError)):
                 _transcript(self.bridge.brain, "child-alias")
             path.unlink()
-            os.mkfifo(path)
+            if fleet_compat.IS_WINDOWS:
+                path.mkdir()
+            else:
+                os.mkfifo(path)
             with self.assertRaises((ValueError, OSError)):
                 _transcript(self.bridge.brain, "child-link")
 
@@ -1394,11 +1483,14 @@ def _run_self_test_suite(scratch):
                     mock.patch.dict(os.environ, AGY_BUDGET_DIR=inherited_budget):
                 self.assertTrue(self.bridge.wake_if_active())
                 kw = popen.call_args.kwargs
-                self.assertTrue(kw["start_new_session"])
+                for key, value in fleet_compat.detached_popen_kwargs().items():
+                    self.assertEqual(kw[key], value)
                 self.assertTrue(kw["close_fds"])
                 self.assertEqual(kw["stdout"], subprocess.DEVNULL)
                 child_env = kw["env"]
                 self.assertIsNot(child_env, os.environ)
+                if fleet_compat.IS_WINDOWS:
+                    self.assertEqual(child_env["PYTHONUTF8"], "1")
                 self.assertEqual(child_env["AGY_NATIVE_STATE_DIR"], self.bridge.root)
                 self.assertEqual(child_env["AGENT_DELEGATE_STATUS_DIR"], self.bridge.status)
                 self.assertEqual(child_env["AGY_BRAIN_DIR"], self.bridge.brain)
@@ -1429,7 +1521,8 @@ def _run_self_test_suite(scratch):
             self.assertIsNotNone(self.snap("child-bbbb"))
             for root in (Path(self.bridge.root), Path(self.bridge.status)):
                 for item in [root] + list(root.rglob("*")):
-                    self.assertEqual(stat.S_IMODE(item.stat().st_mode), 0o700 if item.is_dir() else 0o600)
+                    if not fleet_compat.IS_WINDOWS:
+                        self.assertEqual(stat.S_IMODE(item.stat().st_mode), 0o700 if item.is_dir() else 0o600)
 
         def test_cancel_error_and_final_drain(self):
             self.bridge.drain = 2
@@ -1488,6 +1581,9 @@ def _run_self_test_suite(scratch):
             external_info = external.stat()
             original_unlink = os.unlink
             def checked_unlink(name, *, dir_fd=None):
+                if fleet_compat.IS_WINDOWS:
+                    self.assertNotEqual(Path(name).parent.resolve(), external.resolve())
+                    return original_unlink(name)
                 self.assertIsNotNone(dir_fd)
                 info = os.fstat(dir_fd)
                 self.assertNotEqual((info.st_dev, info.st_ino),

@@ -17,7 +17,7 @@
 #   yf gate <on|off|ask|auto|deny> | fleet <subcommand...>
 #   aw list [--json]
 #   aw discover [--json] [--all]
-#   aw budget [--refresh|--markdown|--json|pick|set ...]
+#   aw budget [--refresh|--markdown|--json|pick|set|wake ...]
 #   aw propose [--list|--approve kind:id|--dismiss kind:id|--kind role|specialty --id slug --label label] [--json]
 #   aw inspect <executor_run_id> [--json]
 #   aw panel [ensure|serve|pair|revoke|stop|--lan|--open|--port N]
@@ -83,7 +83,7 @@ case "$1" in
     ;;
   budget|quota)
     case "${2:-}" in
-      status|pick|set|record|--self-test|-h|--help)
+      status|pick|set|record|wake|--self-test|-h|--help)
         exec "$PYTHON_BIN" "$FLEET_ROOT/scripts/agent-budget.py" "${@:2}"
         ;;
       *)

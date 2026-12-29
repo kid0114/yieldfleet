@@ -10,7 +10,6 @@ of live_engine. Mode is advisory policy, not permission to launch a worker.
 
 import argparse
 import copy
-import fcntl
 import hashlib
 import importlib.util
 import json
@@ -22,11 +21,19 @@ import statistics
 import sys
 import tempfile
 import time
-from datetime import datetime
+import zoneinfo
+from datetime import datetime, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+import fleet_compat
+
+fcntl = fleet_compat.fcntl
+IS_WINDOWS = fleet_compat.IS_WINDOWS
+
 DEFAULTS_PATH = os.path.join(SCRIPT_DIR, '..', 'defaults', 'routing.json')
 PRIOR_WEIGHT = 8.0
 ACTIVE_CLIPS = {'timeout_working', 'timeout_generating', 'timeout_in_tool'}
@@ -175,14 +182,65 @@ def _validate_time_windows(rules, registry=None):
         if not isinstance(tz, str):
             raise ValueError('time_windows.tz must be local or an IANA timezone')
         if tz != 'local':
-            try:
-                ZoneInfo(tz)
-            except (ZoneInfoNotFoundError, ValueError):
-                raise ValueError(f'time_windows.tz is not a valid IANA timezone: {tz!r}') from None
+            _validate_iana_tz_name(tz)
         if type(rule.get('enabled', True)) is not bool:
             raise ValueError('time_windows.enabled must be boolean')
         if not _text(rule.get('note', ''), 80, allow_empty=True):
             raise ValueError('time_windows.note must be a string of at most 80 characters without control characters')
+
+
+# Syntax-only fallback used ONLY when the host has no tz database at all (Windows
+# without the tzdata wheel). Accepts Area/Location names and single-segment
+# standard aliases (GMT, UTC, CET, EST5EDT, Japan ...).
+_IANA_TZ_NAME_RE = re.compile(r'[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-][A-Za-z0-9_+.-]*)*\Z')
+_MISSING_TZDATA_WARNED: set = set()
+
+
+def _warn_missing_tzdata(tz: str) -> None:
+    if tz not in _MISSING_TZDATA_WARNED:
+        _MISSING_TZDATA_WARNED.add(tz)
+        try:
+            sys.stderr.write(
+                f'agent-routing: IANA timezone data for {tz!r} is unavailable (falling back to local time); '
+                "install the tzdata package (e.g. 'pip install tzdata') for exact timezone evaluation.\n"
+            )
+        except Exception:
+            pass
+
+
+def _tz_database_available() -> bool:
+    try:
+        return bool(zoneinfo.available_timezones())
+    except Exception:
+        return False
+
+
+def _validate_iana_tz_name(tz: str) -> None:
+    """Validate via ZoneInfo first; use a syntax check only on hosts without any tz database.
+
+    Existing zone names such as GMT, CET or Japan are always accepted when the
+    tz database knows them. When ZoneInfo cannot find a key and the host has
+    tzdata, the name is rejected. When the host has no tz database at all
+    (Windows without tzdata), well-formed names are tolerated so the routing
+    policy is not quarantined.
+    """
+    invalid = ValueError(f'time_windows.tz is not a valid IANA timezone: {tz!r}')
+    if not isinstance(tz, str) or not tz or len(tz) > 128 or '\x00' in tz:
+        raise invalid from None
+    if tz in ('UTC', 'Etc/UTC'):
+        return
+    try:
+        ZoneInfo(tz)
+        return
+    except ZoneInfoNotFoundError:
+        pass
+    except Exception:
+        # Malformed keys (absolute paths, '..', directories, bad files) are never valid.
+        raise invalid from None
+    if not _tz_database_available() and _IANA_TZ_NAME_RE.fullmatch(tz):
+        _warn_missing_tzdata(tz)
+        return
+    raise invalid from None
 
 
 def is_time_window_active(rule, now=None) -> bool:
@@ -190,7 +248,17 @@ def is_time_window_active(rule, now=None) -> bool:
         return False
     cur = time.time() if now is None else now
     tz = rule.get('tz', 'local')
-    dt = datetime.fromtimestamp(cur).astimezone() if tz == 'local' else datetime.fromtimestamp(cur, tz=ZoneInfo(tz))
+    if tz == 'local':
+        dt = datetime.fromtimestamp(cur).astimezone()
+    else:
+        if tz in ('UTC', 'Etc/UTC'):
+            dt = datetime.fromtimestamp(cur, tz=timezone.utc)
+        else:
+            try:
+                dt = datetime.fromtimestamp(cur, tz=ZoneInfo(tz))
+            except ZoneInfoNotFoundError:
+                _warn_missing_tzdata(tz)
+                dt = datetime.fromtimestamp(cur).astimezone()
     day_set = set(rule.get('days') or DAY_NAMES)
     now_m = dt.hour * 60 + dt.minute
     start_h, start_m = map(int, rule['start'].split(':'))
@@ -253,7 +321,12 @@ def check_agent_time_window(agent_id='', pool='', *, now=None, policy=None, reg_
 
 def _quarantine_routing(path):
     try:
-        os.replace(path, f'{path}.corrupt-{time.time_ns()}')
+        base = f'{path}.corrupt-{time.time_ns()}'
+        dst, suffix = base, 0
+        while os.path.lexists(dst):
+            suffix += 1
+            dst = f'{base}-{suffix}'
+        os.replace(path, dst)
     except OSError:
         pass
 
@@ -481,6 +554,8 @@ def _normalize_overrides(policy):
 def _pairs(registry):
     pairs = {}
     for aid, agent in registry.get('agents', {}).items():
+        if agent.get('enabled', True) is False:
+            continue
         levels = agent.get('thinking_levels') or ['']
         default = agent.get('default_thinking', '')
         for thinking in dict.fromkeys(([default] if default in levels else []) + levels):
@@ -741,6 +816,11 @@ def load_policy(reg_mod=None, *, registry=None):
         policy = _merge(base, saved)
         policy['agent_profiles'] = {aid: spec for aid, spec in policy['agent_profiles'].items() if spec is not None}
         _validate_patch(policy, check_billing_graph=False)
+    except ZoneInfoNotFoundError:
+        # Missing IANA tz database (e.g. Windows without tzdata) is never file corruption.
+        _warn_missing_tzdata('time_windows')
+        policy = _merge(base, saved)
+        policy['agent_profiles'] = {aid: spec for aid, spec in policy['agent_profiles'].items() if spec is not None}
     except (ValueError, TypeError, KeyError, AttributeError):
         _quarantine_routing(path)
         policy = base
@@ -773,10 +853,12 @@ def _locked_update(mutate, now=None, *, reg_mod=None):
     path = reg_mod._config_path('routing.json', 'AGY_ROUTING_CONFIG', fallback=False)
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, mode=0o700, exist_ok=True)
-    os.chmod(parent, 0o700)
+    if not IS_WINDOWS:
+        os.chmod(parent, 0o700)
     # Lock a stable sibling inode, not the policy inode replaced on each save.
     with os.fdopen(os.open(path + '.lock', os.O_CREAT | os.O_RDWR, 0o600), 'r+') as lock:
-        os.fchmod(lock.fileno(), 0o600)
+        if not IS_WINDOWS:
+            os.fchmod(lock.fileno(), 0o600)
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         old = load_policy(reg_mod, registry=registry)
         policy = _normalize_overrides(mutate(old, registry))
@@ -791,7 +873,8 @@ def _locked_update(mutate, now=None, *, reg_mod=None):
         _validate_patch(policy, allow_empty_roles=True)
         fd, tmp = tempfile.mkstemp(prefix='.routing.', suffix='.tmp', dir=parent)
         try:
-            os.fchmod(fd, 0o600)
+            if not IS_WINDOWS:
+                os.fchmod(fd, 0o600)
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:
                 json.dump(policy, stream, indent=2, allow_nan=False)
                 stream.write('\n')
@@ -972,13 +1055,15 @@ def _locked_proposals_update(mutate, *, budget_dir=None):
     os.makedirs(parent, mode=0o700, exist_ok=True)
     # The budget directory may contain other caches; do not chmod its parent.
     with os.fdopen(os.open(path + '.lock', os.O_CREAT | os.O_RDWR, 0o600), 'r+') as lock:
-        os.fchmod(lock.fileno(), 0o600)
+        if not IS_WINDOWS:
+            os.fchmod(lock.fileno(), 0o600)
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         state = load_taxonomy_proposals(budget_dir=budget_dir)
         result = mutate(state)
         fd, tmp = tempfile.mkstemp(prefix='.taxonomy.', suffix='.tmp', dir=parent)
         try:
-            os.fchmod(fd, 0o600)
+            if not IS_WINDOWS:
+                os.fchmod(fd, 0o600)
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:
                 json.dump(state, stream, indent=2, allow_nan=False)
                 stream.write('\n')
@@ -1279,19 +1364,28 @@ def _runtime_evidence(rows, prior_dur, config, *, donor_rows=None, donor_source=
             elapsed = _completed_elapsed(row)
             if elapsed is not None:
                 donor_completed.append(elapsed * scale)
-    donor_cap = 16.0 if donor_source == 'sibling' else 8.0
-    donor_weight = min(donor_cap, len(donor_completed) / 4.0) if donor_completed else 0.0
-    donor_target = statistics.fmean(donor_completed) if donor_completed else None
-    # Donor censoring contributes exposure but never a completion event. The bounded
-    # donor weight is distributed over its completed observations, just like its mean.
-    donor_exposure = (donor_weight * (sum(donor_completed) + sum(donor_censored)) / len(donor_completed)
-                      if donor_completed else 0.0)
-    # Gamma(shape=a, rate=b) on the exponential hazard. Only the immutable shipped
-    # prior is calibrated; local and effort-normalized donor observations stay empirical.
+    # Gamma(shape=a, rate=b) on the exponential hazard. Exact-arm peers set a
+    # leave-one-channel-out prior, not extra local completions: genuine harness
+    # speed differences must eventually dominate that fixed-strength prior.
     k, alpha = PRIOR_WEIGHT, config['target_tail_probability']
     exposure = sum(completed) + sum(censored)
-    a = k + 1 + len(completed) + donor_weight
-    b = k * g_role * prior_dur + exposure + donor_exposure
+    empirical_prior = None
+    if donor_source == 'exact_arm':
+        empirical_prior = ((k * g_role * prior_dur + sum(donor_completed) + sum(donor_censored))
+                           / (k + len(donor_completed)))
+        donor_weight = k if donor_completed or donor_censored else 0.0
+        donor_target = empirical_prior
+        a = k + 1 + len(completed)
+        b = k * empirical_prior + exposure
+    else:
+        donor_cap = 16.0 if donor_source == 'sibling' else 8.0
+        donor_weight = min(donor_cap, len(donor_completed) / 4.0) if donor_completed else 0.0
+        donor_target = statistics.fmean(donor_completed) if donor_completed else None
+        # Bounded cross-effort censoring adds exposure, never a completion.
+        donor_exposure = (donor_weight * (sum(donor_completed) + sum(donor_censored)) / len(donor_completed)
+                          if donor_completed else 0.0)
+        a = k + 1 + len(completed) + donor_weight
+        b = k * g_role * prior_dur + exposure + donor_exposure
     model = dict(kind='gamma_exponential', a=a, b=b, completed_n=len(completed),
                  censored_n=len(censored), missing_censor_n=missing_censor_n,
                  exposure_s=exposure, extrapolated=not completed and not donor_completed)
@@ -1299,6 +1393,8 @@ def _runtime_evidence(rows, prior_dur, config, *, donor_rows=None, donor_source=
     estimate = b / (a - 1)
     return dict(duration_model=model, est_dur_s=estimate, duration_estimate_s=estimate,
                 duration_prior_s=prior_dur, duration_calibrated_prior_s=g_role * prior_dur,
+                duration_empirical_prior_s=empirical_prior,
+                duration_donor_source=donor_source if donor_rows else None,
                 duration_donor_target_s=donor_target, duration_donor_weight=donor_weight,
                 duration_donor_n=len(donor_completed), g_role=g_role,
                 g_role_sample_count=g_role_sample_count, g_role_arm_count=g_role_arm_count,
@@ -1336,12 +1432,15 @@ def _runtime_budget(candidate, role, override, cfg=None, complexity_tier=''):
     candidate.update(effective_deadline_s=deadline, effective_timeout_s=budget, risk_budget=budget,
                      timeout_risk_at_deadline=_survival(model, deadline),
                      timeout_risk_at_budget=risk_budget, expected_occupied_s=occupied,
-                     p_rank=(1.0 - risk_budget) * candidate.get('p_lower', candidate.get('p_clean', 0.0)))
+                     p_rank=(1.0 - risk_budget) * candidate.get('p_mean', candidate.get('p_clean', 0.0)),
+                     p_safe=(1.0 - risk_budget) * candidate.get('p_lower', candidate.get('p_clean', 0.0)))
 
 
 def _evidence(rows, outcomes, tier, prior_dur, prior_api, prior_clean=None, timeout_model=None, now=None,
               *, donor_rows=None, donor_source=None, target_effort='', g_role=1.0,
-              g_role_sample_count=0, g_role_arm_count=0, duration_donor_rows=None, duration_donor_source=None):
+              g_role_sample_count=0, g_role_arm_count=0, duration_donor_rows=None, duration_donor_source=None,
+              exact_local_rows=None, price_donor_rows=None, price_donor_source=None,
+              sibling_quality_rows=None):
     rows = [row for row in rows if not fleet_metrics.is_observation_only(row)]
     donor_rows = [row for row in (donor_rows or []) if not fleet_metrics.is_observation_only(row)
                   and _exit_kind(row) != 'running']
@@ -1354,6 +1453,23 @@ def _evidence(rows, outcomes, tier, prior_dur, prior_api, prior_clean=None, time
     trusted_rated_n = sum(fleet_metrics.is_quality_eligible(row, outcomes.get(row.get('run_id'))) for row in rated)
     costs = [row.get('cost_api_eq') for row in rows if _number(row.get('cost_api_eq'))]
     api = _median(costs)
+    price_rows = donor_rows if price_donor_rows is None else price_donor_rows
+    price_source = donor_source if price_donor_rows is None else price_donor_source
+    peer_costs = [row['cost_api_eq'] for row in price_rows
+                  if not fleet_metrics.is_observation_only(row) and _exit_kind(row) != 'running'
+                  and _number(row.get('cost_api_eq'))]
+    peer_api = _median(peer_costs)
+    price_cap = 16.0 if price_source == 'sibling' else 8.0
+    price_weight = (float(len(peer_costs)) if price_source == 'exact_arm'
+                    else min(price_cap, len(peer_costs) / 4.0))
+    workload_prior = ((PRIOR_WEIGHT * prior_api + price_weight * peer_api) / (PRIOR_WEIGHT + price_weight)
+                      if peer_api is not None else prior_api)
+    if price_source == 'exact_arm':
+        base_api = ((PRIOR_WEIGHT * workload_prior + len(costs) * api) / (PRIOR_WEIGHT + len(costs))
+                    if api is not None else workload_prior)
+    else:
+        base_api = ((PRIOR_WEIGHT * prior_api + price_weight * (peer_api or 0.0) + len(costs) * (api or 0.0))
+                    / (PRIOR_WEIGHT + price_weight + len(costs)))
     n, rn = len(rows), len(rated)
     conv_ids = {str(r.get('parent_conv_id')).strip() for r in rows
                 if isinstance(r.get('parent_conv_id'), str) and str(r.get('parent_conv_id')).strip()}
@@ -1371,13 +1487,53 @@ def _evidence(rows, outcomes, tier, prior_dur, prior_api, prior_clean=None, time
     donor_rated_art = [row for row in donor_rows
                        if fleet_metrics.is_quality_eligible(row, outcomes.get(row.get('run_id')))]
     donor_clean = sum(_label(row, outcomes) == 'clean' for row in donor_rated_art)
-    donor_cap = 16.0 if donor_source == 'sibling' else 8.0
-    donor_weight = min(donor_cap, len(donor_rated_art) / 4.0) if donor_rated_art else 0.0
-    donor_p_clean = donor_clean / len(donor_rated_art) if donor_rated_art else None
-    donor_term = donor_weight * donor_p_clean if donor_p_clean is not None else 0.0
-    p_mean = ((PRIOR_WEIGHT * base_prior + donor_term + art_clean)
-              / (PRIOR_WEIGHT + donor_weight + rated_ok_art))
-    n_eff = PRIOR_WEIGHT + donor_weight + rated_ok_art
+    local_p_clean = (PRIOR_WEIGHT * base_prior + art_clean) / (PRIOR_WEIGHT + rated_ok_art)
+    # Arm-level quality population: the channel's full local eligible history is
+    # selected the same way whether or not exact-arm peers exist, so the first
+    # peer rating never discards local ratings (no discontinuous jump). Exact-arm
+    # peers then add global evidence for the same arm, each run counted once.
+    # `exact_local_rows` is retained for call compatibility only.
+    quality_local, seen_quality_ids = [], set()
+    for row in rated_art:
+        rid = row.get('run_id')
+        if rid:
+            if rid in seen_quality_ids:
+                continue
+            seen_quality_ids.add(rid)
+        quality_local.append(row)
+    if donor_source == 'exact_arm':
+        donor_rated_art = [row for row in donor_rated_art
+                           if not row.get('run_id') or row.get('run_id') not in seen_quality_ids]
+        donor_clean = sum(_label(row, outcomes) == 'clean' for row in donor_rated_art)
+        donor_weight = float(len(donor_rated_art))
+        donor_p_clean = donor_clean / len(donor_rated_art) if donor_rated_art else None
+        donor_term = donor_weight * donor_p_clean if donor_p_clean is not None else 0.0
+        # Smooth transition from cross-effort sibling evidence to exact-arm peer evidence:
+        # until exact-arm peers match sibling donor weight, retain residual sibling weight
+        # (deduplicated by run_id) so the first exact-arm peer never causes a jump.
+        if sibling_quality_rows:
+            seen_with_peers = seen_quality_ids | {
+                row.get('run_id') for row in donor_rated_art if row.get('run_id')}
+            sib_rated = [
+                row for row in sibling_quality_rows
+                if not fleet_metrics.is_observation_only(row) and _exit_kind(row) != 'running'
+                and fleet_metrics.is_quality_eligible(row, outcomes.get(row.get('run_id')))
+                and (not row.get('run_id') or row.get('run_id') not in seen_with_peers)
+            ]
+            sib_rem = max(0.0, min(16.0, len(sib_rated) / 4.0) - donor_weight)
+            if sib_rem > 0.0 and sib_rated:
+                sib_p = sum(_label(row, outcomes) == 'clean' for row in sib_rated) / len(sib_rated)
+                donor_term += sib_rem * sib_p
+                donor_weight += sib_rem
+                donor_p_clean = donor_term / donor_weight
+    else:
+        donor_cap = 16.0 if donor_source == 'sibling' else 8.0
+        donor_weight = min(donor_cap, len(donor_rated_art) / 4.0) if donor_rated_art else 0.0
+        donor_p_clean = donor_clean / len(donor_rated_art) if donor_rated_art else None
+        donor_term = donor_weight * donor_p_clean if donor_p_clean is not None else 0.0
+    n_eff = PRIOR_WEIGHT + donor_weight + len(quality_local)
+    p_mean = ((PRIOR_WEIGHT * base_prior + donor_term
+               + sum(_label(row, outcomes) == 'clean' for row in quality_local)) / n_eff)
     sigma_p = math.sqrt(p_mean * (1.0 - p_mean) / (n_eff + 1.0))
     p_lower = max(0.0, p_mean - 1.28 * sigma_p)
     p_exec = ((PRIOR_WEIGHT * base_prior ** 0.35 + exec_ok)
@@ -1407,11 +1563,12 @@ def _evidence(rows, outcomes, tier, prior_dur, prior_api, prior_clean=None, time
         evidence='prior' if n == 0 else ('low_n' if n < 20 else 'established'),
         clean_rate=art_clean / len(rated_art) if rated_art else None,
         api_eq_p50_usd=api, priced_n=len(costs),
-        p_mean=p_mean, p_lower=p_lower, p_rank=p_lower,
+        price_donor_source=price_source if peer_costs else None, price_donor_n=len(peer_costs),
+        price_donor_weight=price_weight, price_empirical_prior_usd=workload_prior,
+        p_mean=p_mean, p_lower=p_lower, p_rank=p_mean, p_safe=p_lower, local_p_clean=local_p_clean,
         p_clean=p_mean, p_exec=p_exec, p_artifact_clean=p_mean,
         quality_coverage=rated_ok_art / exec_ok if exec_ok else None, **runtime,
-        base_api_eq_usd=((PRIOR_WEIGHT * prior_api + len(costs) * api) / (PRIOR_WEIGHT + len(costs))
-                         if api is not None else prior_api),
+        base_api_eq_usd=base_api,
     )
 
 
@@ -1466,15 +1623,49 @@ def _duration_calibration(rows, role, cfg, agents, profiles, reg_mod, registry):
     return dict(g_role=g_role, g_role_sample_count=len(log_ratios), g_role_arm_count=len(by_arm))
 
 
+def _run_complexity(row, roles_cfg):
+    explicit = row.get('complexity_tier')
+    if explicit in fleet_metrics.COMPLEXITY_TIERS:
+        return explicit
+    role = normalize_role(row.get('role'))[0]
+    owns_count = row.get('owns_count')
+    if owns_count is None and isinstance(row.get('owns'), (list, tuple)):
+        owns_count = len(row['owns'])
+    return fleet_metrics.derive_complexity_tier(
+        roles_cfg.get(role), role=role, specialty=row.get('specialty', ''), owns_count=owns_count)
+
+
+def _exact_arm_index(grouped, registry, roles_cfg):
+    """Explicit model + actual effort + action + complexity, partitioned by channel."""
+    arms, seen = {}, set()
+    for (aid, effort, role, model), rows in grouped.items():
+        if not model:
+            continue
+        agent = registry.get('agents', {}).get(aid) or {}
+        adapter = (registry.get('routes', {}).get(agent.get('route'), {}) or {}).get('adapter', '')
+        for row in rows:
+            rid = row.get('run_id')
+            if rid:
+                if rid in seen:
+                    continue
+                seen.add(rid)
+            key = (model, effort, role, _run_complexity(row, roles_cfg))
+            channel = (aid, row.get('adapter') or adapter)
+            arms.setdefault(key, {}).setdefault(channel, []).append(row)
+    return arms
+
+
 def _candidate_evidence_rows(grouped, aid, thinking, role, model_identity, agents, reg_mod, registry,
-                             *, dimension=None, outcomes=None):
-    """Local rows plus bounded donors, selected independently for quality and duration."""
+                             *, dimension=None, outcomes=None, exact_arms=None, complexity_tier=''):
+    """Choose one evidence tier per dimension; health always receives local rows only."""
     def applicable(row):
         if dimension == 'quality':
             return fleet_metrics.is_quality_eligible(row, (outcomes or {}).get(row.get('run_id')))
         if dimension == 'duration':
             completed, censored, _ = _runtime_samples([row])
             return bool(completed or censored)
+        if dimension == 'price':
+            return _exit_kind(row) != 'running' and _number(row.get('cost_api_eq'))
         return _exit_kind(row) != 'running'
     if model_identity:
         local = (grouped.get((aid, thinking, role, model_identity), [])
@@ -1482,19 +1673,32 @@ def _candidate_evidence_rows(grouped, aid, thinking, role, model_identity, agent
     else:
         local = [row for (row_aid, effort, action, _), bucket in grouped.items()
                  if (row_aid, effort, action) == (aid, thinking, role) for row in bucket]
+    agent = agents.get(aid) or {}
+    adapter = (registry.get('routes', {}).get(agent.get('route'), {}) or {}).get('adapter', '')
+    local = [row for row in local if not adapter or not row.get('adapter') or row['adapter'] == adapter]
+    if model_identity:
+        if exact_arms is None:
+            exact_arms = _exact_arm_index(grouped, registry, ROLES)
+        level = complexity_tier or fleet_metrics.derive_complexity_tier(ROLES.get(role), role=role)
+        arm = exact_arms.get((model_identity, thinking, role, level), {})
+        peers = [row for channel, bucket in arm.items() if channel != (aid, adapter)
+                 for row in bucket if applicable(row)]
+        if peers:
+            return local, peers, 'exact_arm'
     sibling = []
     for (row_aid, effort, action, row_model), bucket in grouped.items():
         if row_aid != aid or effort == thinking or action != role:
             continue
         if not model_identity or row_model in ('', model_identity):
-            sibling.extend(row for row in bucket if applicable(row))
+            sibling.extend(row for row in bucket if applicable(row)
+                           and (not adapter or not row.get('adapter') or row['adapter'] == adapter))
     if sibling:
         return local, sibling, 'sibling'
     if not model_identity:
         return local, [], None
     canonical = []
-    for (row_aid, _effort, action, row_model), bucket in grouped.items():
-        if row_aid == aid or action != role:
+    for (row_aid, effort, action, row_model), bucket in grouped.items():
+        if row_aid == aid or action != role or effort == thinking:
             continue
         if row_model == model_identity:
             match = True
@@ -1738,21 +1942,21 @@ def _base_cost(candidate, role, base_quota, use_normal_lambda=False, cfg=None):
 
 
 def _apply_burn_eligibility(candidate, level):
-    """Burn thresholds gate only the subscription discount, never candidacy."""
-    p_rank = float(candidate.get('p_rank', candidate.get('p_clean', 0.0)) or 0.0)
+    """Conservative confidence gates only the subscription discount, never candidacy."""
+    p_safe = float(candidate.get('p_safe', 0.0) or 0.0)
     pool_lambda = candidate.get('pool_lambda', candidate.get('lambda_pool', 1.0))
     pool_lambda = float(pool_lambda if _finite_number(pool_lambda) else 1.0)
     if candidate.get('degraded'):
         reason = 'degraded'
     elif candidate.get('recovery_probe'):
         reason = 'recovery_probe'
-    elif p_rank < BURN_MIN[level] - 1e-12:
-        reason = f'p_rank_below_{level}_{BURN_MIN[level]:.2f}'
+    elif p_safe < BURN_MIN[level] - 1e-12:
+        reason = f'p_safe_below_{level}_{BURN_MIN[level]:.2f}'
     else:
         reason = None
     burn_ok = reason is None
     applied_lambda = pool_lambda if burn_ok else max(1.0, pool_lambda)
-    candidate.update(p_rank=p_rank, pool_lambda=pool_lambda, burn_eligible=burn_ok,
+    candidate.update(p_safe=p_safe, pool_lambda=pool_lambda, burn_eligible=burn_ok,
                      burn_ineligible_reason=reason, applied_lambda=applied_lambda,
                      trial_credit=0.0, is_trial=False)
     return applied_lambda
@@ -1769,7 +1973,8 @@ def _score(candidate, role, trial, escalation_base_cost, base_quota, cfg=None):
         candidate.update(pool_lambda=effective, lambda_pool=effective, is_burn=False, burn_requested=False)
     lam = _apply_burn_eligibility(candidate, level)
     risk_budget = min(1.0, max(0.0, float(candidate['timeout_risk_at_budget'])))
-    # p_rank already incorporates timeout risk. Clamp only malformed external inputs so
+    # Predictive p_rank already incorporates timeout risk, without a confidence penalty.
+    # Clamp only malformed external inputs so
     # the three modeled outcomes remain a strict, mutually exclusive partition.
     p_rank = min(1.0 - risk_budget, max(0.0, float(candidate.get('p_rank', 0.0))))
     candidate['p_rank'] = p_rank
@@ -1802,8 +2007,17 @@ def _score(candidate, role, trial, escalation_base_cost, base_quota, cfg=None):
         ec['basis'][basis] = dict(quota=0.0, cash=unit, total=max(0.01, rt), rank_total=rt)
     burn_credit = 0.0 if api_key else sub_unit * max(0.0, 1.0 - lam)
     deadline = candidate['effective_deadline_s']
-    horizon = min(deadline, candidate['effective_timeout_s'])
-    by_deadline = p_rank * (1.0 - _survival(candidate['duration_model'], horizon))
+    budget_s = candidate['effective_timeout_s']
+    horizon = min(deadline, budget_s)
+    # p_rank = p_mean * F(B) already includes budget survival F(B) = 1 - S(B).
+    # P(clean by D) = p_mean * F(min(D, B)) = p_rank * F(min(D, B)) / F(B): never
+    # discount F(B) twice, so D >= B yields exactly p_rank.
+    if deadline >= budget_s:
+        by_deadline = p_rank
+    else:
+        f_budget = 1.0 - risk_budget
+        f_horizon = 1.0 - _survival(candidate['duration_model'], horizon)
+        by_deadline = (p_rank * min(1.0, max(0.0, f_horizon / f_budget))) if f_budget > 0.0 else 0.0
     weight = 45.0 if int(candidate.get('effective_min_tier', cfg['min_tier'])) >= 3 else 28.0
     ratio = sub_unit / max(0.01, base_quota)
     x = 6.5 * ratio * lam
@@ -1951,14 +2165,19 @@ def decide(request, candidates, *, policy=None, policy_version=POLICY_VERSION, s
     healthy = [c for c in eligible if not c.get('conserve') and not c.get('degraded')
                and not c.get('recovery_probe')]
     anchors = healthy or eligible
-    reference = max((float(c.get('p_rank', c.get('p_clean', 0.0)) or 0.0) for c in anchors), default=0.0)
+    reference = max((float(c.get('p_safe', 0.0) or 0.0) for c in anchors), default=0.0)
     delta = QUALITY_DELTA[level]
+    requested_prior = TIER_PRIORS[effective_min_tier]
     qualified = []
     for candidate in eligible:
         _apply_burn_eligibility(candidate, level)
         p_rank = float(candidate.get('p_rank', 0.0))
-        qualifies = delta is None or p_rank >= reference - delta - 1e-12
-        candidate.update(quality_reference=reference, quality_delta=delta,
+        # Prior-only models compete against the requested tier, not an incumbent's
+        # accumulated confidence. Real local/donor evidence smoothly removes this ceiling.
+        prior_share = PRIOR_WEIGHT / max(PRIOR_WEIGHT, candidate.get('quality_n_eff', PRIOR_WEIGHT))
+        admission_reference = reference - prior_share * max(0.0, reference - requested_prior)
+        qualifies = delta is None or p_rank >= admission_reference - delta - 1e-12
+        candidate.update(quality_reference=reference, quality_admission_reference=admission_reference, quality_delta=delta,
                          qualification_status='qualified' if qualifies else 'excluded',
                          exclusion_reason=None if qualifies else 'quality_envelope')
         if qualifies:
@@ -2038,7 +2257,8 @@ def decide(request, candidates, *, policy=None, policy_version=POLICY_VERSION, s
         'request': normalized_request, 'policy_version': policy_version,
         'policy': policy or {}, 'snapshot': snapshot,
         'candidates': [{
-            'pair_id': c['pair_id'], 'p_rank': c.get('p_rank'),
+            'pair_id': c['pair_id'], 'p_rank': c.get('p_rank'), 'p_safe': c.get('p_safe'),
+            'quality_n_eff': c.get('quality_n_eff'),
             'pool_lambda': c.get('pool_lambda'), 'conserve': bool(c.get('conserve')),
             'degraded': bool(c.get('degraded')), 'recovery_probe': bool(c.get('recovery_probe')),
             'health_state': c.get('health_state'), 'reset_bucket': c.get('reset_bucket'),
@@ -2257,15 +2477,20 @@ def _resolve_agent_profile(aid, agent, agents, profiles, adapter, adapter_caps):
             inherited['prior_dur_s'] = copy.deepcopy(ROLE_DURATION_PRIORS)
         if inherited.get('prior_dur_s') is not None:
             inherited.setdefault('prior_duration_s', inherited['prior_dur_s'])
-        # Exact canonical-model aliases may inherit specialty expertise only when the
-        # receiving channel satisfies each specialty's declared capabilities. Stem and
-        # -full fallbacks are not verified exact canonical identities. Role omissions
-        # and operational execution permissions are never filled by this transfer.
+        # Exact identities and explicitly declared specialty-only equivalents may
+        # transfer expertise when the receiving channel satisfies each specialty's
+        # capabilities. Stem/-full fallbacks never qualify. Evidence identities,
+        # role omissions and operational permissions are unaffected by this map.
+        defaults = _defaults()
+        equivalences = defaults.get('specialty_identity_equivalences', {})
         target_identity = reg_mod.normalize_model_identity(agent.get('model'), adapter)
         donor = agents.get(donor_id) or {}
-        exact_canonical = bool(target_identity and target_identity == reg_mod.normalize_model_identity(
-            donor.get('model'), donor.get('adapter') or donor.get('route') or ''))
-        specialty_catalog = _defaults().get('specialty_catalog', {})
+        donor_identity = reg_mod.normalize_model_identity(
+            donor.get('model'), donor.get('adapter') or donor.get('route') or '')
+        target_identity = equivalences.get(target_identity, target_identity)
+        donor_identity = equivalences.get(donor_identity, donor_identity)
+        exact_canonical = bool(target_identity and target_identity == donor_identity)
+        specialty_catalog = defaults.get('specialty_catalog', {})
         supported = [sid for sid in (inherited.get('specialty_authorities') or [])
                      if exact_canonical and all(caps.get(cap) is True for cap in
                                                 (specialty_catalog.get(sid) or {}).get('requires', []))]
@@ -2738,26 +2963,21 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
     runs = [row for row in runs if _number(row.get('ts')) and cur - 30 * 86400 <= row['ts'] <= cur]
     runs = [row for row in runs if not fleet_metrics.is_observation_only(row)]
     if tier_filter:
-        def effective_complexity(row):
-            explicit = row.get('complexity_tier')
-            if explicit in fleet_metrics.COMPLEXITY_TIERS:
-                return explicit
-            norm_role = normalize_role(row.get('role'))[0]
-            owns_count = row.get('owns_count')
-            if owns_count is None and isinstance(row.get('owns'), (list, tuple)):
-                owns_count = len(row['owns'])
-            return fleet_metrics.derive_complexity_tier(
-                roles_cfg.get(norm_role), role=norm_role, specialty=row.get('specialty', ''),
-                owns_count=owns_count)
-        runs = [row for row in runs if effective_complexity(row) == tier_filter]
-    grouped = {}
+        runs = [row for row in runs if _run_complexity(row, roles_cfg) == tier_filter]
+    grouped, seen_runs = {}, set()
     for row in runs:
         if any(key in row and not isinstance(row[key], str)
                for key in ('agent_id', 'thinking', 'role', 'specialty')):
             continue
+        rid = row.get('run_id')
+        if rid:
+            if rid in seen_runs:
+                continue
+            seen_runs.add(rid)
         run_role = normalize_role(row.get('role'))[0]
         model_identity = reg_mod.normalize_model_identity(row.get('model') or '', row.get('adapter') or '')
         grouped.setdefault((row.get('agent_id'), row.get('thinking') or '', run_role, model_identity), []).append(row)
+    exact_arms = _exact_arm_index(grouped, registry, roles_cfg)
     focus_rule = _normalize_gate_rule(ev.get('gate_rule') or ev.get('gate_pool'))
     if focus_rule and focus_rule['expires_at'] is not None and focus_rule['expires_at'] <= cur:
         focus_rule = None
@@ -2939,7 +3159,8 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
 
         active_agents = sum(
             1 for aid, a in agents.items()
-            if a.get('pool') in members and aid not in denied_set and aid not in excluded_trial
+            if a.get('pool') in members and a.get('enabled', True) is not False
+            and aid not in denied_set and aid not in excluded_trial
         )
 
         effective_cap = efficiency = rate = cap_source = None
@@ -3033,6 +3254,8 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
         candidates, gated = [], []
         for pair_id, (aid, thinking) in pairs.items():
             agent = agents[aid]
+            if agent.get('enabled', True) is False:
+                continue
             adapter0 = registry.get('routes', {}).get(agent.get('route'), {}).get('adapter', '')
             profile = resolved_profiles.get(aid) or _resolve_agent_profile(
                 aid, agent, agents, profiles, adapter0, adapter_caps)
@@ -3078,9 +3301,23 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
                 continue
             rows, donor_rows, donor_source = _candidate_evidence_rows(
                 grouped, aid, thinking, role, model_identity, agents, reg_mod, registry,
-                dimension='quality', outcomes=outcomes)
+                dimension='quality', outcomes=outcomes, exact_arms=exact_arms, complexity_tier=execution_tier)
+            sibling_quality_rows = None
+            if donor_source == 'exact_arm':
+                sibling_quality_rows = [
+                    row for (row_aid, effort, action, row_model), bucket in grouped.items()
+                    if row_aid == aid and effort != thinking and action == role
+                    and (not model_identity or row_model in ('', model_identity))
+                    for row in bucket
+                    if (not adapter or not row.get('adapter') or row['adapter'] == adapter)
+                ]
             _, duration_donors, duration_source = _candidate_evidence_rows(
-                grouped, aid, thinking, role, model_identity, agents, reg_mod, registry, dimension='duration')
+                grouped, aid, thinking, role, model_identity, agents, reg_mod, registry,
+                dimension='duration', exact_arms=exact_arms, complexity_tier=execution_tier)
+            _, price_donors, price_source = _candidate_evidence_rows(
+                grouped, aid, thinking, role, model_identity, agents, reg_mod, registry,
+                dimension='price', exact_arms=exact_arms, complexity_tier=execution_tier)
+            exact_local = exact_arms.get((model_identity, thinking, role, execution_tier), {}).get((aid, adapter), [])
             q_delta, _dur_scale, qw_scale = _thinking_adjust(thinking, agent.get('default_thinking', ''), cfg['min_tier'])
             prior_p = max(0.35, min(0.98, TIER_PRIORS.get(tier, TIER_PRIORS[1]) + q_delta))
             calibration = role_calibration.get(role, dict(g_role=1.0, g_role_sample_count=0, g_role_arm_count=0))
@@ -3089,6 +3326,8 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
                                  timeout_model=defaults['timeout_model'], now=cur,
                                  donor_rows=donor_rows, donor_source=donor_source, target_effort=thinking,
                                  duration_donor_rows=duration_donors, duration_donor_source=duration_source,
+                                 exact_local_rows=exact_local, price_donor_rows=price_donors,
+                                 price_donor_source=price_source, sibling_quality_rows=sibling_quality_rows,
                                  **calibration)
             pool_econ = pool_econ_map[pool]
             billing = agent.get('billing_mode') or pool_econ['billing_mode']
@@ -3120,7 +3359,7 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
             # healthy track record on this role must not be frozen out of --specialty routing.
             if (selected_specialty and not candidate['authority_match']
                     and evidence['n'] >= EARNED_AUTHORITY_MIN_N and evidence['local_rated_count'] >= EARNED_AUTHORITY_MIN_RATED_N
-                    and evidence['p_clean'] >= EARNED_AUTHORITY_MIN_P_CLEAN and not evidence['degraded']):
+                    and evidence['local_p_clean'] >= EARNED_AUTHORITY_MIN_P_CLEAN and not evidence['degraded']):
                 candidate.update(authority_match=True, authority_source='earned')
             _runtime_budget(candidate, role, override, cfg, complexity_tier=execution_tier)
             if overlay['pool_state'] == 'COOLDOWN' or tw['blocked']:
@@ -3401,7 +3640,7 @@ def _evidence_group(local_rated_count):
 
 
 def _ladder_reliability(candidate):
-    """Confidence-adjusted reliability (100 * p_rank) under the class's standard budget.
+    """Confidence-adjusted reliability (100 * p_safe) under the class's standard budget.
 
     The pair's recommended timeout for this class is the standard budget, so a live
     timeout_s override changes dispatch p_rank without moving the reliability display.
@@ -3410,11 +3649,11 @@ def _ladder_reliability(candidate):
     model, p_lower = candidate.get('duration_model'), candidate.get('p_lower')
     if not isinstance(model, dict) or not _finite_number(p_lower):
         return None
-    p_rank = (1.0 - _survival(model, candidate['recommended_timeout_s'])) * p_lower
+    p_safe = (1.0 - _survival(model, candidate['recommended_timeout_s'])) * p_lower
     rated = int(candidate.get('local_rated_count') or 0)
     return dict(pair_id=candidate['pair_id'], agent_id=candidate['agent_id'], thinking=candidate['thinking'],
                 tier=candidate['tier'], pool=candidate['pool'], family=candidate.get('family'),
-                reliability_score=round(100.0 * p_rank, 1), evidence_group=_evidence_group(rated),
+                reliability_score=round(100.0 * p_safe, 1), evidence_group=_evidence_group(rated),
                 local_run_count=int(candidate.get('local_run_count') or 0), local_rated_count=rated)
 
 
@@ -3465,7 +3704,7 @@ def build_dispatch_ladder(budget_mod, reg_mod, *, policy=None, simulate_no_burn=
     """4-tier x role ladder: evidence-aware reliability plus authoritative EC dispatch order.
 
     The two views stay separate. Reliability (cell['reliability'], agents, reliability_order)
-    is 100 * p_rank under the standard class budget, ordered by evidence group first. Dispatch
+    is 100 * p_safe under the standard class budget, ordered by evidence group first. Dispatch
     (cell['candidates']) repeats decide().ordered_candidates verbatim. Coverage is a plain
     count of assessed cells and never feeds either ordering.
 
@@ -4071,7 +4310,7 @@ def run_self_tests():
     def check(name, condition):
         tests.append((name, bool(condition)))
 
-    with tempfile.TemporaryDirectory(dir=os.environ.get('AGY_SCRATCH') or '/tmp') as td, ExitStack() as stack:
+    with tempfile.TemporaryDirectory(dir=os.environ.get('AGY_SCRATCH') or (None if IS_WINDOWS else '/tmp')) as td, ExitStack() as stack:
         stack.enter_context(patch.dict(os.environ, {
             'AGY_FLEET_CLI_NAME': '',
             'AGY_AGENTS_REGISTRY': os.path.join(td, 'agents.json'),
@@ -4157,7 +4396,7 @@ def run_self_tests():
         def decision_candidate(aid, p_rank, ec, loss=0.0, **mods):
             thinking = mods.pop('thinking', 'high')
             item = dict(pair_id=f'{aid}:{thinking}', agent_id=aid, thinking=thinking,
-                        p_rank=p_rank, p_clean=p_rank, expected_cost=ec,
+                        p_rank=p_rank, p_safe=p_rank, p_clean=p_rank, expected_cost=ec,
                         diagnostic_loss=loss, pool_lambda=1.0, lambda_pool=1.0,
                         reset_bucket=3.5, degraded=False, recovery_probe=False,
                         conserve=False, authority_match=False)
@@ -4182,43 +4421,52 @@ def run_self_tests():
               and r01['ordered_candidates'][0]['pair_id'] == r01['winner']['pair_id'])
 
         r02 = economic_decision([
-            decision_candidate('healthy-anchor', 0.80, 2.0),
-            decision_candidate('healthy-peer', 0.76, 3.0),
-            decision_candidate('conserving-leader', 0.95, 1.0, conserve=True)])
-        check('R02: conserving quality leader does not establish the healthy-anchor reference',
+            decision_candidate('healthy-anchor', 0.90, 2.0, p_safe=0.80),
+            decision_candidate('healthy-peer', 0.76, 3.0, p_safe=0.73),
+            decision_candidate('conserving-leader', 0.99, 1.0, p_safe=0.95, conserve=True)])
+        check('R02: only healthy-anchor p_safe establishes the reference, not predictive rank or conserving quality',
               r02['quality_reference'] == 0.80
               and {c['agent_id'] for c in r02['qualified_candidates']}
               == {'healthy-anchor', 'healthy-peer', 'conserving-leader'})
 
         r03 = economic_decision([
-            decision_candidate('anchor', 0.85, 1.0),
-            decision_candidate('boundary', 0.80, 2.0)])
-        check('R03: L4 p_rank gap exactly 0.05 qualifies at the boundary',
+            decision_candidate('anchor', 0.92, 1.0, p_safe=0.85),
+            decision_candidate('boundary', 0.80, 2.0, p_safe=0.65)])
+        check('R03: predictive L4 p_rank exactly 0.05 below conservative reference qualifies despite low p_safe',
               math.isclose(0.85 - 0.80, r03['quality_delta'])
               and 'boundary:high' in {c['pair_id'] for c in r03['qualified_candidates']})
 
         r04 = economic_decision([
-            decision_candidate('anchor', 0.85, 1.0),
-            decision_candidate('outside', 0.7999, 0.1)])
+            decision_candidate('anchor', 0.92, 1.0, p_safe=0.85),
+            decision_candidate('outside', 0.7999, 0.1, p_safe=0.65)])
         check('R04: L4 gap above 0.05 is excluded as quality_envelope and never ranked',
               r04['excluded_reasons']['outside:high'] == 'quality_envelope'
               and 'outside:high' not in {c['pair_id'] for c in r04['ordered_candidates']}
               and 'outside:high' in {c['pair_id'] for c in r04['eligible_candidates']})
 
         r05 = economic_decision([
-            decision_candidate('burn-boundary', 0.8000, 0.2, pool_lambda=0.25)])
-        check('R05: L4 p_rank 0.8000 is burn eligible and receives pool lambda',
+            decision_candidate('burn-boundary', 0.90, 0.2, p_safe=0.8000, pool_lambda=0.25)])
+        check('R05: L4 p_safe 0.8000 is burn eligible and receives pool lambda',
               r05['winner']['burn_eligible'] and r05['winner']['applied_lambda'] == 0.25)
 
         r06 = economic_decision([
-            decision_candidate('ordinary-economics', 0.7999, 0.2, pool_lambda=0.25)])
-        check('R06: L4 p_rank 0.7999 loses only the discount and can still win',
+            decision_candidate('ordinary-economics', 0.90, 0.2, p_safe=0.7999, pool_lambda=0.25)])
+        check('R06: L4 p_safe 0.7999 loses only the discount despite predictive p_rank 0.90 and can still win',
               not r06['winner']['burn_eligible'] and r06['winner']['applied_lambda'] == 1.0
               and r06['winner']['pair_id'] == 'ordinary-economics:high')
+        for level, safety_floor in (('L1', 0.58), ('L2', 0.68), ('L3', 0.75), ('L4', 0.80)):
+            safe_boundary = dict(p_rank=0.99, p_safe=safety_floor, pool_lambda=0.25)
+            unsafe_boundary = dict(safe_boundary, p_safe=safety_floor - 0.0001)
+            boundary_lambda = _apply_burn_eligibility(safe_boundary, level)
+            unsafe_lambda = _apply_burn_eligibility(unsafe_boundary, level)
+            check(f'burn safety: {level} retains the exact {safety_floor:.2f} conservative confidence floor',
+                  boundary_lambda == 0.25 and safe_boundary['burn_eligible']
+                  and unsafe_lambda == 1.0 and not unsafe_boundary['burn_eligible']
+                  and safe_boundary['p_rank'] == unsafe_boundary['p_rank'] == 0.99)
 
         def scored_candidate(p_rank, p_mean, risk, lam):
             return dict(pair_id='newcomer:high', agent_id='newcomer', thinking='high',
-                        p_rank=p_rank, p_clean=p_mean, p_mean=p_mean, p_artifact_clean=p_mean,
+                        p_rank=p_rank, p_safe=p_rank, p_clean=p_mean, p_mean=p_mean, p_artifact_clean=p_mean,
                         expected_occupied_s=100.0, billing_mode='subscription', direct_api_usd=0.5,
                         pricing_source='quota_fallback', sub_amortized_usd=None, qw=1.0,
                         degraded=False, recovery_probe=False, pool_lambda=lam, lambda_pool=lam,
@@ -4226,15 +4474,16 @@ def run_self_tests():
                         effective_deadline_s=540.0, effective_timeout_s=600.0,
                         duration_model={'a': 9.0, 'b': 260.0})
 
-        newcomer = scored_candidate(0.60, 0.99, 0.10, 1.0)
+        newcomer = scored_candidate(0.90 * 0.99, 0.99, 0.10, 1.0)
+        newcomer['p_safe'] = 0.60
         _score(newcomer, 'project-coding', {}, 2.0, 0.18, ROLES['project-coding'])
-        check('R07: optimistic newcomer posterior cannot leak into EC recovery economics',
-              math.isclose(newcomer['outcome_probabilities']['bad_artifact'], 0.30)
-              and math.isclose(newcomer['ec']['rework'], 0.30 * 2.0 * (2.0 + 3.0))
-              and not math.isclose(newcomer['ec']['rework'],
-                                   max(0.0, 0.90 - 0.99) * 2.0 * (2.0 + 3.0)))
+        check('R07: predictive posterior drives EC recovery without charging conservative uncertainty as failure',
+              math.isclose(newcomer['outcome_probabilities']['clean'], 0.90 * 0.99)
+              and math.isclose(newcomer['outcome_probabilities']['bad_artifact'], 0.90 * 0.01)
+              and math.isclose(newcomer['ec']['rework'], 0.90 * 0.01 * 2.0 * (2.0 + 3.0))
+              and newcomer['p_safe'] == 0.60 and not newcomer['burn_eligible'])
 
-        partition = scored_candidate(0.60, 0.99, 0.10, 1.0)
+        partition = scored_candidate(0.60, 2.0 / 3.0, 0.10, 1.0)
         _score(partition, 'project-coding', {}, 2.0, 0.18, ROLES['project-coding'])
         probabilities = partition['outcome_probabilities']
         p_bad = probabilities['bad_artifact']
@@ -4692,12 +4941,14 @@ def run_self_tests():
               is_time_window_active(tw_rule, midday)
               and not is_time_window_active(dict(tw_rule, tz='Asia/Shanghai'), midday))
         with patch.dict(os.environ, {'TZ': 'UTC'}):
+            if hasattr(time, 'tzset'):
+                time.tzset()
+                check('local timezone and empty/omitted days mean daily',
+                      is_time_window_active(dict(tw_rule, tz='local', days=[]), midday)
+                      and is_time_window_active({k: v for k, v in dict(tw_rule, tz='local').items() if k != 'days'},
+                                                at('2026-12-13T12:00:00')))
+        if hasattr(time, 'tzset'):
             time.tzset()
-            check('local timezone and empty/omitted days mean daily',
-                  is_time_window_active(dict(tw_rule, tz='local', days=[]), midday)
-                  and is_time_window_active({k: v for k, v in dict(tw_rule, tz='local').items() if k != 'days'},
-                                            at('2026-12-13T12:00:00')))
-        time.tzset()
         allow_am = dict(tw_rule, id='am', mode='allow', start='09:00', end='10:00')
         allow_pm = dict(tw_rule, id='pm', mode='allow', start='12:00', end='13:00')
         pool_allow = dict(tw_rule, id='pool-hours', target_type='pool', target='claude', mode='allow',
@@ -4724,7 +4975,7 @@ def run_self_tests():
             ('equal times', dict(tw_rule, end='09:00')), ('bad hour', dict(tw_rule, start='24:00')),
             ('short hour', dict(tw_rule, start='9:00')), ('bad minutes', dict(tw_rule, end='18:60')),
             ('bad day', dict(tw_rule, days=['Mon'])), ('duplicate day', dict(tw_rule, days=['mon', 'mon'])),
-            ('unknown timezone', dict(tw_rule, tz='Unknown/Nowhere')),
+            ('malformed timezone', dict(tw_rule, tz='Not A TZ!!')),
             ('unknown agent', dict(tw_rule, target='retired-agent')),
             ('unknown pool', dict(tw_rule, target_type='pool', target='retired-pool')),
             ('integer enabled', dict(tw_rule, enabled=1)), ('null enabled', dict(tw_rule, enabled=None)),
@@ -4734,6 +4985,8 @@ def run_self_tests():
             ('long note', dict(tw_rule, note='n' * 81)), ('wrong note', dict(tw_rule, note=1)),
             ('wrong days', dict(tw_rule, days='mon')), ('wrong tz', dict(tw_rule, tz=1)),
         ]
+        if bool(zoneinfo.available_timezones()):
+            invalid_tw.append(('unknown timezone', dict(tw_rule, tz='Unknown/Nowhere')))
         invalid_tw.extend((f'note control U+{code:04X}', dict(tw_rule, note='Peak' + chr(code) + 'forged'))
                           for code in (*range(32), 127))
         invalid_tw.extend((name, dict(tw_rule, note=note)) for name, note in (
@@ -4792,7 +5045,69 @@ def run_self_tests():
               len(load_policy(reg)['time_windows']) == 2
               and check_agent_time_window('opus', now=midday, reg_mod=reg) is None)
         save_policy({'time_windows': []}, now=now, reg_mod=reg)
-        live_dt = datetime.fromtimestamp(now, tz=ZoneInfo('UTC'))
+
+        # P1-14: missing Windows IANA tzdata must never quarantine a well-formed policy file.
+        cfg_path = os.environ['AGY_ROUTING_CONFIG']
+        with open(cfg_path, 'w', encoding='utf-8') as stream:
+            json.dump({'time_windows': [dict(tw_rule, tz='America/Los_Angeles')]}, stream)
+        cfg_bytes_before = open(cfg_path, 'rb').read()
+        cfg_dir = os.path.dirname(cfg_path)
+        corrupt_before = {n for n in os.listdir(cfg_dir) if '.corrupt-' in n}
+        real_zoneinfo = ZoneInfo
+
+        def _missing_tz_zoneinfo(key):
+            if key in ('UTC', 'Etc/UTC'):
+                return timezone.utc
+            raise ZoneInfoNotFoundError(f'No time zone found with key {key}')
+
+        with patch(__name__ + '.IS_WINDOWS', True), \
+                patch.object(zoneinfo, 'TZPATH', ()), \
+                patch.object(zoneinfo, 'available_timezones', return_value=set()), \
+                patch(__name__ + '.ZoneInfo', side_effect=_missing_tz_zoneinfo):
+            tz_loaded = load_policy(reg)
+            tz_untouched = (os.path.isfile(cfg_path)
+                            and open(cfg_path, 'rb').read() == cfg_bytes_before
+                            and {n for n in os.listdir(cfg_dir) if '.corrupt-' in n} == corrupt_before)
+            malformed_tz_rejected = []
+            for bad_tz in ('', 'Not A TZ!!', '../etc'):
+                try:
+                    _validate_patch({'time_windows': [dict(tw_rule, tz=bad_tz)]}, registry)
+                    malformed_tz_rejected.append(False)
+                except ValueError:
+                    malformed_tz_rejected.append(True)
+            tz_fallback_eval_ok = True
+            try:
+                is_time_window_active(dict(tw_rule, tz='America/Los_Angeles'), midday)
+            except Exception:
+                tz_fallback_eval_ok = False
+        check('P1-14: missing IANA tzdata never quarantines well-formed tz policy and preserves file intact',
+              tz_untouched and tz_loaded['time_windows'][0]['tz'] == 'America/Los_Angeles'
+              and all(malformed_tz_rejected) and tz_fallback_eval_ok)
+
+        # P1-6: ZoneInfo is authoritative when tzdata exists; syntax only gates tzdata-less hosts.
+        def _tz_accepted(name):
+            try:
+                _validate_patch({'time_windows': [dict(tw_rule, tz=name)]}, registry)
+                return True
+            except ValueError:
+                return False
+
+        if bool(zoneinfo.available_timezones()):
+            check('P1-6: existing ZoneInfo aliases GMT/CET/Japan are accepted on tzdata hosts',
+                  all(_tz_accepted(name) for name in ('GMT', 'CET', 'Japan', 'UTC', 'Asia/Shanghai')))
+            check('P1-6: unknown or malformed timezones are rejected on tzdata hosts',
+                  not any(_tz_accepted(name) for name in ('Unknown/Nowhere', 'Not A TZ!!', '../etc', '')))
+        with patch.object(zoneinfo, 'available_timezones', return_value=set()), \
+                patch(__name__ + '.ZoneInfo', side_effect=_missing_tz_zoneinfo):
+            check('P1-6: tzdata-less hosts tolerate well-formed single-segment and Area/Location names only',
+                  all(_tz_accepted(name) for name in ('GMT', 'CET', 'Japan', 'Europe/Berlin', 'Etc/GMT+5'))
+                  and not any(_tz_accepted(name) for name in ('Not A TZ!!', '../etc', '', '/abs', 'a//b')))
+        with patch.object(zoneinfo, 'available_timezones', return_value={'Europe/Berlin'}), \
+                patch(__name__ + '.ZoneInfo', side_effect=_missing_tz_zoneinfo):
+            check('P1-6: ZoneInfoNotFoundError on a host WITH tzdata always rejects',
+                  not _tz_accepted('Unknown/Nowhere') and not _tz_accepted('GMT'))
+        save_policy({'time_windows': []}, now=now, reg_mod=reg)
+        live_dt = datetime.fromtimestamp(now, tz=timezone.utc)
         start = live_dt.replace(minute=0).strftime('%H:%M')
         end = live_dt.replace(hour=(live_dt.hour + 1) % 24, minute=0).strftime('%H:%M')
         live_rule = dict(tw_rule, start=start, end=end, days=[])
@@ -4851,12 +5166,13 @@ def run_self_tests():
 
         # v1.0.0 PR2: deterministic prior, transfer and calibration release fixtures.
         _p01_repeat = evaluate()
-        check('P01: fresh installation gives a stable capability-based recommendation with conservative ranking fields',
+        check('P01: fresh installation gives stable predictive ranking and separate conservative safety fields',
               result == _p01_repeat
               and all(role['winner'].get('pair_id') == _p01_repeat['roles'][rid]['winner'].get('pair_id')
                       for rid, role in result['roles'].items())
               and all(c['p_clean'] == c['p_mean'] and 0.0 <= c['p_lower'] <= c['p_mean']
-                      and math.isclose(c['p_rank'], (1.0 - c['timeout_risk_at_budget']) * c['p_lower'])
+                      and math.isclose(c['p_rank'], (1.0 - c['timeout_risk_at_budget']) * c['p_mean'])
+                      and math.isclose(c['p_safe'], (1.0 - c['timeout_risk_at_budget']) * c['p_lower'])
                       and c['risk_budget'] == c['effective_timeout_s']
                       for role in result['roles'].values() for c in role['candidates']))
         _p02_hydrogen = _role_effort_prior(_defaults()['agent_profiles']['hydrogen'], 'project-coding', 'xhigh')
@@ -4894,11 +5210,252 @@ def run_self_tests():
             registry['agents'], reg, registry)
         _p04 = _evidence(_p04_local, {}, 4, 299.0, 0.45, donor_rows=_p04_rows,
                          donor_source=_p04_source, target_effort='high')
-        check('P04: canonical-model alias receives bounded quality/duration transfer without fabricated local counts',
-              _p04_source == 'canonical_model' and _p04['donor_weight'] == 8.0
+        check('P04: exact-arm alias pools all artifact evidence and adapts a peer runtime prior without local counts',
+              _p04_source == 'exact_arm' and _p04['donor_weight'] == 32.0
               and _p04['donor_rated_count'] == 32 and _p04['local_rated_count'] == 0
               and _p04['local_run_count'] == _p04['rated_n'] == 0
-              and math.isclose(_p04['p_mean'], (8 * 0.88 + 8) / 16))
+              and math.isclose(_p04['p_mean'], (8 * 0.88 + 32) / 40)
+              and math.isclose(_p04['duration_estimate_s'], (8 * 299 + 32 * 368) / 40)
+              and _p04['duration_model']['a'] == 9.0)
+
+        # Exact-arm cross-account evidence is global; health, runtime adaptation,
+        # workload pricing, and authority remain channel-local.
+        exact_model = 'openai-codex/gpt-6.3-astra'
+        exact_pi_rows = [dict(
+            run_id=f'exact-pi-{i}', agent_id='astra', adapter='pi', model=exact_model,
+            thinking='high', role='audit', complexity_tier='L3', ts=now - 1000 - i,
+            exit_class='ok', exit_code=0, outcome='clean', outcome_source='user',
+            duration_s=180.0, cost_api_eq=0.4, cost_usd=999.0, sub_rate=999.0)
+            for i in range(64)]
+
+        def exact_local_rows(count, *, duration=180.0, outcome='clean', exit_class='ok', **extra):
+            return [dict(run_id=f'exact-omp-{i}', agent_id='omp-gpt-6-astra', adapter='omp',
+                         model=exact_model, thinking='high', role='review', complexity_tier='L3',
+                         ts=now - 100 + i, exit_class=exit_class, exit_code=0 if exit_class == 'ok' else 1,
+                         outcome=outcome, outcome_source='user', duration_s=duration, **extra)
+                    for i in range(count)]
+
+        def exact_evaluate(evidence_rows=None, *, pi_h5=32.0, omp_h5=85.0, shared=False,
+                           disabled=False, policy_patch=None, pool_updates=None):
+            exact_registry = dict(routes={'pi': {'adapter': 'pi'}, 'omp': {'adapter': 'omp'}},
+                agents={aid: dict(route=adapter, pool=pool, model=exact_model, enabled=not (disabled and adapter == 'omp'),
+                                  thinking_levels=['high'], default_thinking='high')
+                        for aid, adapter, pool in (('astra', 'pi', 'gpt-pi'), ('omp-gpt-6-astra', 'omp', 'gpt-omp'))})
+            exact_snapshot = dict(collected_at=now, pools={
+                pool: dict(pool=pool, conf='high', fetched_at=now, plan_type='plus',
+                           email_hint='shared*' if shared else pool, weekly_rem_pct=70.0,
+                           weekly_resets_at=now + 120 * 3600, window_5h_rem_pct=headroom,
+                           window_5h_resets_at=now + 3 * 3600, **(pool_updates or {}).get(pool, {}))
+                for pool, headroom in (('gpt-pi', pi_h5), ('gpt-omp', omp_h5))})
+            exact_policy = _normalize_overrides(_merge(_default_policy(), {
+                'blind_spot_review': False,
+                'pool_economics': {pool: dict(billing_mode='subscription', monthly_usd=20.0,
+                                             monthly_cap_api_usd=200.0)
+                                   for pool in ('gpt-pi', 'gpt-omp')}}))
+            if shared:
+                exact_policy['pool_economics']['gpt-omp'] = {}
+            if policy_patch:
+                exact_policy = _normalize_overrides(_merge(exact_policy, policy_patch))
+            prepared = dict(now=now, reg_data=exact_registry, policy=exact_policy, snapshot=exact_snapshot,
+                budget_ev=real_budget.evaluate_all(exact_snapshot, reg_data=exact_registry, now=now),
+                runs=exact_pi_rows if evidence_rows is None else evidence_rows, outcomes={},
+                prices={'pool_billing': {'gpt-pi': 'subscription', 'gpt-omp': 'subscription'}},
+                live_fx=None, observed_30d_api_usd=None, observed_30d_main_api_usd=None, validate_json=True)
+            return evaluate_routing(real_budget, reg, now=now, only_roles=['review'],
+                                    complexity_tier='L3', _prepared=prepared)
+
+        exact_result = exact_evaluate()
+        exact_pi = candidate(exact_result, 'review', 'astra:high')
+        exact_omp = candidate(exact_result, 'review', 'omp-gpt-6-astra:high')
+        check('exact-arm high: cold OMP qualifies and wins EC over established PI at 32%/85% 5h headroom',
+              exact_omp['qualification_status'] == 'qualified'
+              and exact_result['roles']['review']['winner']['pair_id'] == 'omp-gpt-6-astra:high'
+              and exact_pi['lambda_pool'] == 1.96 and exact_omp['lambda_pool'] == 1.0
+              and exact_omp['donor_source'] == 'exact_arm' and exact_omp['donor_weight'] == 64.0
+              and math.isclose(exact_pi['p_mean'], exact_omp['p_mean'])
+              and math.isclose(exact_pi['quality_sigma_p'], exact_omp['quality_sigma_p'])
+              and exact_omp['local_run_count'] == exact_omp['local_rated_count'] == exact_omp['trusted_rated_n'] == 0
+              and exact_omp['evidence'] == 'prior' and exact_omp['exec_recent_n'] == exact_omp['qual_recent_n'] == 0
+              and math.isclose(exact_omp['p_exec'], 0.88 ** 0.35) and exact_pi['exec_ok_count'] == 64
+              and exact_omp['expected_cost'] < exact_pi['expected_cost'])
+        reversed_exact = exact_evaluate(pi_h5=85.0, omp_h5=32.0)
+        check('exact-arm high: reversing independent 5h headroom makes PI win EC',
+              reversed_exact['roles']['review']['winner']['pair_id'] == 'astra:high'
+              and candidate(reversed_exact, 'review', 'astra:high')['lambda_pool'] == 1.0
+              and candidate(reversed_exact, 'review', 'omp-gpt-6-astra:high')['lambda_pool'] == 1.96)
+
+        for local_kind in ('unrated', 'running'):
+            local = exact_local_rows(1, outcome='unrated', exit_class='running' if local_kind == 'running' else 'ok')
+            added = candidate(exact_evaluate(exact_pi_rows + local), 'review', 'omp-gpt-6-astra:high')
+            check('exact-arm evidence survives one local ' + local_kind + ' row without changing evidence labels/counts',
+                  added['donor_source'] == 'exact_arm' and added['donor_weight'] == 64.0
+                  and added['local_rated_count'] == added['trusted_rated_n'] == 0
+                  and added['local_run_count'] == int(local_kind == 'unrated')
+                  and added['in_flight_n'] == int(local_kind == 'running')
+                  and added['evidence'] == ('low_n' if local_kind == 'unrated' else 'prior')
+                  and math.isclose(added['p_mean'], exact_omp['p_mean'])
+                  and added['qualification_status'] == 'qualified')
+
+        for bad_dimension in ('execution', 'artifact'):
+            local = exact_local_rows(5, outcome='rework' if bad_dimension == 'artifact' else 'fail',
+                                     exit_class='ok' if bad_dimension == 'artifact' else 'error')
+            degraded_exact = exact_evaluate(exact_pi_rows + local)
+            degraded_omp = candidate(degraded_exact, 'review', 'omp-gpt-6-astra:high')
+            check('excellent exact-arm PI ratings never hide local OMP ' + bad_dimension + ' degradation',
+                  degraded_exact['roles']['review']['decision']['excluded_reasons']['omp-gpt-6-astra:high'] == 'degraded'
+                  and degraded_exact['roles']['review']['winner']['pair_id'] == 'astra:high'
+                  and degraded_omp['health_state'] == 'degraded' and degraded_omp['degraded']
+                  and degraded_omp['exec_recent_n'] == 5
+                  and degraded_omp['local_run_count'] == 5 and not degraded_omp['recovery_probe']
+                  and degraded_omp['qual_degraded'] == (bad_dimension == 'artifact')
+                  and degraded_omp['hard_failure_count'] == (5 if bad_dimension == 'execution' else 0)
+                  and candidate(degraded_exact, 'review', 'astra:high')['health_state'] == 'healthy')
+
+        slow_result = exact_evaluate(exact_pi_rows + exact_local_rows(80, duration=600.0))
+        slow_omp = candidate(slow_result, 'review', 'omp-gpt-6-astra:high')
+        adapted_pi = candidate(slow_result, 'review', 'astra:high')
+        peer_prior = (8 * slow_omp['duration_calibrated_prior_s'] + 64 * 180) / 72
+        check('sustained slow OMP execution outweighs 5h quota savings through local Gamma adaptation',
+              slow_result['roles']['review']['winner']['pair_id'] == 'astra:high'
+              and slow_omp['duration_model']['completed_n'] == 80 and slow_omp['duration_model']['a'] == 89
+              and math.isclose(slow_omp['duration_estimate_s'], (8 * peer_prior + 80 * 600) / 88)
+              and slow_omp['duration_estimate_s'] > 2 * adapted_pi['duration_estimate_s']
+              and not slow_omp['degraded'] and slow_omp['expected_cost'] > adapted_pi['expected_cost'])
+
+        duplicate_exact = exact_evaluate(exact_pi_rows + [dict(row) for row in exact_pi_rows] + exact_local_rows(1))
+        pooled_pi = candidate(duplicate_exact, 'review', 'astra:high')
+        pooled_omp = candidate(duplicate_exact, 'review', 'omp-gpt-6-astra:high')
+        check('exact-arm posterior counts every run once and applies the prior once across both channels',
+              pooled_pi['local_run_count'] == 64 and pooled_omp['local_run_count'] == 1
+              and pooled_omp['quality_n_eff'] == pooled_pi['quality_n_eff'] == 73
+              and math.isclose(pooled_omp['p_mean'], (8 * 0.88 + 65) / 73)
+              and math.isclose(pooled_omp['p_lower'], pooled_pi['p_lower'])
+              and pooled_omp['local_rated_count'] == pooled_omp['trusted_rated_n'] == 1)
+
+        # P1-14: the first clean exact-arm peer rating must never discard valid local ratings.
+        legacy_local = [dict(row, model='', run_id=row['run_id'] + '-legacy') for row in exact_local_rows(4)]
+        lone_omp = candidate(exact_evaluate(legacy_local), 'review', 'omp-gpt-6-astra:high')
+        peered_omp = candidate(exact_evaluate(legacy_local + exact_pi_rows[:1]), 'review', 'omp-gpt-6-astra:high')
+        check('P1-14: adding 1 clean exact-arm peer smoothly maintains/improves quality without discarding local ratings',
+              lone_omp['local_rated_count'] == peered_omp['local_rated_count'] == 4
+              and lone_omp['quality_n_eff'] == 12 and peered_omp['donor_source'] == 'exact_arm'
+              and peered_omp['quality_n_eff'] == 13
+              and peered_omp['p_mean'] >= lone_omp['p_mean'] - 1e-12
+              and math.isclose(peered_omp['p_mean'], (lone_omp['p_mean'] * 12 + 1) / 13))
+        twin_rows = (exact_local_rows(3) + [dict(row, run_id=f'twin-pi-{i}') for i, row in enumerate(exact_pi_rows[:3])]
+                     + [dict(row, model='', run_id=row['run_id'] + '-legacy') for row in exact_local_rows(2)]
+                     + [dict(row, model='', run_id=f'twin-pi-legacy-{i}') for i, row in enumerate(exact_pi_rows[:2])])
+        twin_result = exact_evaluate(twin_rows)
+        twin_pi, twin_omp = candidate(twin_result, 'review', 'astra:high'), candidate(twin_result, 'review', 'omp-gpt-6-astra:high')
+        check('P1-14: identical-history accounts see identical pooled arm quality evidence',
+              twin_pi['quality_n_eff'] == twin_omp['quality_n_eff']
+              and math.isclose(twin_pi['p_mean'], twin_omp['p_mean'])
+              and twin_pi['donor_source'] == twin_omp['donor_source'] == 'exact_arm')
+
+        for mismatch, change in (
+                ('provider', {'model': 'other-provider/gpt-6.3-astra'}),
+                ('version', {'model': 'openai-codex/gpt-6-astra'}),
+                ('effort', {'thinking': 'xhigh'}),
+                ('complexity', {'complexity_tier': 'L4'}),
+                ('role', {'role': 'project-coding'}),
+                ('model-less', {'model': ''}),
+                ('expired', {'ts': now - 31 * 86400}),
+                ('future', {'ts': now + 1})):
+            mismatch_rows = [dict(row, **change) for row in exact_pi_rows]
+            isolated = candidate(exact_evaluate(mismatch_rows), 'review', 'omp-gpt-6-astra:high')
+            check('exact-arm transfer isolates ' + mismatch,
+                  isolated['donor_source'] != 'exact_arm'
+                  and isolated['duration_donor_source'] != 'exact_arm'
+                  and isolated['price_donor_source'] != 'exact_arm'
+                  and isolated['donor_weight'] <= 8.0 and isolated['local_run_count'] == 0)
+
+        cross_effort = [dict(row, run_id=row['run_id'] + '-sibling', thinking='xhigh',
+                             duration_s=900.0, cost_api_eq=9.0, outcome='rework')
+                        for row in exact_local_rows(16)]
+        precedence = candidate(exact_evaluate(exact_pi_rows + cross_effort), 'review', 'omp-gpt-6-astra:high')
+        check('exact peers precede overlapping cross-effort siblings independently for quality, duration, and price',
+              precedence['donor_source'] == precedence['duration_donor_source'] == precedence['price_donor_source'] == 'exact_arm'
+              and precedence['donor_weight'] == precedence['price_donor_n'] == 64
+              and math.isclose(precedence['p_mean'], exact_omp['p_mean'])
+              and math.isclose(precedence['duration_estimate_s'], exact_omp['duration_estimate_s'])
+              and math.isclose(precedence['base_api_eq_usd'], exact_omp['base_api_eq_usd']))
+
+        bad_siblings = [dict(row, run_id=f'bad-sib-{i}', thinking='xhigh', outcome='rework')
+                        for i, row in enumerate(exact_local_rows(64))]
+        one_bad_peer = [dict(exact_pi_rows[0], run_id='one-bad-peer', outcome='rework')]
+        sib_only = candidate(exact_evaluate(bad_siblings), 'review', 'omp-gpt-6-astra:high')
+        sib_plus_one = candidate(exact_evaluate(bad_siblings + one_bad_peer), 'review', 'omp-gpt-6-astra:high')
+        check('P1-14: first exact-arm peer rework rating retains residual sibling weight with no upward jump',
+              sib_plus_one['donor_source'] == 'exact_arm'
+              and math.isclose(sib_plus_one['p_mean'], sib_only['p_mean'], abs_tol=1e-9)
+              and sib_plus_one['p_mean'] < 0.35)
+
+        censored_peer = dict(exact_pi_rows[0], run_id='exact-censored', outcome='unrated',
+                             exit_class='timeout_working', duration_s=9999.0,
+                             timing={'censor_elapsed_s': 300.0})
+        censored_result = candidate(exact_evaluate(exact_pi_rows + [censored_peer]), 'review', 'omp-gpt-6-astra:high')
+        check('exact peer runtime includes right-censored exposure without fabricated local completions or health failures',
+              math.isclose(censored_result['duration_estimate_s'],
+                           (8 * censored_result['duration_calibrated_prior_s'] + 64 * 180 + 300) / 72)
+              and censored_result['duration_donor_n'] == 64
+              and censored_result['duration_model']['completed_n'] == censored_result['duration_model']['censored_n'] == 0
+              and censored_result['active_timeout_count'] == censored_result['hard_failure_count'] == 0)
+
+        censored_local = exact_local_rows(1, outcome='unrated', exit_class='timeout_working',
+                                         timing={'censor_elapsed_s': 300.0})
+        local_censor = candidate(exact_evaluate(exact_pi_rows + censored_local), 'review', 'omp-gpt-6-astra:high')
+        check('exact-arm runtime adapts local censor exposure without treating a timeout as a completion or artifact',
+              math.isclose(local_censor['duration_estimate_s'], exact_omp['duration_estimate_s'] + 300 / 8)
+              and local_censor['duration_model']['a'] == 9 and local_censor['duration_model']['censored_n'] == 1
+              and local_censor['duration_n'] == local_censor['local_rated_count'] == 0
+              and local_censor['active_timeout_count'] == 1 and not local_censor['degraded'])
+
+        for untrusted_change in (
+                {'outcome_source': 'auto-exit'},
+                {'outcome_source': 'orchestrator', 'outcome_evidence_kind': 'auto_rework'},
+                {'exit_class': 'error', 'exit_code': 1}):
+            ineligible = [dict(row, **untrusted_change) for row in exact_pi_rows]
+            no_quality_transfer = candidate(exact_evaluate(ineligible), 'review', 'omp-gpt-6-astra:high')
+            check('exact artifact transfer rejects untrusted or unsuccessfully executed ratings: ' + str(untrusted_change),
+                  no_quality_transfer['donor_source'] != 'exact_arm'
+                  and no_quality_transfer['donor_rated_count'] == no_quality_transfer['local_rated_count'] == 0
+                  and no_quality_transfer['p_mean'] == 0.88
+                  and no_quality_transfer['exec_recent_n'] == 0 and not no_quality_transfer['degraded']
+                  and no_quality_transfer['duration_donor_source'] == 'exact_arm')
+
+        local_costs = [dict(row, cost_api_eq=cost) for row, cost in zip(exact_local_rows(3), (2.0, 4.0, 100.0))]
+        workload_result = exact_evaluate(exact_pi_rows + local_costs,
+            policy_patch={'pool_economics': {'gpt-omp': {'monthly_usd': 40.0}}},
+            pool_updates={'gpt-pi': {'reset_credits_count': 1, 'reset_credits_soonest': now + 3600}})
+        workload_omp = candidate(workload_result, 'review', 'omp-gpt-6-astra:high')
+        workload_prior = (8 * _defaults()['agent_profiles']['astra']['prior_api_eq_usd'] + 64 * 0.4) / 72
+        check('exact price prior transfers API-equivalent median workload only, then learns the local median, never billing',
+              math.isclose(workload_omp['base_api_eq_usd'], (8 * workload_prior + 3 * 4.0) / 11)
+              and workload_omp['api_eq_p50_usd'] == 4.0 and workload_omp['priced_n'] == 3
+              and workload_omp['price_donor_n'] == 64 and workload_omp['ec']['cash'] == 0.0
+              and workload_result['economics']['pools']['gpt-omp']['monthly_usd'] == 40.0
+              and workload_result['economics']['pools']['gpt-omp']['sub_rate'] == 0.2
+              and workload_omp['sub_amortized_usd'] == round(workload_omp['direct_api_usd'] * 0.2, 4)
+              and workload_omp['reset_credits_count'] == workload_omp['in_flight_pool_count'] == 0)
+
+        shared_result = exact_evaluate(shared=True)
+        shared_pi = candidate(shared_result, 'review', 'astra:high')
+        shared_omp = candidate(shared_result, 'review', 'omp-gpt-6-astra:high')
+        shared_econ = shared_result['economics']['pools']
+        check('shared-account harness aliases never gain independent headroom or extra amortized capacity',
+              shared_pi['canonical_pool_id'] == shared_omp['canonical_pool_id'] == 'gpt-pi'
+              and shared_pi['lambda_pool'] == shared_omp['lambda_pool'] == 1.96
+              and shared_pi['window_5h_eff_rem_pct'] == shared_omp['window_5h_eff_rem_pct'] == 32.0
+              and shared_econ['gpt-omp']['billing_parent'] == 'gpt-pi'
+              and shared_econ['gpt-pi']['billing_members'] == ['gpt-pi', 'gpt-omp']
+              and shared_econ['gpt-omp']['billing_members'] == []
+              and shared_econ['gpt-pi']['effective_monthly_cap_usd'] == shared_econ['gpt-omp']['effective_monthly_cap_usd'] == 200.0)
+        disabled_result = exact_evaluate(disabled=True)
+        check('disabled agents are structurally absent from routing pairs, candidates, and economics active-agent counts',
+              _pairs({'agents': {'off': {'enabled': False}, 'on': {'enabled': None}}}) == {'on:': ('on', '')}
+              and all(c['agent_id'] != 'omp-gpt-6-astra' for c in
+                      disabled_result['roles']['review']['candidates'] + disabled_result['roles']['review']['gated_out'])
+              and disabled_result['economics']['pools']['gpt-omp']['active_agents_count'] == 0)
 
         _p05_agents = {
             'donor': {'model': 'vendor/canonical-model', 'route': 'pi'},
@@ -5017,7 +5574,7 @@ def run_self_tests():
               and math.isclose(_p08_first['duration_calibrated_prior_s'], 299.0 * _p07['g_role'])
               and math.isclose(_p08_first['duration_estimate_s'], 299.0 * _p07['g_role']))
         _p09 = _evidence([_p_run('p09-0', 'sol', 'high', 368.0)], {}, 4, 299.0, 0.45)
-        _p09_candidate = dict(duration_model=_p09['duration_model'], p_lower=_p09['p_lower'])
+        _p09_candidate = dict(duration_model=_p09['duration_model'], p_mean=_p09['p_mean'], p_lower=_p09['p_lower'])
         _runtime_budget(_p09_candidate, 'project-coding', {'timeout_s': 600}, ROLES['project-coding'])
         check('P09: clean 368s run under a 600s execution budget has no false timeout attribution',
               _p09['active_timeout_count'] == _p09['hard_failure_count'] == 0
@@ -5026,7 +5583,120 @@ def run_self_tests():
               and math.isclose(_p09_candidate['timeout_risk_at_budget'],
                                _survival(_p09['duration_model'], 600))
               and math.isclose(_p09_candidate['p_rank'],
+                               (1.0 - _p09_candidate['timeout_risk_at_budget']) * _p09['p_mean'])
+              and math.isclose(_p09_candidate['p_safe'],
                                (1.0 - _p09_candidate['timeout_risk_at_budget']) * _p09['p_lower']))
+
+        # Cold-start admission exercises real posterior/runtime/scoring and tier gates
+        # against a 40/40 incumbent, without changing the legacy fixture's ledger.
+        admission_agents = {
+            aid: dict(route=route, pool=pool, model=model, thinking_levels=efforts, default_thinking='high')
+            for aid, route, pool, model, efforts in (
+                ('hydrogen', 'agy', 'agy', 'gemini-4-hydrogen', ['high']),
+                ('pi-hydrogen', 'pi', 'pi-ultra', 'google-ai-ultra/gemini-4-hydrogen', ['high', 'xhigh']),
+                ('neon', 'agy', 'agy', 'gemini-4-neon', ['high']),
+                ('pi-neon', 'pi', 'pi-ultra', 'google-ai-ultra/gemini-4-neon', ['high']),
+                ('pi-k3-2-flash', 'pi', 'kimi', 'kimi/k3-2-flash', ['high']),
+                ('new-tier3', 'pi', 'pi-ultra', 'vendor/new-tier3', ['high']),
+                ('new-tier2', 'pi', 'pi-ultra', 'vendor/new-tier2', ['high']),
+                ('new-tier1', 'pi', 'pi-ultra', 'vendor/new-tier1', ['high']),
+            )}
+        admission_pools = {pool: dict(pool=pool, state='NORMAL', reset_credits_count=1,
+                                     reset_credits_soonest=now + 3600)
+                           for pool in ('agy', 'pi-ultra', 'kimi')}
+        admission_policy = _normalize_overrides(_merge(_default_policy(), {'agent_profiles': {
+            f'new-tier{tier}': {'baseline_mode': 'preset', 'preset_tier': tier} for tier in (1, 2, 3)}}))
+
+        def admission_run(aid, index, outcome='clean'):
+            return dict(_p_run(f'admission-{index}', aid, 'high', 100.0,
+                               model=admission_agents[aid]['model'], complexity_tier='L3'), outcome=outcome)
+
+        incumbent_runs = [admission_run('pi-k3-2-flash', i) for i in range(40)]
+        admission_inputs = dict(
+            now=now, reg_data=dict(version=1, routes=registry['routes'], agents=admission_agents),
+            policy=admission_policy, snapshot=dict(collected_at=now, pools=admission_pools),
+            budget_ev=dict(pools=admission_pools, gate_pool=None, stale=False),
+            runs=incumbent_runs, outcomes={}, prices={'pool_billing': {
+                pool: 'subscription' for pool in admission_pools}},
+            live_fx=None, observed_30d_api_usd=None, observed_30d_main_api_usd=None, validate_json=True)
+
+        def admission_evaluate(level='L3', newcomer_runs=()):
+            return evaluate_routing(budget, reg, complexity_tier=level, only_roles=['project-coding'],
+                                    _prepared=dict(admission_inputs, runs=incumbent_runs + list(newcomer_runs)))
+
+        cold_admission = admission_evaluate()
+        cold_decision = cold_admission['roles']['project-coding']['decision']
+        cold_new = candidate(cold_admission, 'project-coding', 'new-tier3:high')
+        cold_incumbent = candidate(cold_admission, 'project-coding', 'pi-k3-2-flash:high')
+        check('cold admission: unrated pi-hydrogen high/xhigh qualify alongside seasoned pi-k3-2-flash on L3',
+              all(candidate(cold_admission, 'project-coding', pair)['qualification_status'] == 'qualified'
+                  and candidate(cold_admission, 'project-coding', pair)['local_rated_count'] == 0
+                  and candidate(cold_admission, 'project-coding', pair)['tier'] == 3
+                  for pair in ('pi-hydrogen:high', 'pi-hydrogen:xhigh'))
+              and cold_incumbent['qualification_status'] == 'qualified'
+              and cold_incumbent['local_rated_count'] == cold_incumbent['clean_count'] == 40)
+        check('cold admission: default Tier-3 at N=8 qualifies even against a 40/40 incumbent',
+              cold_new['quality_n_eff'] == PRIOR_WEIGHT and cold_new['p_mean'] == TIER_PRIORS[3]
+              and cold_decision['quality_reference'] == cold_incumbent['p_safe'] > TIER_PRIORS[3]
+              and math.isclose(cold_new['quality_admission_reference'], TIER_PRIORS[3])
+              and cold_new['qualification_status'] == 'qualified')
+        for failure_n in (2, 3):
+            failed_admission = admission_evaluate(newcomer_runs=[
+                admission_run('new-tier3', 100 + i, 'fail') for i in range(failure_n)])
+            failed_new = candidate(failed_admission, 'project-coding', 'new-tier3:high')
+            check(f'cold admission: 0/{failure_n} clean rapidly lowers the posterior and excludes by quality_envelope',
+                  failed_new['local_rated_count'] == failure_n and failed_new['clean_count'] == 0
+                  and not failed_new['degraded']
+                  and math.isclose(failed_new['p_mean'], PRIOR_WEIGHT * TIER_PRIORS[3] / (PRIOR_WEIGHT + failure_n))
+                  and failed_new['p_rank'] < cold_new['p_rank']
+                  and failed_new['p_rank'] < failed_new['quality_admission_reference'] - QUALITY_DELTA['L3']
+                  and failed_admission['roles']['project-coding']['decision']['excluded_reasons']['new-tier3:high']
+                  == 'quality_envelope')
+        clean_admission = admission_evaluate(newcomer_runs=[
+            admission_run('new-tier3', 100 + i) for i in range(5)])
+        clean_new = candidate(clean_admission, 'project-coding', 'new-tier3:high')
+        check('cold admission: 5/5 clean upgrades predictive quality above the Tier-3 prior',
+              clean_new['local_rated_count'] == clean_new['clean_count'] == 5
+              and math.isclose(clean_new['p_mean'], (PRIOR_WEIGHT * TIER_PRIORS[3] + 5) / (PRIOR_WEIGHT + 5))
+              and clean_new['p_rank'] > cold_new['p_rank']
+              and clean_new['p_rank'] > TIER_PRIORS[3]
+              and clean_new['qualification_status'] == 'qualified')
+        l4_admission = admission_evaluate('L4')
+        for level, burn_result, pair in (('L3', cold_admission, 'pi-hydrogen:high'),
+                                         ('L4', l4_admission, 'pi-neon:high')):
+            cold_burn = candidate(burn_result, 'project-coding', pair)
+            check(f'cold admission: {level} predictive qualification does not bypass conservative burn floor',
+                  cold_burn['qualification_status'] == 'qualified'
+                  and cold_burn['p_rank'] > BURN_MIN[level] > cold_burn['p_safe']
+                  and cold_burn['pool_lambda'] < 1.0 and cold_burn['applied_lambda'] == 1.0
+                  and not cold_burn['burn_eligible'] and cold_burn['burn_credit'] == 0.0
+                  and cold_burn['burn_ineligible_reason'] == f'p_safe_below_{level}_{BURN_MIN[level]:.2f}')
+        check('cold admission: L4 strictly excludes all Tier-1/2/3 models before quality admission',
+              all(blocked(l4_admission, 'project-coding', pair)['reason'] == 'tier'
+                  for pair in ('new-tier1:high', 'new-tier2:high', 'new-tier3:high', 'pi-hydrogen:high',
+                               'pi-hydrogen:xhigh', 'pi-k3-2-flash:high'))
+              and all(c['tier'] == 4 for c in l4_admission['roles']['project-coding']['decision']['qualified_candidates']))
+
+        admission_curve = [economic_decision([
+            decision_candidate('anchor', 0.97, 1.0, p_safe=0.94, quality_n_eff=48),
+            decision_candidate('new', 0.85, 0.5, p_safe=0.70, quality_n_eff=n_eff)], level='L3')
+            for n_eff in (0, 8, 16, 80, 800)]
+        curve_new = [next(c for c in d['eligible_candidates'] if c['agent_id'] == 'new') for d in admission_curve]
+        check('cold admission: prior ceiling recedes smoothly with effective local/donor evidence',
+              all(math.isclose(c['quality_admission_reference'],
+                               0.94 - PRIOR_WEIGHT / max(PRIOR_WEIGHT, n_eff) * (0.94 - TIER_PRIORS[3]))
+                  for c, n_eff in zip(curve_new, (0, 8, 16, 80, 800)))
+              and curve_new[0]['quality_admission_reference'] == curve_new[1]['quality_admission_reference']
+              and all(a['quality_admission_reference'] < b['quality_admission_reference']
+                      for a, b in zip(curve_new[1:], curve_new[2:]))
+              and curve_new[1]['qualification_status'] == 'qualified'
+              and curve_new[-1]['exclusion_reason'] == 'quality_envelope')
+        changed_safety = economic_decision([
+            decision_candidate('anchor', 0.97, 1.0, p_safe=0.93, quality_n_eff=48),
+            decision_candidate('new', 0.85, 0.5, p_safe=0.70, quality_n_eff=8)], level='L3')
+        check('cold admission: snapshot identity includes conservative quality and effective evidence',
+              admission_curve[1]['snapshot_id'] != admission_curve[2]['snapshot_id']
+              and admission_curve[1]['snapshot_id'] != changed_safety['snapshot_id'])
 
         check('ordered action roles and complete legacy, agy and Flash Lite profile coverage',
               list(ROLES) == ['scout', 'fast-task', 'project-coding', 'review', 'advisor']
@@ -5512,10 +6182,25 @@ def run_self_tests():
               and math.isclose(c['ec']['takeover'], p_bad * (1 - c['p_artifact_clean']) ** 2 * 0.45)
               and math.isclose(sum(c['outcome_probabilities'].values()), 1.0))
         check('diagnostic Loss uses the same disjoint partition and actual-budget timeout risk',
-              math.isclose(c['p_clean_by_D'], c['p_rank'] * fh)
+              math.isclose(c['p_clean_by_D'], (c['p_rank'] if c['effective_deadline_s'] >= c['effective_timeout_s']
+                                               else c['p_rank'] * fh / fb))
               and math.isclose(c['loss']['quality'], p_bad * 28)
               and math.isclose(c['loss']['timeout'], (1 - fb) * 45)
               and math.isclose(c['loss']['total'], max(0.5, sum(c['loss'][k] for k in ('quality', 'timeout', 'time', 'cash', 'quota')))))
+        # P1-15: p_clean_by_D = p_mean * F(min(D, B)); D >= B must equal p_rank (no F(B)^2).
+        _dl_long = dict(c, effective_deadline_s=c['effective_timeout_s'] * 3.0)
+        _score(_dl_long, 'scout', False, c['escalation_target_base_cost'], 1.0)
+        _dl_eq = dict(c, effective_deadline_s=c['effective_timeout_s'])
+        _score(_dl_eq, 'scout', False, c['escalation_target_base_cost'], 1.0)
+        _dl_short = dict(c, effective_deadline_s=c['effective_timeout_s'] * 0.25)
+        _score(_dl_short, 'scout', False, c['escalation_target_base_cost'], 1.0)
+        _fb_short = 1.0 - _dl_short['timeout_risk_at_budget']
+        _fh_short = 1.0 - _survival(c['duration_model'], _dl_short['effective_deadline_s'])
+        check('P1-15: p_clean_by_D equals p_rank when D >= B and p_mean * F(D) when D < B (no double discount)',
+              _dl_long['p_clean_by_D'] == _dl_long['p_rank'] and _dl_eq['p_clean_by_D'] == _dl_eq['p_rank']
+              and (_fb_short <= 0 or math.isclose(_dl_short['p_clean_by_D'], _dl_short['p_rank'] * _fh_short / _fb_short))
+              and _dl_short['p_clean_by_D'] <= _dl_short['p_rank'] + 1e-12
+              and (_fb_short >= 1.0 or _dl_long['p_clean_by_D'] > _dl_long['p_rank'] * _fb_short))
         repeated_result = evaluate()
         check('EC ordering is canonical, Loss is diagnostic, and repeated evaluation is deterministic',
               all(r['ec']['ranked'] == [c['pair_id'] for c in r['decision']['ordered_candidates']]
@@ -6823,15 +7508,22 @@ def run_self_tests():
         _inherited = _resolve_agent_profile('pi-neon', registry['agents']['pi-neon'], registry['agents'],
                                             _defaults()['agent_profiles'], 'pi',
                                             getattr(reg, 'ADAPTER_CAPABILITIES', {}))
-        check('pi-neon inherits role baseline but not specialty authorities across provider-prefix identities',
+        check('pi-neon inherits curated specialties through the declared Google Ultra identity equivalence',
               _inherited.get('family') == 'google' and _inherited.get('qw') == _donor_before.get('qw')
               and _inherited.get('prior_api_eq_usd') == _donor_before.get('prior_api_eq_usd')
-              and _inherited.get('specialty_authorities') == []
-              and _inherited.get('specialty_authorities_inherited') is False
-              and _inherited.get('specialty_authority_donor') is None
+              and _inherited.get('specialty_authorities') == ['frontend-ux', 'long-context-synthesis', 'ui-design']
+              and _inherited.get('specialty_authorities_inherited') is True
+              and _inherited.get('specialty_authority_donor') == 'neon'
               and _inherited.get('roles') == _donor_before.get('roles')
               and _defaults()['agent_profiles']['neon'] == _donor_before)
         new_plan = evaluate()
+        check('Google Ultra pi-neon/pi-hydrogen candidates expose only their curated specialties',
+              candidate(new_plan, 'project-coding', 'pi-neon:high')['specialty_authorities']
+              == ['frontend-ux', 'long-context-synthesis', 'ui-design']
+              and candidate(new_plan, 'project-coding', 'pi-hydrogen:high')['specialty_authorities']
+              == ['long-context-synthesis']
+              and reg.normalize_model_identity('google-ai-ultra/gemini-4-neon', 'pi')
+              != reg.normalize_model_identity('gemini-4-neon', 'agy'))
         check('pi-neon enters only donor roles (project-coding/review) with google family',
               all(_has_cand(new_plan, role, 'pi-neon:high') for role in ('project-coding', 'review'))
               and _gated_reasons(new_plan, 'scout', 'pi-neon:high') == ['tier']
@@ -6860,15 +7552,44 @@ def run_self_tests():
         _pi_hyd_prof = _resolve_agent_profile('pi-hydrogen', registry['agents']['pi-hydrogen'], registry['agents'],
                                               _defaults()['agent_profiles'], 'pi',
                                               getattr(reg, 'ADAPTER_CAPABILITIES', {}))
-        check('pi-hydrogen remaps donor escalate_to targets to same-route peers when registered, leaving unmatched targets unchanged',
-              _pi_hyd_prof.get('specialty_authorities') == []
-              and _pi_hyd_prof.get('specialty_authority_donor') is None
+        check('pi-hydrogen inherits curated specialties and remaps only registered same-route escalation targets',
+              _pi_hyd_prof.get('specialty_authorities') == ['long-context-synthesis']
+              and _pi_hyd_prof.get('specialty_authorities_inherited') is True
+              and _pi_hyd_prof.get('specialty_authority_donor') == 'hydrogen'
               and _pi_hyd_prof.get('escalate_to', {}).get('scout') == 'pi-neon'
               and _pi_hyd_prof.get('escalate_to', {}).get('project-coding') == 'pi-carbon'
               and _pi_hyd_prof.get('escalate_to', {}).get('default') == 'pi-carbon'
               and _pi_hyd_prof.get('escalate_to', {}).get('review') == 'astra'
               and candidate(new_plan, 'project-coding', 'pi-hydrogen:high')['escalate_to'] == 'pi-carbon'
               and candidate(new_plan, 'scout', 'pi-hydrogen:high')['escalate_to_blocked'] == 'pi-neon')
+        for model in ('google-ai-ultra/gemini-4-neon-preview', 'google-ai-ultra/gemini-4-neon-contributor',
+                      'google-ai-ultra/gemini-4-neon-full', 'unrelated-provider/gemini-4-neon'):
+            variant = _resolve_agent_profile(
+                'variant', dict(registry['agents']['pi-neon'], model=model), registry['agents'],
+                _defaults()['agent_profiles'], 'pi', getattr(reg, 'ADAPTER_CAPABILITIES', {}))
+            check('specialty equivalence rejects fuzzy or unrelated provider identity: ' + model,
+                  variant['specialty_authorities'] == [] and not variant.get('specialty_authorities_inherited')
+                  and variant.get('specialty_authority_donor') is None)
+        for donor_id, model in (('hydrogen', 'gemini-4-hydrogen'), ('neon', 'gemini-4-neon'),
+                                ('carbon', 'gemini-4-carbon'), ('agy-gemini-helium', 'gemini-4-helium')):
+            mapped_agents = {donor_id: {'route': 'agy', 'model': model},
+                             'alias': {'route': 'pi', 'model': 'google-ai-ultra/' + model}}
+            mapped = _resolve_agent_profile('alias', mapped_agents['alias'], mapped_agents,
+                                            _defaults()['agent_profiles'], 'pi', reg.ADAPTER_CAPABILITIES)
+            check('specialty equivalence maps only the declared exact Gemini identity: ' + model,
+                  mapped['specialty_authorities'] == _defaults()['agent_profiles'][donor_id]['specialty_authorities']
+                  and mapped['specialty_authority_donor'] == donor_id)
+        restricted_profiles = copy.deepcopy(_defaults()['agent_profiles'])
+        restricted_profiles['neon']['capabilities']['long_ctx_1m'] = False
+        restricted_mapped = _resolve_agent_profile(
+            'pi-neon', registry['agents']['pi-neon'], registry['agents'], restricted_profiles,
+            'pi', reg.ADAPTER_CAPABILITIES)
+        overridden_mapped = _resolve_effective_profile(
+            'pi-neon', registry['agents']['pi-neon'], registry['agents'], _defaults()['agent_profiles'],
+            'pi', reg.ADAPTER_CAPABILITIES, {'pi-neon': {'specialty_authorities': ['backend-systems']}})
+        check('specialty equivalence preserves capability filtering and explicit user authority overrides',
+              restricted_mapped['specialty_authorities'] == ['frontend-ux', 'ui-design']
+              and overridden_mapped['specialty_authorities'] == ['backend-systems'])
         _patched_defaults = copy.deepcopy(_defaults())
         _patched_defaults['agent_profiles']['hydrogen']['escalate_to'] = {'project-coding': None, 'default': 'carbon'}
         with patch(__name__ + '._defaults', return_value=_patched_defaults):
@@ -7546,8 +8267,8 @@ def run_self_tests():
               and updated_prop['label'] == updated_prop['spec']['label'] == 'Data / ETL'
               and load_taxonomy_proposals()['proposals'] == [updated_prop])
         check('proposal file and lock are private',
-              os.stat(prop_path).st_mode & 0o777 == 0o600
-              and os.stat(prop_path + '.lock').st_mode & 0o777 == 0o600)
+              IS_WINDOWS or (os.stat(prop_path).st_mode & 0o777 == 0o600
+                             and os.stat(prop_path + '.lock').st_mode & 0o777 == 0o600))
 
         def proposal_rejected(action):
             try:
@@ -7802,6 +8523,32 @@ def run_self_tests():
                   b'{broken-json' in quarantined_bytes and not os.path.exists(legacy_override_path)
                   and syntax_recovered['role_overrides'] == _default_policy(_defaults())['role_overrides'])
 
+        collision_path = os.path.join(td, 'collision-routing.json')
+        with patch('time.time_ns', return_value=123456789):
+            for i in range(3):
+                with open(collision_path, 'wb') as stream:
+                    stream.write(f'corrupt-{i}'.encode('ascii'))
+                _quarantine_routing(collision_path)
+        collision_bytes = []
+        for suffix in ('', '-1', '-2'):
+            with open(collision_path + '.corrupt-123456789' + suffix, 'rb') as stream:
+                collision_bytes.append(stream.read())
+        check('Windows low-resolution time_ns quarantine collisions retain every original backup',
+              collision_bytes == [b'corrupt-0', b'corrupt-1', b'corrupt-2']
+              and not os.path.lexists(collision_path))
+        if not IS_WINDOWS:
+            link_base = collision_path + '.corrupt-987654321'
+            os.symlink(os.path.join(td, 'missing-quarantine-target'), link_base)
+            with open(collision_path, 'wb') as stream:
+                stream.write(b'after-dangling-link')
+            with patch('time.time_ns', return_value=987654321):
+                _quarantine_routing(collision_path)
+            with open(link_base + '-1', 'rb') as stream:
+                preserved = stream.read()
+            check('quarantine suffix probing respects dangling symlinks with lexists',
+                  os.path.islink(link_base) and preserved == b'after-dangling-link')
+            os.unlink(link_base)
+
         invalid_text = [chr(cp) for cp in (*range(32), *range(127, 160), 0xd800, 0xdfff)]
         check('text validator rejects every C0/DEL/C1 character and lone surrogate',
               all(not _text('bad' + value, 64) for value in invalid_text)
@@ -8039,7 +8786,7 @@ def run_self_tests():
 
         saved = save_policy({'mode': 'auto', 'role_overrides': {'scout': {'pin': 'k3:high'}}}, now=now, reg_mod=reg)
         check('nested policy merge preserves defaults and stamps changed pin', saved['mode'] == 'auto' and saved['role_overrides']['scout']['pin_set_at'] == now and saved['role_overrides']['review'] == base['role_overrides']['review'] and saved == load_policy(reg))
-        check('atomic policy save uses private file, lockfile and parent permissions', os.stat(path).st_mode & 0o777 == 0o600 and os.stat(path + '.lock').st_mode & 0o777 == 0o600 and os.stat(os.path.dirname(path)).st_mode & 0o777 == 0o700 and set(os.listdir(os.path.dirname(path))) == {'routing.json', 'routing.json.lock'})
+        check('atomic policy save uses private file, lockfile and parent permissions', (IS_WINDOWS or (os.stat(path).st_mode & 0o777 == 0o600 and os.stat(path + '.lock').st_mode & 0o777 == 0o600 and os.stat(os.path.dirname(path)).st_mode & 0o777 == 0o700)) and set(os.listdir(os.path.dirname(path))) == {'routing.json', 'routing.json.lock'})
         # Stale persisted references after registry churn must still load and be repairable via save_policy.
         with open(path, 'w', encoding='utf-8') as stream:
             json.dump(_merge(base, {'role_overrides': {'scout': {'pin': 'retired:high'}}, 'auto_trial': {'exclude_agents': ['retired', 'grok']}, 'deny_agents': ['retired', 'haiku']}), stream)
@@ -9088,13 +9835,14 @@ def run_self_tests():
                       for a in lad['agents']))
             raw_l2 = evaluate_routing(l_budget, reg, policy=l_base_pol, complexity_tier='L2', now=now)
             raw_l2_pairs = {c['pair_id']: c for c in raw_l2['roles']['project-coding']['candidates']}
-            check('ladder: cell reliability uses the standard class budget with separate run and rating counts',
+            check('ladder: conservative p_safe reliability uses the standard class budget with separate run and rating counts',
                   bool(lad['grid']['L2']['project-coding']['reliability'])
                   and all(row['reliability_score'] == round(
                               100.0 * (1.0 - _survival(
                                   raw_l2_pairs[row['pair_id']]['duration_model'],
                                   raw_l2_pairs[row['pair_id']]['recommended_timeout_s']))
                               * raw_l2_pairs[row['pair_id']].get('p_lower', raw_l2_pairs[row['pair_id']]['p_clean']), 1)
+                          and raw_l2_pairs[row['pair_id']]['p_safe'] < raw_l2_pairs[row['pair_id']]['p_rank']
                           and row['local_run_count'] == raw_l2_pairs[row['pair_id']]['local_run_count']
                           and row['local_rated_count'] == raw_l2_pairs[row['pair_id']]['local_rated_count']
                           for row in lad['grid']['L2']['project-coding']['reliability']))
@@ -9123,7 +9871,9 @@ def run_self_tests():
                   and l2_cell['ordered_pair_ids'] == [c['pair_id'] for c in l2_decision['ordered_candidates']]
                   == [c['pair_id'] for c in cli_plan['decision']['ordered_candidates']]
                   and [c['decision_rank'] for c in l2_cell['candidates']]
-                  == sorted(c['decision_rank'] for c in l2_cell['candidates']))
+                  == sorted(c['decision_rank'] for c in l2_cell['candidates'])
+                  and all(c['near_tie'] == live['near_tie']
+                          for c, live in zip(l2_cell['candidates'], l2_decision['ordered_candidates'])))
             check('ladder: excluded pairs carry decide() reasons and never appear as ranked candidates',
                   all({pid: row['reason'] for row in cell['excluded'] for pid in row['pair_ids']}
                       == live['excluded_reasons']
@@ -9231,7 +9981,6 @@ def run_self_tests():
                                   for k in five)
                           and abs(sum(vd[k] for k in six + ('burn_credit',)) - vd['net_ec']) <= 0.00001
                           and abs(vd['net_rank_ec'] - (vd['net_ec'] + vd['trial_credit'])) <= 0.00001
-                          and c['near_tie'] == (c['rank'] > 1 and abs(c['delta_to_winner']) <= 0.03)
                           for cell in multi_cells for c in cell['candidates'][1:]
                           for vd in [c['vs_winner_delta']]))
 

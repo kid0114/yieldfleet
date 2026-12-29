@@ -29,6 +29,12 @@
     "test-suite": {"label": "Unit & Regression Test Suite", "requires": ["write"]},
     "reverify": {"label": "Round-2 Targeted Re-Verify", "requires": ["readonly_verified"]}
   },
+  "specialty_identity_equivalences": {
+    "google-ai-ultra/gemini-4-hydrogen": "gemini-4-hydrogen",
+    "google-ai-ultra/gemini-4-neon": "gemini-4-neon",
+    "google-ai-ultra/gemini-4-carbon": "gemini-4-carbon",
+    "google-ai-ultra/gemini-4-helium": "gemini-4-helium"
+  },
   "specialty_policy": {"selection": "prefer_authority", "fallback": "general"},
   "auto_trial": {
     "enabled": false,

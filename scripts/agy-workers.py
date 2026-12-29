@@ -17,6 +17,7 @@ Usage:
 import argparse
 import json
 import math
+import fleet_compat
 import os
 import shutil
 import sys
@@ -25,20 +26,14 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 DEFAULT_STATUS_DIR = os.path.expanduser(os.environ.get('AGENT_DELEGATE_STATUS_DIR') or '~/.cache/agy-workers')
-DEFAULT_LIVE_LOG = os.path.expanduser(os.environ.get('AGENT_DELEGATE_LIVE_LOG') or '/tmp/agy-live-workers.log')
+DEFAULT_LIVE_LOG = os.path.expanduser(os.environ.get('AGENT_DELEGATE_LIVE_LOG') or (
+    os.path.join(tempfile.gettempdir(), 'agy-live-workers.log') if os.name == 'nt' else '/tmp/agy-live-workers.log'))
 
 
 def _pid_alive(pid: Any) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
-        return False
     try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except (OSError, OverflowError):
+        return fleet_compat.pid_alive(pid)
+    except OverflowError:
         return False
 
 
@@ -60,12 +55,16 @@ def _short_model(model: str) -> str:
 def _short_ws(ws: str) -> str:
     if not ws:
         return "-"
-    home = os.path.expanduser("~").rstrip("/")
-    if ws == home:
+    ws = ws.rstrip("/\\")
+    home = os.path.expanduser("~").rstrip("/\\")
+    cmp_ws, cmp_home = (ws.lower(), home.lower()) if os.name == "nt" else (ws, home)
+    if cmp_ws == cmp_home:
         return "~"
-    if ws.startswith(home + "/"):
-        ws = "~/" + ws[len(home) + 1 :]
-    parts = ws.rstrip("/").split("/")
+    if cmp_ws.startswith(cmp_home + "/") or cmp_ws.startswith(cmp_home + "\\"):
+        ws = "~/" + ws[len(home) + 1 :].replace("\\", "/")
+    elif os.name == "nt":
+        ws = ws.replace("\\", "/")
+    parts = ws.split("/")
     if len(parts) <= 2:
         return ws
     return "/".join(parts[-2:])

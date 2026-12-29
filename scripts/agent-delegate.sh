@@ -71,8 +71,27 @@
 #                 124=timeout, 127=binary missing, 130/143=cancelled (SIGINT/SIGTERM).
 set -uo pipefail
 
-PYTHON_BIN="${AGY_FLEET_PYTHON:-$(command -v python3 || echo /usr/bin/python3)}"
+IS_MSYS=0
+case "${OSTYPE:-}" in msys*|cygwin*|win32*) IS_MSYS=1;; esac
+if [[ $IS_MSYS -eq 1 ]]; then
+  export PYTHONUTF8=1
+fi
+PYTHON_BIN="${AGY_FLEET_PYTHON:-$(command -v python3 || command -v python || echo /usr/bin/python3)}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OWNER_PID="$$"
+if [[ $IS_MSYS -eq 1 ]]; then
+  _win_pid=""
+  if [[ -r "/proc/$$/winpid" ]]; then
+    IFS= read -r _win_pid < "/proc/$$/winpid" || true
+  fi
+  if [[ -z "$_win_pid" ]]; then
+    # Direct simple command (no || true compound list) avoids an extra subshell whose transient PID would be returned.
+    _win_pid="$("$PYTHON_BIN" -c 'import os; print(os.getppid())' 2>/dev/null)" || _win_pid=""
+  fi
+  _win_pid="${_win_pid//$'\r'/}"
+  [[ "$_win_pid" =~ ^[0-9]+$ ]] && OWNER_PID="$_win_pid"
+  unset _win_pid
+fi
 
 # Print the leading comment block (everything between the shebang and the first non-comment line).
 usage() { sed -n '2,/^[^#]/{/^#/p;}' "$0" | sed 's/^# \{0,1\}//'; }
@@ -404,6 +423,7 @@ fi
 CHILD_DELEGATE_DEPTH=$((DEPTH + 1))
 
 CANON_DIR="$("$PYTHON_BIN" -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$DIR")"
+CANON_DIR="${CANON_DIR%$'\r'}"
 
 GPT_PRIMARY="${AGENT_DELEGATE_GPT_PRIMARY:-pi}"
 if [[ "$GPT_PRIMARY" != "pi" && "$GPT_PRIMARY" != "omp" ]]; then
@@ -435,7 +455,7 @@ cleanup() {
     rm -f "$WRITER_MARKER" 2>/dev/null || true
   fi
   if [[ -n "$GIT_SNAP_FILE" && -f "$GIT_SNAP_FILE" && -f "$HYGIENE_PY" ]]; then
-    if "$PYTHON_BIN" "$HYGIENE_PY" has-other-writers --repo "$CANON_DIR" --self-pid "$$" 2>/dev/null; then
+    if "$PYTHON_BIN" "$HYGIENE_PY" has-other-writers --repo "$CANON_DIR" --self-pid "$OWNER_PID" 2>/dev/null; then
       "$PYTHON_BIN" "$HYGIENE_PY" reconcile --repo "$CANON_DIR" --before "$GIT_SNAP_FILE" --report-only || true
     else
       "$PYTHON_BIN" "$HYGIENE_PY" reconcile --repo "$CANON_DIR" --before "$GIT_SNAP_FILE" || true
@@ -458,8 +478,8 @@ cleanup() {
 trap cleanup EXIT
 
 meta_read() {
-  local meta_file="$1" key="$2"
-  "$PYTHON_BIN" - "$meta_file" "$key" <<'PY'
+  local meta_file="$1" key="$2" _val=""
+  _val="$("$PYTHON_BIN" - "$meta_file" "$key" <<'PY'
 import json, sys
 try:
     data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
@@ -468,6 +488,8 @@ try:
 except Exception:
     print("")
 PY
+)"
+  printf '%s' "${_val%$'\r'}"
 }
 
 meta_write() {
@@ -519,34 +541,51 @@ if [[ -n "$STATE_DIR" ]]; then
   fi
   mkdir -p "$STATE_DIR"
   STATE_DIR="$("$PYTHON_BIN" -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$STATE_DIR")"
+  STATE_DIR="${STATE_DIR%$'\r'}"
   STATE_LOCK="$STATE_DIR/.lock"
   # Serialize both stale-owner recovery and acquisition: a second contender must
   # never remove a lock that the first contender just acquired.
-  if ! "$PYTHON_BIN" - "$STATE_LOCK" "$$" <<'PY'
-import fcntl, os, sys
-lock, owner = sys.argv[1], sys.argv[2]
+  if ! "$PYTHON_BIN" - "$STATE_LOCK" "$OWNER_PID" "$SCRIPT_DIR" <<'PY'
+import os, sys
+lock, owner, script_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+if script_dir and script_dir not in sys.path:
+    sys.path.insert(0, script_dir)
+import fleet_compat
+fcntl = fleet_compat.fcntl
 with open(lock + '.guard', 'a') as guard:
     fcntl.flock(guard, fcntl.LOCK_EX)
-    if os.path.lexists(lock):
-        if os.path.islink(lock):
-            sys.exit(73)
-        try:
-            with open(os.path.join(lock, 'pid')) as stream:
-                pid = int(stream.read().strip())
-            if pid <= 1:
+    try:
+        if os.path.lexists(lock):
+            if os.path.islink(lock):
                 sys.exit(73)
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            # Only ESRCH proves the owner dead; EPERM/unknown owners fail closed.
-            os.unlink(os.path.join(lock, 'pid'))
-            os.rmdir(lock)
-        except (OSError, ValueError, OverflowError):
-            sys.exit(73)
-        else:
-            sys.exit(73)
-    os.mkdir(lock)
-    with open(os.path.join(lock, 'pid'), 'w') as stream:
-        stream.write(owner + '\n')
+            try:
+                with open(os.path.join(lock, 'pid')) as stream:
+                    pid = int(stream.read().strip())
+                if pid <= 1:
+                    sys.exit(73)
+                if fleet_compat.IS_WINDOWS:
+                    alive = fleet_compat.pid_alive(pid)
+                    if alive:
+                        sys.exit(73)
+                else:
+                    os.kill(pid, 0)
+            except ProcessLookupError:
+                # Only ESRCH proves the owner dead; EPERM/unknown owners fail closed.
+                os.unlink(os.path.join(lock, 'pid'))
+                os.rmdir(lock)
+            except (OSError, ValueError, OverflowError):
+                sys.exit(73)
+            else:
+                if fleet_compat.IS_WINDOWS:
+                    os.unlink(os.path.join(lock, 'pid'))
+                    os.rmdir(lock)
+                else:
+                    sys.exit(73)
+        os.mkdir(lock)
+        with open(os.path.join(lock, 'pid'), 'w') as stream:
+            stream.write(owner + '\n')
+    finally:
+        fcntl.flock(guard, fcntl.LOCK_UN)
 PY
   then
     echo "agent-delegate: STATE_DIR is locked by another active invocation: $STATE_DIR" >&2
@@ -581,6 +620,7 @@ if [[ -n "$PINNED_BACKEND" && ( "$PINNED_BACKEND" == "pi" || "$PINNED_BACKEND" =
   EFF_GPT_PRIMARY="$PINNED_BACKEND"
 elif [[ -f "$GATE_PY" ]]; then
   EFF_GPT_PRIMARY="$("$PYTHON_BIN" "$GATE_PY" --resolve-gpt --conv-id="${ANTIGRAVITY_CONVERSATION_ID:-}" 2>/dev/null || echo "$GPT_PRIMARY")"
+  EFF_GPT_PRIMARY="${EFF_GPT_PRIMARY%$'\r'}"
 fi
 
 # Universal dynamic-timeout policy. Variables (all set together by resolve_timeout_vars):
@@ -713,6 +753,7 @@ RES_OUT=""
 if ! RES_OUT="$("$PYTHON_BIN" "$REG_PY" "${RES_ARGS[@]}")"; then
   exit 2
 fi
+RES_OUT="${RES_OUT//$'\r'/}"
 eval "$RES_OUT"
 
 AGENT_ID="$REG_AGENT_ID"
@@ -799,6 +840,7 @@ if [[ $cx_rc -ne 0 ]]; then
   echo "agent-delegate: complexity resolution failed (exit $cx_rc)" >&2
   exit 2
 fi
+[[ $IS_MSYS -eq 1 ]] && cx_out="${cx_out%$'\r'}"
 if [[ -z "$cx_out" || "$cx_out" == *$'\n'* || "$cx_out" == *$'\r'* ]]; then
   echo "agent-delegate: malformed complexity resolver output" >&2
   exit 2
@@ -851,13 +893,14 @@ settle_delegate_reservations() {
   DELEGATE_OWNED_RESERVATION_ID=""
 }
 if [[ -z "${AGY_POOL_RESERVATION_ID:-}" && -z "${AGY_RUN_ID:-}" && -f "$SCRIPT_DIR/agent-runtime.py" ]]; then
-  _ADMIT_ARGS=(admit-pin --agent "$AGENT_ID" --owner-pid "$$" --timeout "$TMO")
+  _ADMIT_ARGS=(admit-pin --agent "$AGENT_ID" --owner-pid "$OWNER_PID" --timeout "$TMO")
   [[ -n "${ROLE:-}" ]] && _ADMIT_ARGS+=(--role "$ROLE")
   [[ $IS_RESUME -eq 1 ]] && _ADMIT_ARGS+=(--is-resume)
   [[ "${QUIET:-0}" -eq 1 ]] && _ADMIT_ARGS+=(--quiet)
   [[ "${JSON_OUTPUT:-0}" -eq 1 ]] && _ADMIT_ARGS+=(--json)
   _ADMIT_JSON="$("$PYTHON_BIN" "$SCRIPT_DIR/agent-runtime.py" "${_ADMIT_ARGS[@]}")" || exit "$?"
   DELEGATE_OWNED_RESERVATION_ID="$(printf '%s' "$_ADMIT_JSON" | "$PYTHON_BIN" -c 'import json,sys; print(json.load(sys.stdin).get("reservation_id",""))' 2>/dev/null || true)"
+  DELEGATE_OWNED_RESERVATION_ID="${DELEGATE_OWNED_RESERVATION_ID%$'\r'}"
   if [[ -n "$DELEGATE_OWNED_RESERVATION_ID" ]]; then
     export AGY_POOL_RESERVATION_ID="$DELEGATE_OWNED_RESERVATION_ID"
   fi
@@ -917,6 +960,7 @@ start_budget_run() {
     PRESET_RUN_ID=""
   else
     RUN_ID="$("$PYTHON_BIN" -c 'import time,secrets; print("r_%d_%s" % (time.time(), secrets.token_hex(6)))')"
+    RUN_ID="${RUN_ID%$'\r'}"
   fi
   if [[ -z "$TASK_ID" ]]; then
     TASK_ID="${STATE_DIR##*/}"
@@ -942,7 +986,7 @@ start_budget_run() {
     return 0
   fi
 
-  local bs_args=(record-start --run-id "$RUN_ID" --task-id="$TASK_ID" --task-id-source="$TASK_ID_SOURCE" --pid "$$"
+  local bs_args=(record-start --run-id "$RUN_ID" --task-id="$TASK_ID" --task-id-source="$TASK_ID_SOURCE" --pid "$OWNER_PID"
     --agent "$AGENT_ID" --pool "$POOL" --adapter "$ADAPTER" --model="${MODEL:-}" --billing-mode="$BILLING_MODE"
     --thinking="${THINKING:-}" --preset="${PRESET:-}" --mode "$MODE" --role "$ROLE"
     --session-mode "$SESSION_MODE" --session-key="$STATE_DIR"
@@ -1011,6 +1055,7 @@ run_streamed() {
   if [[ -f "$GATE_PY" ]]; then
     local ci
     ci="$("$PYTHON_BIN" "$GATE_PY" --check-interval 2>/dev/null || true)"
+    ci="${ci%$'\r'}"
     if [[ -n "$ci" && "$ci" =~ ^[0-9]+$ && "$ci" -gt 0 ]]; then
       hb="$ci"
       (( hb > 30 )) && hb=30
@@ -1360,6 +1405,7 @@ run_adapter_once() {
           LAST_SID="$SAVED_SID"
         else
           LAST_SID="$("$PYTHON_BIN" -c 'import uuid; print(uuid.uuid4())')"
+          LAST_SID="${LAST_SID%$'\r'}"
         fi
         args+=(--session-id "$LAST_SID")
       else
@@ -1603,10 +1649,28 @@ fi
 # Snapshot pre-run untracked git files for --write runs (universal across all workers)
 if [[ $WRITE -eq 1 && -f "$HYGIENE_PY" ]]; then
   RK_LINE="$("$PYTHON_BIN" "$HYGIENE_PY" repo-key --repo "$CANON_DIR" 2>/dev/null || true)"
+  RK_LINE="${RK_LINE%$'\r'}"
   if [[ -n "$RK_LINE" ]]; then
     REPO_KEY="${RK_LINE%% *}"
-    WRITER_MARKER="/tmp/agy-writer-${REPO_KEY}-$$"
+    _marker_dir="${AGY_WRITER_MARKERS_DIR:-/tmp}"
+    if [[ $IS_MSYS -eq 1 ]]; then
+      _win_mdir="$("$PYTHON_BIN" -c 'import os,tempfile; d=os.environ.get("AGY_WRITER_MARKERS_DIR") or os.path.join(tempfile.gettempdir(),"agy-writer-markers"); os.makedirs(d,exist_ok=True); print(d)' 2>/dev/null || true)"
+      _win_mdir="${_win_mdir%$'\r'}"
+      if [[ -n "$_win_mdir" ]]; then
+        export AGY_WRITER_MARKERS_DIR="$_win_mdir"
+        if command -v cygpath >/dev/null 2>&1; then
+          _marker_dir="$(cygpath -u "$_win_mdir")"
+        else
+          _marker_dir="$_win_mdir"
+        fi
+      fi
+      unset _win_mdir
+    elif [[ -n "${AGY_WRITER_MARKERS_DIR:-}" ]]; then
+      mkdir -p "$_marker_dir" 2>/dev/null || true
+    fi
+    WRITER_MARKER="${_marker_dir}/agy-writer-${REPO_KEY}-${OWNER_PID}"
     : >"$WRITER_MARKER" 2>/dev/null || WRITER_MARKER=""
+    unset _marker_dir
     GIT_SNAP_FILE="$(mktemp "${TMPDIR:-/tmp}/agent-delegate-snap.XXXXXX")"
     CLEANUP_FILES+=("$GIT_SNAP_FILE")
     "$PYTHON_BIN" "$HYGIENE_PY" snapshot --repo "$CANON_DIR" --out "$GIT_SNAP_FILE" 2>/dev/null || true
@@ -1734,6 +1798,8 @@ resolve_auto_workflow_env() {
     wf_out="$("$PYTHON_BIN" "$BUDGET_PY" "${wf_args[@]}" 2>/dev/null)" || return 0
   fi
   # Parse strictly single-line 8-field TSV-v2 with zero eval and no empty-field collapse.
+  # On MSYS/Windows Python emits CRLF; strip only one trailing CR while still rejecting embedded CRs.
+  [[ ${IS_MSYS:-0} -eq 1 ]] && wf_out="${wf_out%$'\r'}"
   local wf_invalid_rc=0
   [[ $wf_required -eq 1 ]] && wf_invalid_rc=2
   [[ -n "$wf_out" && "$wf_out" != *$'\n'* && "$wf_out" != *$'\r'* ]] || return "$wf_invalid_rc"
@@ -1928,6 +1994,7 @@ print("FB_REASON=" + shlex.quote(str(d.get("reason") or "")))
     write_delegate_result "75" "$FAILED_OVER"
     exit 75
   fi
+  FB_RES_OUT="${FB_RES_OUT//$'\r'/}"
   eval "$FB_RES_OUT"
   # P0.3/P1c: validate fallback BEFORE committing its identity; on refusal the
   # delegate result must still carry the original agent/pool/run.
@@ -1957,7 +2024,7 @@ print("FB_REASON=" + shlex.quote(str(d.get("reason") or "")))
     DELEGATE_OWNED_RESERVATION_ID=""
   fi
   if [[ -f "$SCRIPT_DIR/agent-runtime.py" ]]; then
-    _FB_ADMIT_ARGS=(admit-pin --agent "$REG_AGENT_ID" --owner-pid "$$" --timeout "${REG_TIMEOUT:-$TMO}" --quiet)
+    _FB_ADMIT_ARGS=(admit-pin --agent "$REG_AGENT_ID" --owner-pid "$OWNER_PID" --timeout "${REG_TIMEOUT:-$TMO}" --quiet)
     [[ -n "${ROLE:-}" ]] && _FB_ADMIT_ARGS+=(--role "$ROLE")
     _FB_ADMIT_JSON="$("$PYTHON_BIN" "$SCRIPT_DIR/agent-runtime.py" "${_FB_ADMIT_ARGS[@]}")" || {
       [[ -s "$ERR_BUF" ]] && cat "$ERR_BUF" >&2
@@ -1969,6 +2036,7 @@ print("FB_REASON=" + shlex.quote(str(d.get("reason") or "")))
       exit 75
     }
     DELEGATE_FAILOVER_RESERVATION_ID="$(printf '%s' "$_FB_ADMIT_JSON" | "$PYTHON_BIN" -c 'import json,sys; print(json.load(sys.stdin).get("reservation_id",""))' 2>/dev/null || true)"
+    DELEGATE_FAILOVER_RESERVATION_ID="${DELEGATE_FAILOVER_RESERVATION_ID%$'\r'}"
     unset _FB_ADMIT_ARGS _FB_ADMIT_JSON
   fi
   SAVED_SID=""; SAVED_SFILE=""; LAST_SID=""; LAST_SFILE=""; ACTIVE_SID_TMP=""; ACTIVE_SESS_SUB=""; ACTIVE_BEFORE_SFILES=""

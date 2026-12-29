@@ -8,6 +8,7 @@ roots replaces (never supplements) the default roots, including in offline tests
 import argparse
 import datetime
 import gzip
+import fleet_compat
 import hashlib
 import importlib.util
 import json
@@ -321,8 +322,9 @@ def _walk(root, source):
 
 def _read_cache(path):
     try:
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK),
-                       encoding='utf-8') as stream:
+        fd = (fleet_compat.open_regular_nofollow(path, nonblock=True) if fleet_compat.IS_WINDOWS else
+              os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK))
+        with os.fdopen(fd, encoding='utf-8') as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 return {}
             cache = json.load(stream)
@@ -363,7 +365,8 @@ def _write_cache(path, files):
     fd, tmp = tempfile.mkstemp(prefix='.cli-history.', suffix='.tmp', dir=parent)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-            os.fchmod(stream.fileno(), 0o600)
+            if not fleet_compat.IS_WINDOWS:
+                os.fchmod(stream.fileno(), 0o600)
             json.dump({'files': files}, stream, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
         os.replace(tmp, path)
     finally:
@@ -554,7 +557,8 @@ def scan_agy_main_conversations(agy_sessions_dir=_DEFAULT_AGY_SESSIONS, budget_m
     sessions = {}
     try:
         # Pin the directory and open only regular, non-symlink entries relative to it.
-        fd = os.open(agy_sessions_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fd = (agy_sessions_dir if fleet_compat.IS_WINDOWS else
+              os.open(agy_sessions_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW))
     except OSError:
         return {}
     try:
@@ -565,8 +569,10 @@ def scan_agy_main_conversations(agy_sessions_dir=_DEFAULT_AGY_SESSIONS, budget_m
                 try:
                     if not entry.is_file(follow_symlinks=False):
                         continue
-                    with os.fdopen(os.open(entry.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                                           dir_fd=fd), encoding='utf-8') as stream:
+                    leaf = (fleet_compat.open_in_dir_nofollow(
+                        agy_sessions_dir, (entry.name,), nonblock=True) if fleet_compat.IS_WINDOWS else
+                        os.open(entry.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd))
+                    with os.fdopen(leaf, encoding='utf-8') as stream:
                         st = os.fstat(stream.fileno())
                         if not stat.S_ISREG(st.st_mode):
                             continue
@@ -645,7 +651,8 @@ def scan_agy_main_conversations(agy_sessions_dir=_DEFAULT_AGY_SESSIONS, budget_m
     except OSError:
         pass
     finally:
-        os.close(fd)
+        if not fleet_compat.IS_WINDOWS:
+            os.close(fd)
     return {conv_id: record for conv_id, (_, record) in sessions.items()}
 
 
@@ -735,9 +742,9 @@ def _scan_agy_main_sessions(sessions_dir, *, skip_session_ids, cur, budget, pric
     files = {} if files is None else files
     combined = {}
     tz_id, price_fp = _timezone_id(), _price_fingerprint(prices)
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    flags = 0 if fleet_compat.IS_WINDOWS else os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
-        root_fd = os.open(brain, flags)
+        root_fd = brain if fleet_compat.IS_WINDOWS else os.open(brain, flags)
     except OSError:
         return []
     try:
@@ -748,13 +755,17 @@ def _scan_agy_main_sessions(sessions_dir, *, skip_session_ids, cur, budget, pric
                     continue
                 fd = None
                 try:
-                    fd = os.open(entry.name, flags, dir_fd=root_fd)
-                    for component in ('.system_generated', 'logs'):
-                        nxt = os.open(component, flags, dir_fd=fd)
-                        os.close(fd)
-                        fd = nxt
-                    leaf = os.open('transcript.jsonl', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                                   dir_fd=fd)
+                    if fleet_compat.IS_WINDOWS:
+                        leaf = fleet_compat.open_in_dir_nofollow(
+                            brain, (entry.name, '.system_generated', 'logs', 'transcript.jsonl'), nonblock=True)
+                    else:
+                        fd = os.open(entry.name, flags, dir_fd=root_fd)
+                        for component in ('.system_generated', 'logs'):
+                            nxt = os.open(component, flags, dir_fd=fd)
+                            os.close(fd)
+                            fd = nxt
+                        leaf = os.open('transcript.jsonl', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                       dir_fd=fd)
                     with os.fdopen(leaf, 'rb') as stream:
                         before = os.fstat(stream.fileno())
                         if not stat.S_ISREG(before.st_mode):
@@ -783,7 +794,8 @@ def _scan_agy_main_sessions(sessions_dir, *, skip_session_ids, cur, budget, pric
     except OSError:
         pass
     finally:
-        os.close(root_fd)
+        if not fleet_compat.IS_WINDOWS:
+            os.close(root_fd)
     return list(combined.values())
 
 
@@ -854,14 +866,17 @@ def scan_brain_main_session_summaries(brain_dir, *, skip_session_ids=(), cur=Non
         price_fp = _price_fingerprint(prices) if (priced_scan and isinstance(prices, dict)) else None
     except (TypeError, ValueError, RecursionError):
         price_fp = ('unhashable', id(prices))
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    dir_flags = 0 if fleet_compat.IS_WINDOWS else os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    leaf_flags = 0 if fleet_compat.IS_WINDOWS else os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        root_fd = os.open(brain, dir_flags)
+        root_fd = brain if fleet_compat.IS_WINDOWS else os.open(brain, dir_flags)
     except OSError:
         return {}
 
     def open_transcript_leaf(cid):
+        if fleet_compat.IS_WINDOWS:
+            return fleet_compat.open_in_dir_nofollow(
+                brain, (cid, '.system_generated', 'logs', 'transcript.jsonl'), nonblock=True)
         fd = os.open(cid, dir_flags, dir_fd=root_fd)
         try:
             for component in ('.system_generated', 'logs'):
@@ -1000,7 +1015,8 @@ def scan_brain_main_session_summaries(brain_dir, *, skip_session_ids=(), cur=Non
     except OSError:
         return summaries
     finally:
-        os.close(root_fd)
+        if not fleet_compat.IS_WINDOWS:
+            os.close(root_fd)
     return summaries
 
 
@@ -1442,7 +1458,7 @@ def run_self_tests():
     from unittest.mock import Mock, patch
 
     tests = []
-    with tempfile.TemporaryDirectory(dir=os.environ.get('AGY_SCRATCH') or '/tmp') as td, ExitStack() as stack:
+    with tempfile.TemporaryDirectory(dir=os.environ.get('AGY_SCRATCH') or tempfile.gettempdir()) as td, ExitStack() as stack:
         budget = _load_budget()
         bdir = os.path.join(td, 'budget')
         prices_path = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'defaults', 'prices.json')
@@ -1486,14 +1502,14 @@ def run_self_tests():
         tests.append(('provider aliases and model inference normalized', all(normalize_provider(a, m) == p for a, m, p in [('anthropic', '', 'claude'), ('openai', '', 'gpt'), ('kimi-coding', '', 'kimi'), ('xai', '', 'grok'), ('gemini', '', 'google'), ('gpt-omp', '', 'gpt'), ('', 'claude-opus-4', 'claude'), ('', 'openai-codex/gpt-6.1-sol', 'gpt'), ('Custom', '', 'custom')])))
         cache_path = os.path.join(bdir, 'cli-history-cache.json')
         cache_stat = os.stat(cache_path)
-        tests.append(('cache and parent are private 0600/0700', stat.S_IMODE(cache_stat.st_mode) == 0o600 and stat.S_IMODE(os.stat(bdir).st_mode) == 0o700))
+        tests.append(('cache and parent are private 0600/0700', fleet_compat.IS_WINDOWS or (stat.S_IMODE(cache_stat.st_mode) == 0o600 and stat.S_IMODE(os.stat(bdir).st_mode) == 0o700)))
         tests.append(('cache keyed by realpath with version and compact session buckets', set(_read_cache(cache_path)[os.path.realpath(cpath)]) == {'mtime_ns', 'size', 'parser_ver', 'session_id', 'buckets', 'price_fp', 'tz_id'}))
         with patch.dict(globals(), _parse_file=Mock(wraps=_parse_file)):
             parser = _parse_file
             cached = scan_history(budget, roots=roots, now=now)
             tests.append(('unchanged files never reparse or rewrite cache', parser.call_count == 0 and cached == buckets and os.stat(cache_path).st_mtime_ns == cache_stat.st_mtime_ns))
             st = os.stat(ppath)
-            os.utime(ppath, ns=(st.st_atime_ns, st.st_mtime_ns + 1))
+            os.utime(ppath, ns=(st.st_atime_ns, st.st_mtime_ns + 1000))
             scan_history(budget, roots=roots, now=now)
             tests.append(('mtime-only change reparses exactly one file', parser.call_count == 1))
             parser.reset_mock()
@@ -2710,26 +2726,27 @@ def run_self_tests():
                         _parse_agy_transcript=Mock(wraps=_parse_agy_transcript)):
             parity_scan()
             tests.append(('timezone fingerprint invalidates transcript cache', _parse_agy_transcript.call_count == 1))
-        original_tz = os.environ.get('TZ')
-        try:
-            with patch.dict(os.environ, TZ='UTC0'):
+        if hasattr(time, 'tzset'):
+            original_tz = os.environ.get('TZ')
+            try:
+                with patch.dict(os.environ, TZ='UTC0'):
+                    time.tzset()
+                    utc_parity = parity_scan()
+                    utc_fingerprint = _read_cache(cache_path)[parity_path]['tz_id']
+                with patch.dict(os.environ, TZ='XXX12'):
+                    time.tzset()
+                    west_parity = parity_scan()
+                    west_fingerprint = _read_cache(cache_path)[parity_path]['tz_id']
+                tests.append(('actual local timezone changes re-bucket cached timestamps',
+                              utc_fingerprint != west_fingerprint
+                              and {(b['date'], b['tokens']) for b in utc_parity}
+                                  != {(b['date'], b['tokens']) for b in west_parity}))
+            finally:
+                if original_tz is None:
+                    os.environ.pop('TZ', None)
+                else:
+                    os.environ['TZ'] = original_tz
                 time.tzset()
-                utc_parity = parity_scan()
-                utc_fingerprint = _read_cache(cache_path)[parity_path]['tz_id']
-            with patch.dict(os.environ, TZ='XXX12'):
-                time.tzset()
-                west_parity = parity_scan()
-                west_fingerprint = _read_cache(cache_path)[parity_path]['tz_id']
-            tests.append(('actual local timezone changes re-bucket cached timestamps',
-                          utc_fingerprint != west_fingerprint
-                          and {(b['date'], b['tokens']) for b in utc_parity}
-                              != {(b['date'], b['tokens']) for b in west_parity}))
-        finally:
-            if original_tz is None:
-                os.environ.pop('TZ', None)
-            else:
-                os.environ['TZ'] = original_tz
-            time.tzset()
         parity_scan()
         changed_prices = json.loads(json.dumps(prices))
         changed_prices['models']['agy/gemini-4-neon']['input'] += 1
@@ -2847,10 +2864,13 @@ def run_self_tests():
             os.symlink(target, link)
         fifo_path = os.path.join(security_brain, 'fifo', '.system_generated', 'logs', 'transcript.jsonl')
         os.makedirs(os.path.dirname(fifo_path))
-        os.mkfifo(fifo_path)
+        if fleet_compat.IS_WINDOWS:
+            os.mkdir(fifo_path)
+        else:
+            os.mkfifo(fifo_path)
         linked_brain = os.path.join(td, 'linked-brain')
         os.symlink(security_brain, linked_brain)
-        with patch('os.fchmod', side_effect=AssertionError('reader must not chmod')):
+        with patch('os.fchmod', side_effect=AssertionError('reader must not chmod'), create=True):
             secure = _scan_agy_main_sessions(security_sessions, skip_session_ids=set(),
                                              cur=now, budget=budget, prices=prices)
             no_links = _scan_agy_main_sessions(None, agy_brain_dir=linked_brain, skip_session_ids=set(),
@@ -2925,7 +2945,10 @@ def run_self_tests():
             json.dump({'files': {'sentinel': {'buckets': []}}}, stream)
         cache_link, cache_fifo = safe_cache + '.link', safe_cache + '.fifo'
         os.symlink(safe_cache, cache_link)
-        os.mkfifo(cache_fifo)
+        if fleet_compat.IS_WINDOWS:
+            os.mkdir(cache_fifo)
+        else:
+            os.mkfifo(cache_fifo)
         tests.append(('P1 cache reader accepts regular JSON but rejects symlinks, FIFOs and directories without blocking',
                       _read_cache(safe_cache) == {'sentinel': {'buckets': []}}
                       and _read_cache(cache_link) == {} and _read_cache(cache_fifo) == {}

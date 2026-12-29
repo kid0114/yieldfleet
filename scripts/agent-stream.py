@@ -30,6 +30,13 @@ import threading
 import time
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+import fleet_compat
+
+IS_WINDOWS = fleet_compat.IS_WINDOWS
+
 _QUOTA_ERROR_RE = re.compile(
     r"(?:status(?:\s*code)?\s*[:=]?\s*429|\bhttp\s*429\b|\b429\b[^\n]{0,80}(?:too many|rate|limit|quota)|"
     r"rate[_ -]?limit[_ -]?error|rate[_ -]?limit(?:ed|\s*(?:exceeded|reached|error|hit))|usage[_ -]?limit(?:\s*(?:exceeded|reached))?|"
@@ -371,7 +378,8 @@ def private_open(path, mode='w'):
     os.chmod(parent, 0o700)
     flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
     fd = os.open(path, flags, 0o600)
-    os.fchmod(fd, 0o600)
+    if not IS_WINDOWS:
+        os.fchmod(fd, 0o600)
     return os.fdopen(fd, mode)
 
 
@@ -404,7 +412,26 @@ def prune_runs(stream_path, now=None):
 
 def _open_agy_evidence(path):
     """Read a regular file through a pinned, symlink-free directory chain."""
-    parts = os.path.abspath(os.path.expanduser(path)).split(os.sep)
+    full = os.path.abspath(os.path.expanduser(path))
+    if IS_WINDOWS:
+        drive, tail = os.path.splitdrive(full)
+        cur_dir = drive + os.sep if drive else os.sep
+        rel_parts = [p for p in tail.split(os.sep) if p]
+        if not rel_parts:
+            raise ValueError('non-regular AGY evidence')
+        for part in rel_parts[:-1]:
+            cur_dir = os.path.join(cur_dir, part)
+            if stat.S_ISLNK(os.lstat(cur_dir).st_mode) or not os.path.isdir(cur_dir):
+                raise ValueError('non-regular AGY evidence')
+        leaf_fd = fleet_compat.open_regular_nofollow(full, os.O_RDONLY, nonblock=True)
+        try:
+            if not stat.S_ISREG(os.fstat(leaf_fd).st_mode):
+                raise ValueError('non-regular AGY evidence')
+            return os.fdopen(leaf_fd, 'rb')
+        except BaseException:
+            os.close(leaf_fd)
+            raise
+    parts = full.split(os.sep)
     flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0)
     fd = os.open(os.sep, flags)
     try:
@@ -906,9 +933,10 @@ class Telemetry:
         sid = self.expected_sid
         path = cursor.get('transcript_path')
         offset = cursor.get('offset')
+        norm_path = path.replace('\\', '/') if (IS_WINDOWS and isinstance(path, str)) else path
         if (cursor.get('session_id') != sid or not isinstance(path, str)
                 or not re.fullmatch(r'[A-Za-z0-9_-]+', sid)
-                or not path.endswith('/' + sid + '/.system_generated/logs/transcript.jsonl')
+                or not norm_path.endswith('/' + sid + '/.system_generated/logs/transcript.jsonl')
                 or not isinstance(offset, int) or isinstance(offset, bool) or offset < 0):
             return None
         steps = {}
@@ -2302,22 +2330,14 @@ class StreamParser:
 
 
 def _group_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+    return fleet_compat.process_group_alive(pgid)
 
 
 def terminate_process_group(pgid: int, proc: subprocess.Popen, grace_sec: float = 2.0) -> None:
     """Ensure the entire child process group (leader + descendants) is terminated."""
     if _group_alive(pgid):
         try:
-            os.killpg(pgid, signal.SIGTERM)
+            fleet_compat.kill_process_group(pgid, force=False)
         except OSError:
             pass
     deadline = time.monotonic() + grace_sec
@@ -2327,7 +2347,7 @@ def terminate_process_group(pgid: int, proc: subprocess.Popen, grace_sec: float 
         time.sleep(0.05)
     if _group_alive(pgid):
         try:
-            os.killpg(pgid, signal.SIGKILL)
+            fleet_compat.kill_process_group(pgid, force=True)
         except OSError:
             pass
     try:
@@ -2385,10 +2405,7 @@ def _prune_old_status_files(status_dir: str, max_age_sec: float = 6 * 3600.0) ->
                     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
                         continue
                     try:
-                        os.kill(pid, 0)
-                        alive = True
-                    except PermissionError:
-                        alive = True
+                        alive = fleet_compat.pid_alive(pid)
                     except (OSError, OverflowError):
                         pass
             if raw.get('state') != 'running' or (not native and not alive):
@@ -2503,20 +2520,16 @@ def run_streamed(
     terminal_status_written = [False]
     runner_pid = os.getpid()
     runner_script = os.path.realpath(os.path.abspath(__file__))
-    runner_lstart: Optional[str] = None
-    try:
-        _ps_lstart = subprocess.run(["ps", "-p", str(runner_pid), "-o", "lstart="],
-                                    capture_output=True, text=True, timeout=2)
-        if getattr(_ps_lstart, "returncode", 1) == 0 and (_ps_lstart.stdout or "").strip():
-            runner_lstart = " ".join(_ps_lstart.stdout.strip().split())
-    except Exception:
-        runner_lstart = None
+    runner_start_token = fleet_compat.process_identity(runner_pid)[1]
+    runner_lstart = (runner_start_token[3:]
+                     if runner_start_token and runner_start_token.startswith("ps:") else None)
     runner_started_at: Any = runner_lstart if runner_lstart else started_wall
     status_file = os.path.join(os.path.expanduser(status_dir), f"{runner_pid}.json") if status_dir else None
     if status_dir:
         _prune_old_status_files(os.path.expanduser(status_dir))
 
     child_pid_box: List[Optional[int]] = [None]
+    child_start_token_box: List[Optional[str]] = [None]
     parser_box: List[Optional[StreamParser]] = [None]
 
     def write_status(state: str, exit_code: Optional[int] = None, preview: str = "") -> None:
@@ -2533,7 +2546,11 @@ def run_streamed(
                 steps_copy[-1] = dict(steps_copy[-1], state="done" if state == "done" else "error")
             rec = {
                 "runner_pid": runner_pid,
-                "pid": child_pid_box[0],
+                "pid": runner_pid,
+                "process_start_token": runner_start_token,
+                "child_pid": child_pid_box[0],
+                "child_start_token": child_start_token_box[0],
+                "pgid": child_pid_box[0],
                 "killable": True,
                 "kind": "external",
                 "runner_script": runner_script,
@@ -2662,10 +2679,12 @@ def run_streamed(
     received_sig: List[int] = []
     reader_errors: List[str] = []
 
+    if IS_WINDOWS:
+        cmd = fleet_compat.resolve_windows_command(cmd)
     try:
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL, start_new_session=True,
+            stdin=subprocess.DEVNULL, **fleet_compat.process_group_popen_kwargs(),
         )
     except OSError as exc:
         disable_raw()
@@ -2680,6 +2699,11 @@ def run_streamed(
         return 127
     pgid = proc.pid
     child_pid_box[0] = pgid
+    win_job = fleet_compat.assign_process_to_job(proc) if IS_WINDOWS else None
+    try:
+        child_start_token_box[0] = fleet_compat.process_identity(proc.pid)[1]
+    except Exception:
+        child_start_token_box[0] = None
     ws_short = _shorten_path(workspace_label) if workspace_label else ""
     m_short = _short_model(model_label) or backend
     goal_s = f'  "{_clip(task_label, 52)}"' if task_label else ""
@@ -2688,19 +2712,23 @@ def run_streamed(
     announce_q.append((None, f"▸ {backend} · {m_short}{mode_s}{ws_s}{goal_s}\n"))
     announce_evt.set()
 
-    prev_term = signal.getsignal(signal.SIGTERM)
-    prev_int = signal.getsignal(signal.SIGINT)
+    has_term = hasattr(signal, 'SIGTERM')
+    has_int = hasattr(signal, 'SIGINT')
+    prev_term = signal.getsignal(signal.SIGTERM) if has_term else None
+    prev_int = signal.getsignal(signal.SIGINT) if has_int else None
 
     def _on_signal(signum, _frame):
         if not received_sig:
             received_sig.append(signum)
             try:
-                os.killpg(pgid, signal.SIGTERM)
+                fleet_compat.kill_process_group(pgid, force=False)
             except OSError:
                 pass
 
-    signal.signal(signal.SIGTERM, _on_signal)
-    signal.signal(signal.SIGINT, _on_signal)
+    if has_term:
+        signal.signal(signal.SIGTERM, _on_signal)
+    if has_int:
+        signal.signal(signal.SIGINT, _on_signal)
 
     def read_stdout() -> None:
         assert proc.stdout is not None
@@ -2872,16 +2900,30 @@ def run_streamed(
     finally:
         stop_hb.set()
         announce_evt.set()  # wake announcer for its final drain + exit
+        # On Windows terminate/close the Job Object so zero descendants survive on
+        # timeout, signal, or natural exit, then fall back to group termination.
+        if win_job is not None:
+            try:
+                fleet_compat.terminate_job(win_job)
+            except Exception:
+                pass
         # Always guarantee no orphaned descendants remain in the child process group
         if _group_alive(pgid):
             terminate_process_group(pgid, proc, grace_sec=2.0)
+        if IS_WINDOWS and proc.poll() is None:
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
         t_out.join(timeout=5.0)
         t_err.join(timeout=5.0)
         # Bounded: flush pending announcements (incl. trace records) before the
         # trace sink is closed, but never hang teardown on a stuck stderr pipe.
         t_ann.join(timeout=2.0)
-        signal.signal(signal.SIGTERM, prev_term)
-        signal.signal(signal.SIGINT, prev_int)
+        if has_term:
+            signal.signal(signal.SIGTERM, prev_term)
+        if has_int:
+            signal.signal(signal.SIGINT, prev_int)
 
     multi_obj = parser.finalize_multiline()
     if multi_obj is not None:
@@ -3070,7 +3112,7 @@ def run_self_tests(quick: bool = False, pattern: str = "") -> int:
                   and muse_guard.usage()['out'] == 2
                   and muse_guard.turns['muse:term:run']['model'] == 'muse-real'
                   and not muse_empty.turns))
-    with tempfile.TemporaryDirectory(dir=os.environ.get('AGY_SCRATCH') or '/tmp') as td:
+    with tempfile.TemporaryDirectory(dir=os.environ.get('AGY_SCRATCH') or (None if IS_WINDOWS else '/tmp')) as td:
         for idx, (name, frames, configured, expected) in enumerate(model_cases):
             payload = '\n'.join(json.dumps(frame) for frame in frames)
             summary_path = os.path.join(td, f'model-{idx}.summary.json')
@@ -3196,15 +3238,11 @@ def run_self_tests(quick: bool = False, pattern: str = "") -> int:
             gpid = int(open(grand_pid_file).read().strip()) if os.path.exists(grand_pid_file) else -1
             alive = False
             if gpid > 0:
-                try:
-                    os.kill(gpid, 0)
-                    alive = True
-                except ProcessLookupError:
-                    alive = False
+                alive = fleet_compat.pid_alive(gpid)
             tests.append(("timeout escalates SIGKILL to TERM-resistant descendant", rc_to == 142 and gpid > 0 and not alive))
 
         # 8. SIGTERM to agent-stream.py kills child process group before exiting
-        if _need("SIGTERM to runner terminates child process group before exit", slow=True):
+        if not IS_WINDOWS and _need("SIGTERM to runner terminates child process group before exit", slow=True):
             child_pid_file = os.path.join(td, "sigchild.pid")
             runner = subprocess.Popen(
                 [
@@ -3264,6 +3302,12 @@ def run_self_tests(quick: bool = False, pattern: str = "") -> int:
             and st_rec.get("model") == "claude-opus-5-5" and "foo.py" in live_txt
             and len(st_rec.get("steps") or []) == 1 and st_rec.get("result_preview") == "OK",
         ))
+        tests.append(("worker status JSON pairs the runner PID with its own process start token",
+                      st_rec.get("pid") == st_rec.get("runner_pid") == os.getpid()
+                      and st_rec.get("process_start_token") == fleet_compat.process_identity(os.getpid())[1]
+                      and bool(st_rec.get("process_start_token"))
+                      and st_rec.get("pgid") == st_rec.get("child_pid")
+                      and st_rec.get("child_pid") != st_rec.get("pid")))
 
         # 11. Decoupled display backend vs parser_kind (e.g., kimi routed via pi JSON)
         st_dir2 = os.path.join(td, "status2")
@@ -3302,6 +3346,32 @@ def run_self_tests(quick: bool = False, pattern: str = "") -> int:
     import io
     from unittest.mock import patch
     from contextlib import ExitStack
+    with tempfile.TemporaryDirectory(dir=os.environ.get('AGY_SCRATCH')) as win_td:
+        win_prompt = 'inspect this patch:\n+& | %PATH% ^ "quoted"\n' + 'x' * 9000
+        original_cmd = ['npm-tool', '--inspect', win_prompt]
+        native_cmd = [sys.executable, '-c', 'import json, sys; print(json.dumps(sys.argv[1:]))',
+                      '--inspect', win_prompt]
+        snapshots = []
+        with patch.dict(globals(), {'IS_WINDOWS': True}), \
+                patch.object(fleet_compat, 'resolve_windows_command', return_value=native_cmd) as resolve_cmd, \
+                patch.object(fleet_compat, 'process_identity', side_effect=lambda pid: (True, f'start:{pid}')), \
+                patch.dict(globals(), {'_atomic_write_json': lambda path, rec: snapshots.append(dict(rec))}):
+            win_rc = run_streamed('generic', original_cmd, os.path.join(win_td, 'out'),
+                                  os.path.join(win_td, 'err'), timeout=5, heartbeat_sec=0,
+                                  status_dir=os.path.join(win_td, 'status'))
+        with open(os.path.join(win_td, 'out'), encoding='utf-8') as stream:
+            win_args = json.load(stream)
+        tests.append(('Windows streamed spawn preserves the full native Node prefix and arbitrary prompt argv',
+                      win_rc == 0 and win_args == original_cmd[1:]
+                      and resolve_cmd.call_args.args == (original_cmd,)))
+        running_snapshots = [rec for rec in snapshots if rec['state'] == 'running']
+        tests.append(('live running snapshots pair runner and child PIDs with their respective start tokens',
+                      bool(running_snapshots) and all(
+                          rec['pid'] == rec['runner_pid'] == os.getpid()
+                          and rec['process_start_token'] == f"start:{rec['pid']}"
+                          and rec['child_pid'] == rec['pgid'] != rec['pid']
+                          and rec['child_start_token'] == f"start:{rec['child_pid']}"
+                          for rec in running_snapshots)))
     with patch.dict(os.environ, {'AGY_RUN_ID': 'r_env_attr', 'AGY_PARENT_CONV_ID': '',
                                 'ANTIGRAVITY_CONVERSATION_ID': 'conv-env-fallback',
                                 'AGY_WORKFLOW_ID': 'wf_attr_test'}, clear=False):
@@ -3310,7 +3380,7 @@ def run_self_tests(quick: bool = False, pattern: str = "") -> int:
     with patch.dict(os.environ, {'AGY_PARENT_CONV_ID': '  conv-explicit  ',
                                 'AGY_WORKFLOW_ID': 'w' * 160}, clear=False):
         explicit_parent = _status_attribution('')
-    with tempfile.TemporaryDirectory(dir=os.environ.get('AGY_SCRATCH') or '/tmp') as attr_td, \
+    with tempfile.TemporaryDirectory(dir=os.environ.get('AGY_SCRATCH') or (None if IS_WINDOWS else '/tmp')) as attr_td, \
             patch.dict(os.environ, {'AGY_RUN_ID': 'r_live_attr', 'AGY_PARENT_CONV_ID': 'conv-live-attr',
                                    'AGY_WORKFLOW_ID': 'wf_live_attr'}, clear=False):
         attr_status_dir = os.path.join(attr_td, 'status')
@@ -3509,7 +3579,7 @@ def run_self_tests(quick: bool = False, pattern: str = "") -> int:
         summary_path = os.path.join(td, 'summary.json')
         out_p, err_p = os.path.join(td, 'out'), os.path.join(td, 'err')
         payload = json.dumps({'type': 'message_end', 'message': pi_msg}) + '\nplain line\n'
-        rc = run_streamed('pi', [sys.executable, '-c', 'import sys; sys.stdout.write(' + repr(payload) + ')'],
+        rc = run_streamed('pi', [sys.executable, '-c', 'import sys; sys.stdout.buffer.write(' + repr(payload.encode('utf-8')) + ')'],
                           out_p, err_p, timeout=5, heartbeat_sec=0, run_id='r_test', stream_gz=gz,
                           trace_out=trace_path, summary_out=summary_path)
         with gzip.open(gz, 'rb') as f:
@@ -3517,7 +3587,7 @@ def run_self_tests(quick: bool = False, pattern: str = "") -> int:
         with open(summary_path) as f:
             summary = json.load(f)
         tests.append(('gzip retains every stdout byte with private file and directory modes',
-                      rc == 0 and retained == payload.encode() and os.stat(gz).st_mode & 0o777 == 0o600 and os.stat(os.path.dirname(gz)).st_mode & 0o777 == 0o700))
+                      rc == 0 and retained == payload.encode() and (IS_WINDOWS or (os.stat(gz).st_mode & 0o777 == 0o600 and os.stat(os.path.dirname(gz)).st_mode & 0o777 == 0o700))))
         tests.append(('final summary JSON carries single-turn context telemetry', summary['context'] == {
             'first_turn_tokens': 1000, 'peak_turn_tokens': 1000, 'last_turn_tokens': 1000, 'growth_tokens': 0,
             'compacted': False, 'compaction_source': None}))
@@ -3549,7 +3619,8 @@ def run_self_tests(quick: bool = False, pattern: str = "") -> int:
         summary_path = os.path.join(td, 'runs', 'r_safe', 'summary.json')
         final = {'type': 'message_end', 'message': dict(pi_msg, content=[{'type': 'text', 'text': 'COMPLETE_STDOUT'}])}
         payload = json.dumps(final) + '\n' + 'drain every stdout byte\n' * 8000 + json.dumps(final) + '\n'
-        command = [sys.executable, '-c', 'import sys; sys.stdout.write(' + repr(payload[:payload.index('\n') + 1]) + '); sys.stdout.write("drain every stdout byte\\n" * 8000); sys.stdout.write(' + repr(json.dumps(final) + '\n') + ')']
+        first_line = (json.dumps(final) + '\n').encode('utf-8')
+        command = [sys.executable, '-c', 'import sys;line=' + repr(first_line) + ';sys.stdout.buffer.write(line);sys.stdout.buffer.write(b"drain every stdout byte\\n"*8000);sys.stdout.buffer.write(line)']
         original_open, original_gzip, original_feed = private_open, gzip.GzipFile, StreamParser.feed_line
 
         class FaultSink:
@@ -3603,27 +3674,28 @@ def run_self_tests(quick: bool = False, pattern: str = "") -> int:
         victim = os.path.join(outside, 'r_victim')
         os.mkdir(victim)
         os.utime(victim, (0, 0))
-        linked = os.path.join(td, 'linked')
-        os.mkdir(linked)
-        os.symlink(outside, os.path.join(linked, 'runs'))
-        linked_path = os.path.join(linked, 'runs', 'r_victim', 'trace.jsonl')
-        try:
-            private_open(linked_path)
-            root_rejected = False
-        except OSError:
-            root_rejected = True
-        prune_runs(os.path.join(linked, 'runs', 'r_current', 'stream.gz'))
-        os.symlink(outside, os.path.join(td, 'runs', 'r_link'))
-        try:
-            private_open(os.path.join(td, 'runs', 'r_link', 'trace.jsonl'))
-            run_rejected = False
-        except OSError:
-            run_rejected = True
-        prune_runs(gz)
-        tests.append(('symlinked runs roots and run dirs are never opened/pruned',
-                      root_rejected and run_rejected and os.path.isdir(victim)
-                      and not os.path.exists(os.path.join(outside, 'trace.jsonl'))
-                      and not os.path.exists(os.path.join(victim, 'trace.jsonl'))))
+        if not IS_WINDOWS:
+            linked = os.path.join(td, 'linked')
+            os.mkdir(linked)
+            os.symlink(outside, os.path.join(linked, 'runs'))
+            linked_path = os.path.join(linked, 'runs', 'r_victim', 'trace.jsonl')
+            try:
+                private_open(linked_path)
+                root_rejected = False
+            except OSError:
+                root_rejected = True
+            prune_runs(os.path.join(linked, 'runs', 'r_current', 'stream.gz'))
+            os.symlink(outside, os.path.join(td, 'runs', 'r_link'))
+            try:
+                private_open(os.path.join(td, 'runs', 'r_link', 'trace.jsonl'))
+                run_rejected = False
+            except OSError:
+                run_rejected = True
+            prune_runs(gz)
+            tests.append(('symlinked runs roots and run dirs are never opened/pruned',
+                          root_rejected and run_rejected and os.path.isdir(victim)
+                          and not os.path.exists(os.path.join(outside, 'trace.jsonl'))
+                          and not os.path.exists(os.path.join(victim, 'trace.jsonl'))))
     base = 100.0
     dummy = StreamParser('generic', base, cap)
     for expected, active, text, last in (
@@ -3776,7 +3848,7 @@ def run_self_tests(quick: bool = False, pattern: str = "") -> int:
     ))
 
     # agy end-to-end: conversation_id survives with or without --sid-out.
-    with tempfile.TemporaryDirectory(dir=os.environ.get('AGY_SCRATCH') or '/tmp') as td:
+    with tempfile.TemporaryDirectory(dir=os.environ.get('AGY_SCRATCH') or (None if IS_WINDOWS else '/tmp')) as td:
         out_p = os.path.join(td, "agy.out")
         err_p = os.path.join(td, "agy.err")
         sid_p = os.path.join(td, "agy.sid")
@@ -3938,16 +4010,17 @@ def run_self_tests(quick: bool = False, pattern: str = "") -> int:
         _o2 = os.path.join(_td2, "o.txt")
         _e2 = os.path.join(_td2, "e.txt")
         _s2 = os.path.join(_td2, "s.json")
-        _rc_kill = run_streamed(
-            "claude",
-            [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"],
-            _o2, _e2, timeout=5, heartbeat_sec=0, summary_out=_s2,
-        )
-        _summ_kill = json.load(open(_s2)) if os.path.isfile(_s2) else {}
-        tests.append((
-            "SIGKILL child returns 137 (not 247) with killed exit_class",
-            _rc_kill == 137 and _summ_kill.get("exit_class") == "killed",
-        ))
+        if not IS_WINDOWS:
+            _rc_kill = run_streamed(
+                "claude",
+                [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"],
+                _o2, _e2, timeout=5, heartbeat_sec=0, summary_out=_s2,
+            )
+            _summ_kill = json.load(open(_s2)) if os.path.isfile(_s2) else {}
+            tests.append((
+                "SIGKILL child returns 137 (not 247) with killed exit_class",
+                _rc_kill == 137 and _summ_kill.get("exit_class") == "killed",
+            ))
 
     # Activity-aware dynamic timeout: live end-to-end runs ---------------------
     def _pi_delta_child(count: int, interval: float, final_text: Optional[str] = None) -> List[str]:
@@ -4635,11 +4708,12 @@ def run_self_tests(quick: bool = False, pattern: str = "") -> int:
         mismatched.feed(cumulative_result)
         tests.append(('Wave1 observed SID mismatch cannot claim full coverage or use transcript fallback',
                       mismatched.usage()['coverage'] == 'partial' and mismatched.usage()['out'] == 854))
-        os.rename(transcript_path, transcript_path + '.real')
-        os.symlink(transcript_path + '.real', transcript_path)
-        tests.append(('Wave1 transcript leaf symlink is rejected', recovered.usage()['coverage'] == 'partial'))
-        os.unlink(transcript_path)
-        os.rename(transcript_path + '.real', transcript_path)
+        if not IS_WINDOWS:
+            os.rename(transcript_path, transcript_path + '.real')
+            os.symlink(transcript_path + '.real', transcript_path)
+            tests.append(('Wave1 transcript leaf symlink is rejected', recovered.usage()['coverage'] == 'partial'))
+            os.unlink(transcript_path)
+            os.rename(transcript_path + '.real', transcript_path)
         for extra in (b'{"type":"PLANNER_RESPONSE"', b'{"type":"PLANNER_RESPONSE","step_index":99}\n',
                       b'{"type":"GENERIC","conversation_id":"foreign-session"}\n'):
             with open(transcript_path, 'wb') as stream:
@@ -4653,7 +4727,7 @@ def run_self_tests(quick: bool = False, pattern: str = "") -> int:
         proc = subprocess.run([sys.executable, os.path.abspath(__file__), '--backend', 'agy', '--agy-resume',
                                '--expected-sid', 'wave1-session', '--out', out, '--err', err,
                                '--summary-out', summary_path, '--trace-out', trace_path, '--stream-gz', raw_path,
-                               '--', sys.executable, '-c', 'import sys;sys.stdout.write(' + repr(raw) + ')'],
+                               '--', sys.executable, '-c', 'import sys;sys.stdout.buffer.write(' + repr(raw.encode('utf-8')) + ')'],
                               capture_output=True, timeout=15)
         with open(summary_path) as stream:
             saved = json.load(stream)

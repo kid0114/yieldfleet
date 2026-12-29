@@ -24,9 +24,13 @@ import shutil
 import subprocess
 import sys
 import time
+import unittest.mock
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+import fleet_compat  # noqa: E402
 
 DEFAULT_TIMEOUT_S = 8.0
 AGY_CACHE_PATH = os.path.join(
@@ -86,10 +90,17 @@ def _clean_env() -> Dict[str, str]:
 
 
 def _run(cmd: List[str], timeout_s: float, env: Optional[Dict[str, str]] = None) -> str:
-    """Run a read-only probe command; raise RuntimeError on any failure."""
+    """Run a read-only probe command; raise RuntimeError on any failure.
+
+    The command list goes through fleet_compat.resolve_windows_command so npm
+    `.cmd` shims (pi/omp/agy/grok...) launch under Win32 CreateProcess; the
+    resolver is a no-op on POSIX.
+    """
+    cmd = list(cmd)
+    resolved = fleet_compat.resolve_windows_command(cmd)
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout_s, env=env,
+            resolved, capture_output=True, text=True, timeout=timeout_s, env=env,
         )
     except FileNotFoundError as exc:
         raise RuntimeError(f"binary not found: {cmd[0]}") from exc
@@ -1156,11 +1167,160 @@ def _present_on(model: str, results: Dict[str, Dict[str, Any]],
     return False
 
 
+def _cached_budget_snapshot() -> Optional[Dict[str, Any]]:
+    budget_dir = os.environ.get("AGY_BUDGET_DIR")
+    if not budget_dir:
+        xdg = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+        budget_dir = os.path.join(xdg, "agent-budget")
+    path = os.path.join(os.path.expanduser(budget_dir), "snapshot.json")
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _member_cli_binary(spec: Dict[str, Any], routes: Dict[str, Any]) -> str:
+    route = str(spec.get("route") or "")
+    rcfg = routes.get(route) if isinstance(routes.get(route), dict) else {}
+    command = rcfg.get("command")
+    binary = (str(command[0]) if isinstance(command, list) and command
+              and isinstance(command[0], str) and command[0].strip() else "")
+    if not binary:
+        agent_cmd = spec.get("command")
+        if isinstance(agent_cmd, list) and agent_cmd and isinstance(agent_cmd[0], str):
+            binary = agent_cmd[0].strip()
+    if not binary and isinstance(spec.get("binary"), str):
+        binary = spec["binary"].strip()
+    return binary
+
+
+def scan_inactive_pools(
+    registry: Optional[Dict[str, Any]],
+    budget_snapshot: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Classify enabled-agent pools with no allowance or missing CLI binaries.
+
+    Purely read-only: never mutates registry or persists changes to agents.json.
+    """
+    agents = registry.get("agents") if isinstance(registry, dict) else None
+    if not isinstance(agents, dict):
+        return []
+    routes = registry.get("routes") if isinstance(registry.get("routes"), dict) else {}
+    snap_pools = budget_snapshot.get("pools") if isinstance(budget_snapshot, dict) else None
+    snap_pools = snap_pools if isinstance(snap_pools, dict) else {}
+    snap_errors = budget_snapshot.get("errors") if isinstance(budget_snapshot, dict) else None
+    snap_errors = snap_errors if isinstance(snap_errors, dict) else {}
+
+    grouped: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
+    for aid, spec in agents.items():
+        if not isinstance(spec, dict) or spec.get("enabled", True) is False:
+            continue
+        pool = str(spec.get("pool") or spec.get("route") or "").strip().lower()
+        if pool:
+            grouped.setdefault(pool, []).append((str(aid), spec))
+
+    inactive: List[Dict[str, Any]] = []
+    for pool in sorted(grouped):
+        members = grouped[pool]
+        ids = sorted(aid for aid, _ in members)
+        pool_rec = snap_pools.get(pool)
+        if not isinstance(pool_rec, dict):
+            pool_rec = next((rec for key, rec in snap_pools.items()
+                             if str(key).lower() == pool and isinstance(rec, dict)), {})
+        no_allowance = pool_rec.get("allowance_unavailable") is True or any(
+            str(key).lower() == pool and tag == "no_usage:no_allowance"
+            for key, tag in snap_errors.items()
+        )
+        if no_allowance:
+            inactive.append({
+                "pool": pool,
+                "reason": "no_subscription_allowance",
+                "agents": ids,
+                "detail": "Budget reports no subscription allowance for this pool.",
+            })
+            continue
+
+        binaries: List[str] = []
+        for _, spec in members:
+            binary = _member_cli_binary(spec, routes)
+            if not binary:
+                binaries = []
+                break
+            binaries.append(binary)
+        if binaries and all(shutil.which(binary) is None for binary in binaries):
+            missing = sorted(set(binaries))
+            inactive.append({
+                "pool": pool,
+                "reason": "cli_missing",
+                "agents": ids,
+                "detail": "CLI binary not found on PATH: " + ", ".join(missing),
+            })
+    return inactive
+
+
+def scan_disabled_pools(
+    registry: Optional[Dict[str, Any]],
+    budget_snapshot: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Find fully disabled pools whose CLI route is back on PATH and allowance is not blocked.
+
+    A pool counts as currently disabled when it has >=1 agents and every member has
+    enabled is False. Reactivated means every member's CLI binary exists on PATH and
+    budget_snapshot does not report allowance_unavailable/no_allowance (or the pool has
+    positive remaining quota). Purely read-only: never mutates registry or writes files.
+    """
+    agents = registry.get("agents") if isinstance(registry, dict) else None
+    if not isinstance(agents, dict):
+        return []
+    routes = registry.get("routes") if isinstance(registry.get("routes"), dict) else {}
+    snap_pools = budget_snapshot.get("pools") if isinstance(budget_snapshot, dict) else None
+    snap_pools = snap_pools if isinstance(snap_pools, dict) else {}
+    snap_errors = budget_snapshot.get("errors") if isinstance(budget_snapshot, dict) else None
+    snap_errors = snap_errors if isinstance(snap_errors, dict) else {}
+
+    grouped: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
+    for aid, spec in agents.items():
+        if not isinstance(spec, dict):
+            continue
+        pool = str(spec.get("pool") or spec.get("route") or "").strip().lower()
+        if pool:
+            grouped.setdefault(pool, []).append((str(aid), spec))
+
+    reactivated: List[Dict[str, Any]] = []
+    for pool in sorted(grouped):
+        members = grouped[pool]
+        if not members or any(spec.get("enabled", True) is not False for _, spec in members):
+            continue
+        binaries = [_member_cli_binary(spec, routes) for _, spec in members]
+        if not all(binaries) or not all(shutil.which(b) is not None for b in binaries):
+            continue
+        pool_rec = snap_pools.get(pool)
+        if not isinstance(pool_rec, dict):
+            pool_rec = next((rec for key, rec in snap_pools.items()
+                             if str(key).lower() == pool and isinstance(rec, dict)), {})
+        no_allowance = pool_rec.get("allowance_unavailable") is True or any(
+            str(key).lower() == pool and tag == "no_usage:no_allowance"
+            for key, tag in snap_errors.items()
+        )
+        if no_allowance:
+            continue
+        reactivated.append({
+            "pool": pool,
+            "reason": "reactivated",
+            "agents": sorted(aid for aid, _ in members),
+            "detail": "CLI route is on PATH and subscription allowance is not blocked.",
+        })
+    return reactivated
+
+
 def diff_probes(
     results: Dict[str, Dict[str, Any]],
     reg_mod=None,
     *,
     scanned_at: Optional[float] = None,
+    budget_snapshot: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Diff previously collected harness probe results against current agents.json."""
     rmod = reg_mod or _load_registry_mod()
@@ -1450,6 +1610,14 @@ def diff_probes(
         "new_models": new_models,
         "new_providers": new_providers,
         "thinking_mismatches": thinking_mismatches,
+        "inactive_pools": scan_inactive_pools(
+            registry,
+            budget_snapshot if budget_snapshot is not None else _cached_budget_snapshot(),
+        ),
+        "reactivated_pools": scan_disabled_pools(
+            registry,
+            budget_snapshot if budget_snapshot is not None else _cached_budget_snapshot(),
+        ),
     }
 
 
@@ -1501,7 +1669,8 @@ def collect_probes(*, timeout_s: float = DEFAULT_TIMEOUT_S,
 
 def discover_all(reg_mod=None, *, timeout_s: float = DEFAULT_TIMEOUT_S,
                  probes: Optional[Dict[str, Any]] = None,
-                 harnesses: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+                 harnesses: Optional[Iterable[str]] = None,
+                 budget_snapshot: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Probe harnesses concurrently (all by default) and diff against the registry.
 
     `probes` maps harness names to injected raw outputs for deterministic
@@ -1510,7 +1679,8 @@ def discover_all(reg_mod=None, *, timeout_s: float = DEFAULT_TIMEOUT_S,
     string, and `muse_exists` takes a bool for binary presence.
     """
     results = collect_probes(timeout_s=timeout_s, probes=probes, harnesses=harnesses)
-    return diff_probes(results, reg_mod=reg_mod, scanned_at=time.time())
+    return diff_probes(results, reg_mod=reg_mod, scanned_at=time.time(),
+                       budget_snapshot=budget_snapshot)
 
 
 # ---------------------------------------------------------------------------
@@ -1566,6 +1736,11 @@ def _render_human(result: Dict[str, Any], show_noise: bool = False) -> str:
     if result["new_providers"]:
         lines.append("")
         lines.append("new providers: " + ", ".join(result["new_providers"]))
+    if result.get("inactive_pools"):
+        lines.append("")
+        lines.append("INACTIVE / UNSUBSCRIBED POOLS:")
+        for row in result["inactive_pools"]:
+            lines.append(f"  ! {row['pool']} ({row['reason']}): {', '.join(row['agents'])}")
     return "\n".join(lines) + "\n"
 
 
@@ -2409,6 +2584,91 @@ def run_self_tests() -> int:
     except (ValueError, TypeError):
         strict_ok = False
     check("full result serializes as strict allow_nan=False JSON", strict_ok)
+    inactive_fixture_reg = {
+        "routes": {
+            "gone-cli": {"adapter": "pi", "command": ["__definitely_missing_agy_cli__"]},
+            "present-cli": {"adapter": "pi", "command": ["python3"]},
+        },
+        "agents": {
+            "unsub-a": {"pool": "unsub", "route": "present-cli", "enabled": True},
+            "unsub-off": {"pool": "unsub", "route": "present-cli", "enabled": False},
+            "gone-a": {"pool": "gone", "route": "gone-cli", "enabled": True},
+            "mixed-a": {"pool": "mixed", "route": "gone-cli", "enabled": True},
+            "mixed-b": {"pool": "mixed", "route": "present-cli", "enabled": True},
+            "off-only": {"pool": "offpool", "route": "gone-cli", "enabled": False},
+        },
+    }
+    inactive_before = json.loads(json.dumps(inactive_fixture_reg))
+    with unittest.mock.patch("shutil.which", side_effect=lambda name: sys.executable if name == "python3" else None):
+        inactive_rows = scan_inactive_pools(inactive_fixture_reg, {
+            "pools": {"unsub": {"allowance_unavailable": True}},
+        })
+    check("scan_inactive_pools flags allowance and all-missing CLI pools read-only",
+          inactive_fixture_reg == inactive_before
+          and [(r["pool"], r["reason"], r["agents"]) for r in inactive_rows] == [
+              ("gone", "cli_missing", ["gone-a"]),
+              ("unsub", "no_subscription_allowance", ["unsub-a"]),
+          ])
+
+    disabled_fixture_reg = {
+        "routes": {
+            "muse": {"command": ["muse"]},
+            "claude": {"command": ["claude"]},
+            "gone-cli": {"command": ["__missing_cli__"]},
+        },
+        "agents": {
+            "m-off1": {"pool": "muse", "route": "muse", "enabled": False, "model": "muse-1"},
+            "m-off2": {"pool": "muse", "route": "muse", "enabled": False, "model": "muse-2"},
+            "c-off1": {"pool": "claude", "route": "claude", "enabled": False},
+            "g-off1": {"pool": "gonepool", "route": "gone-cli", "enabled": False},
+            "mix-off": {"pool": "mixedp", "route": "muse", "enabled": False},
+            "mix-on": {"pool": "mixedp", "route": "muse", "enabled": True},
+        },
+    }
+    disabled_snap = {
+        "pools": {"claude": {"allowance_unavailable": True}, "muse": {"allowance_unavailable": False, "weekly_rem_pct": 42.0}},
+        "errors": {},
+    }
+    disabled_reg_before = json.loads(json.dumps(disabled_fixture_reg))
+    snap_before = json.loads(json.dumps(disabled_snap))
+    with unittest.mock.patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("muse", "claude") else None):
+        reactivated_rows = scan_disabled_pools(disabled_fixture_reg, disabled_snap)
+    check("scan_disabled_pools finds only fully-disabled pools with CLI on PATH and allowance available, read-only",
+          disabled_fixture_reg == disabled_reg_before and disabled_snap == snap_before
+          and reactivated_rows == [{
+              "pool": "muse", "reason": "reactivated", "agents": ["m-off1", "m-off2"],
+              "detail": "CLI route is on PATH and subscription allowance is not blocked.",
+          }])
+
+    # -- Windows command resolution for discovery probes (P1-5) ----------
+    resolved_seen: List[List[str]] = []
+    spawned_seen: List[List[str]] = []
+
+    def _fake_resolve(cmd_in: List[str]) -> List[str]:
+        resolved_seen.append(list(cmd_in))
+        return ["C:\\npm\\" + str(cmd_in[0]) + ".cmd"] + list(cmd_in[1:])
+
+    def _fake_subprocess_run(cmd_in, **_kw):
+        spawned_seen.append(list(cmd_in))
+        return subprocess.CompletedProcess(cmd_in, 0, stdout=pi_text, stderr="")
+
+    with unittest.mock.patch.object(fleet_compat, "resolve_windows_command", side_effect=_fake_resolve), \
+            unittest.mock.patch.object(subprocess, "run", side_effect=_fake_subprocess_run), \
+            unittest.mock.patch.dict(globals(), {"_load_pi_catalog_thinking_levels": lambda: {}}):
+        win_pi = probe_pi(timeout_s=1.0)
+        win_omp_out = None
+        try:
+            win_omp_out = _run(["omp", "models"], 1.0)
+        except Exception:
+            win_omp_out = None
+    check("discovery probes resolve Windows .cmd shims via fleet_compat before spawning",
+          ["pi", "--list-models"] in resolved_seen and ["omp", "models"] in resolved_seen
+          and ["C:\\npm\\pi.cmd", "--list-models"] in spawned_seen
+          and ["C:\\npm\\omp.cmd", "models"] in spawned_seen
+          and win_pi.get("ok", True) is not False and win_omp_out == pi_text)
+    check("fleet_compat.resolve_windows_command is a no-op on POSIX",
+          fleet_compat.IS_WINDOWS or fleet_compat.resolve_windows_command(["pi", "--list-models"]) == ["pi", "--list-models"])
+
     human = _render_human(result)
     check("human rendering shows upgrades, stale, and hides noise by default",
           "astra" in human and "gone" in human and "tiered" not in human

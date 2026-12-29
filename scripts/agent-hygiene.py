@@ -21,6 +21,7 @@ Subcommands:
 
 import argparse
 import hashlib
+import fleet_compat
 import json
 import math
 import os
@@ -87,11 +88,23 @@ def list_untracked(root: str) -> List[str]:
 
 @contextmanager
 def _owned_fd(path: str, *, directory: bool, parent_fd=None):
-    flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_DIRECTORY if directory else os.O_NONBLOCK)
-    fd = os.open(path, flags, dir_fd=parent_fd)
+    if fleet_compat.IS_WINDOWS:
+        full = os.path.join(parent_fd, path) if parent_fd is not None else os.fspath(path)
+        if directory:
+            st = os.lstat(full)
+            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                raise OSError("unsafe directory")
+            yield full, st
+            return
+        fd = (fleet_compat.open_in_dir_nofollow(parent_fd, (path,), nonblock=True)
+              if parent_fd is not None else fleet_compat.open_regular_nofollow(full, nonblock=True))
+    else:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_DIRECTORY if directory else os.O_NONBLOCK)
+        fd = os.open(path, flags, dir_fd=parent_fd)
     try:
         st = os.fstat(fd)
-        if st.st_uid != os.getuid() or (not directory and not stat.S_ISREG(st.st_mode)):
+        uid = fleet_compat.current_uid()
+        if (uid is not None and st.st_uid != uid) or (not directory and not stat.S_ISREG(st.st_mode)):
             raise OSError("unsafe entry")
         yield fd, st
     finally:
@@ -101,7 +114,7 @@ def _owned_fd(path: str, *, directory: bool, parent_fd=None):
 def _tree_stats(path: str, root: os.stat_result, claimed: str = "", *, allow_payload_symlinks: bool = False) -> Tuple[float, int]:
     """Newest payload mtime and logical bytes. Reject unsafe or incomplete trees."""
     newest, size = root.st_mtime, 0  # mkdir/rename of .lock changes the root mtime
-    uid = os.getuid()
+    uid = fleet_compat.current_uid()
 
     def visit(name, parent_fd, expected, metadata=False):
         nonlocal newest, size
@@ -110,8 +123,8 @@ def _tree_stats(path: str, root: os.stat_result, claimed: str = "", *, allow_pay
                 raise OSError("directory changed during scan")
             with os.scandir(fd) as entries:
                 for entry in entries:
-                    st = entry.stat(follow_symlinks=False)
-                    if st.st_uid != uid:
+                    st = os.lstat(entry.path) if fleet_compat.IS_WINDOWS else entry.stat(follow_symlinks=False)
+                    if uid is not None and st.st_uid != uid:
                         raise OSError("foreign entry")
                     lock = metadata or (parent_fd is None and entry.name in (".lock", claimed))
                     if not lock:
@@ -148,7 +161,8 @@ def _writer_alive(path: str) -> bool:
 
 def _stale_lock(lock_dir: str, cutoff: float) -> Optional[os.stat_result]:
     lock_st = os.lstat(lock_dir)
-    if lock_st.st_uid != os.getuid() or not stat.S_ISDIR(lock_st.st_mode):
+    uid = fleet_compat.current_uid()
+    if (uid is not None and lock_st.st_uid != uid) or not stat.S_ISDIR(lock_st.st_mode):
         return None
     with _owned_fd(lock_dir, directory=True) as (fd, opened):
         if not os.path.samestat(lock_st, opened):
@@ -216,6 +230,8 @@ def _remove_dir(full: str, root: os.stat_result, cutoff: float, dry_run: bool,
     finally:
         if not removed and os.path.samestat(ours, os.lstat(lock_dir)):
             if claimed and os.path.lexists(claimed):
+                if fleet_compat.IS_WINDOWS:
+                    os.rmdir(lock_dir)
                 os.rename(claimed, lock_dir)
             else:
                 os.rmdir(lock_dir)
@@ -235,7 +251,7 @@ def reap_tmp_detailed(
     scratch_cutoff = cur - scratch_ttl_hours * 3600
     grace_cutoff = cur - 3600
     limit = max_total_mb * 1024 * 1024
-    uid = os.getuid()
+    uid = fleet_compat.current_uid()
     result = dict(dirs_removed=0, files_removed=0, bytes_freed=0,
                   stale_locks_reclaimed=0, lru_evicted=0, dry_run=dry_run)
     total = 0
@@ -251,7 +267,7 @@ def reap_tmp_detailed(
         full = os.path.join(tmp_dir, name)
         try:
             st = os.lstat(full)
-            if st.st_uid != uid:
+            if uid is not None and st.st_uid != uid:
                 continue
             if stat.S_ISREG(st.st_mode) and name.startswith(REAP_FILE_PREFIXES):
                 if st.st_mtime > scratch_cutoff:
@@ -310,7 +326,9 @@ def default_tmp_dirs() -> List[str]:
     """Return deduplicated default temp directories (/tmp + TMPDIR when distinct)."""
     dirs: List[str] = []
     seen: Set[str] = set()
-    for raw in ("/tmp", os.environ.get("TMPDIR", "")):
+    defaults = ((tempfile.gettempdir(), os.environ.get("TMPDIR", "")) if fleet_compat.IS_WINDOWS
+                else ("/tmp", os.environ.get("TMPDIR", "")))
+    for raw in defaults:
         if not raw or not os.path.isdir(raw):
             continue
         canon = os.path.realpath(raw)
@@ -333,6 +351,8 @@ def reap_tmp(
 def _pid_alive(pid: int) -> bool:
     if not 0 < pid <= 2**31 - 1:
         return False
+    if fleet_compat.IS_WINDOWS:
+        return fleet_compat.pid_alive(pid)
     try:
         os.kill(pid, 0)
         return True
@@ -342,9 +362,20 @@ def _pid_alive(pid: int) -> bool:
         return True  # Permission denied or inconclusive: never assume the owner is dead.
 
 
-def has_other_live_writers(root: str, self_pid: int, marker_dir: str = "/tmp") -> bool:
+def default_writer_markers_dir() -> str:
+    override = os.environ.get("AGY_WRITER_MARKERS_DIR")
+    if override:
+        return os.path.expanduser(override)
+    if not fleet_compat.IS_WINDOWS:
+        return "/tmp"
+    return os.path.join(tempfile.gettempdir(), "agy-writer-markers")
+
+
+def has_other_live_writers(root: str, self_pid: int, marker_dir: Optional[str] = None) -> bool:
+    if marker_dir is None:
+        marker_dir = default_writer_markers_dir()
     prefix = f"agy-writer-{repo_key(root)}-"
-    uid = os.getuid()
+    uid = fleet_compat.current_uid()
     try:
         entries = os.listdir(marker_dir)
     except OSError:
@@ -358,7 +389,7 @@ def has_other_live_writers(root: str, self_pid: int, marker_dir: str = "/tmp") -
             st = os.lstat(full)
         except OSError:
             continue
-        if st.st_uid != uid or not stat.S_ISREG(st.st_mode):
+        if (uid is not None and st.st_uid != uid) or not stat.S_ISREG(st.st_mode):
             continue
         suffix = name[len(prefix):]
         if not suffix.isascii() or not suffix.isdigit():
@@ -530,19 +561,29 @@ def run_self_tests() -> int:
         safety = base / "safety"
         target = tree(safety / "unrelated", 50)
         linked = safety / "agy-del-link"
-        linked.symlink_to(target)
         nested = tree(safety / "agy-del-nested", 50)
-        (nested / ".lock").symlink_to(target)
+        symlinks_ok = True
+        try:
+            linked.symlink_to(target)
+            (nested / ".lock").symlink_to(target)
+        except OSError:
+            symlinks_ok = False
         age(nested, 50)
-        tests.append(("never remove symlinks or their targets", reap_tmp(safety, now=now) == (0, 0)
-                      and linked.is_symlink() and (nested / ".lock").is_symlink() and target.exists()))
+        if symlinks_ok:
+            tests.append(("never remove symlinks or their targets", reap_tmp(safety, now=now) == (0, 0)
+                          and linked.is_symlink() and (nested / ".lock").is_symlink() and target.exists()))
 
         scratch_sym = tree(safety / "agy-scratch-with-link", 7)
-        (scratch_sym / "link").symlink_to(target)
-        os.utime(scratch_sym / "link", (now - 7 * 3600, now - 7 * 3600), follow_symlinks=False)
-        age(scratch_sym, 7)
-        tests.append(("scratch dir with payload symlink is reaped without touching target",
-                      reap_tmp(safety, now=now) == (1, 0) and not scratch_sym.exists() and target.exists()))
+        if symlinks_ok:
+            try:
+                (scratch_sym / "link").symlink_to(target)
+            except OSError:
+                symlinks_ok = False
+        if symlinks_ok and os.utime in os.supports_follow_symlinks:
+            os.utime(scratch_sym / "link", (now - 7 * 3600, now - 7 * 3600), follow_symlinks=False)
+            age(scratch_sym, 7)
+            tests.append(("scratch dir with payload symlink is reaped without touching target",
+                          reap_tmp(safety, now=now) == (1, 0) and not scratch_sym.exists() and target.exists()))
 
         tmpdir_case = base / "custom-tmpdir"
         tmpdir_case.mkdir()
@@ -639,6 +680,28 @@ def run_self_tests() -> int:
         ppid = os.getppid()
         open(os.path.join(mdir, f"agy-writer-{rk}-{ppid}"), "w").close()
         tests.append(("live sibling writer detected", has_other_live_writers(repo, os.getpid(), mdir)))
+        with patch.dict(os.environ, AGY_WRITER_MARKERS_DIR=mdir):
+            for windows in (False, True):
+                with patch.object(fleet_compat, "IS_WINDOWS", windows):
+                    tests.append((f"writer marker environment override wins on {'Windows' if windows else 'POSIX'}",
+                                  default_writer_markers_dir() == mdir))
+            tests.append(("writer marker environment override finds live siblings",
+                          has_other_live_writers(repo, os.getpid())))
+            with patch.object(fleet_compat, "IS_WINDOWS", True), \
+                    patch.object(fleet_compat, "current_uid", return_value=None), \
+                    patch.object(fleet_compat, "pid_alive", return_value=False), \
+                    patch("os.kill", side_effect=AssertionError("Windows must not probe with os.kill")):
+                tests.append(("Windows prunes dead writer markers without signalling PIDs",
+                              not has_other_live_writers(repo, os.getpid())
+                              and not os.path.exists(os.path.join(mdir, f"agy-writer-{rk}-{ppid}"))))
+        with patch.dict(os.environ, AGY_WRITER_MARKERS_DIR=""):
+            with patch.object(fleet_compat, "IS_WINDOWS", True), \
+                    patch.object(tempfile, "gettempdir", return_value=td):
+                tests.append(("Windows writer markers default to the native temp directory",
+                              default_writer_markers_dir() == os.path.join(td, "agy-writer-markers")))
+            with patch.object(fleet_compat, "IS_WINDOWS", False):
+                tests.append(("POSIX writer markers match the delegate's historic /tmp location",
+                              default_writer_markers_dir() == "/tmp"))
 
     failed = [name for name, ok in tests if not ok]
     for name, ok in tests:
@@ -684,7 +747,7 @@ def main() -> int:
     p_w = sub.add_parser("has-other-writers")
     p_w.add_argument("--repo", required=True)
     p_w.add_argument("--self-pid", type=int, required=True)
-    p_w.add_argument("--marker-dir", default="/tmp")
+    p_w.add_argument("--marker-dir", default=default_writer_markers_dir())
 
     p_rk = sub.add_parser("repo-key")
     p_rk.add_argument("--repo", required=True)

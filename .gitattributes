@@ -1,0 +1,5 @@
+*.sh text eol=lf
+bin/aw text eol=lf
+bin/yf text eol=lf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

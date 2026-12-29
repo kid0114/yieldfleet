@@ -50,7 +50,7 @@
     "Reset {time}": "{time}后重置", "Quota remaining": "剩余配额", "Unknown": "未知",
     "Snapshot is stale. Refresh quota to collect live telemetry across all pools.": "快照已过期，请刷新以获取各池的实时配额。",
     "{burn} burn-first pool(s) · {cooldowns} in cooldown · {accounts} deduplicated account(s)": "{burn} 个池优先消耗 · {cooldowns} 个冷却中 · 去重后 {accounts} 个账户",
-    "Gated": "已限制", "Cooldown": "冷却中", "Burn first": "优先消耗", "5h guard": "5h 保护",
+    "Gated": "已限制", "Cooldown": "冷却中", "Burn first": "优先消耗", "5h guard": "5h 节流", "No enabled agents": "无可用 Agent", "5h unverified": "5h 未确认",
     "Conserve": "节省使用", "5h throttle": "5h 收敛", "Weekly conserve": "周省着用", "5h + Weekly": "5h+周收敛", "Normal": "正常", "{percent}% surplus": "富余 {percent}%",
     "Tail headroom": "临期余量", "Extra reset": "登记临时重置", "Log an extra reset": "登记临时重置",
     "Record an announced one-off quota reset so the pool can burn down before it lands.": "登记已公告的一次性额度重置，让该池在重置前尽量用完。",
@@ -1986,7 +1986,7 @@
     },
     // Harness model discovery (Agents tab, paired agent managers allowed): lazy GET cache + explicit POST scan.
     discover: {
-      data: null, error: "", errorStatus: 0, loading: false, scanning: false,
+      data: null, error: "", errorStatus: 0, loading: false, scanning: false, recheckingDisabled: false,
       started: false, seq: 0, showNoise: false, collapsed: false,
       scanHarness: "all", filterHarness: "all", filterProvider: "all", filterQuery: "",
     },
@@ -2171,7 +2171,7 @@
       if (externalSignal.aborted) controller.abort();
       else externalSignal.addEventListener("abort", () => controller.abort(), { once: true });
     }
-    const slow = path === "/api/budget/refresh" || (path === "/api/agents/discover" && fetchOpts.method === "POST");
+    const slow = path === "/api/budget/refresh" || path === "/api/budget/wake" || (path === "/api/agents/discover" && fetchOpts.method === "POST");
     const timeout = setTimeout(() => controller.abort(), slow ? 120000 : 20000);
     try {
       const response = await fetch(path, {
@@ -2251,12 +2251,16 @@
     return ({ "gpt-pi": "pi", "gpt-omp": "omp" })[pool] || pool;
   }
 
-  function canBurn(row) {
-    return !row.is_hub && row.state !== "COOLDOWN" && Boolean(row.pool);
+  function hasNoEnabledAgents(row) {
+    return Boolean(row) && (row.enabled_agent_count === 0 || row.has_enabled_agents === false);
   }
 
-  function topBurnRow() {
-    return (state.overview?.budget?.rows || []).find(row => row.glyph === "▲" && canBurn(row));
+  function canBurn(row) {
+    return Boolean(row) && !row.is_hub && row.state !== "COOLDOWN" && Boolean(row.pool) && !hasNoEnabledAgents(row);
+  }
+
+  function topBurnRow(rows = state.overview?.budget?.rows || []) {
+    return (rows || []).find(row => row.glyph === "▲" && canBurn(row));
   }
 
   function quotaTone(pct, row, isWeekly) {
@@ -2466,6 +2470,37 @@
     }
   }
 
+  const budgetWakingPools = new Set();
+  const disablingDiscoverPools = new Set();
+  const enablingDiscoverPools = new Set();
+
+  async function wakeAgyPool(pool) {
+    if ((pool !== "agy" && pool !== "agy-3p") || budgetWakingPools.has(pool)) return;
+    budgetWakingPools.add(pool);
+    if (state.overview) renderBudget(state.overview);
+    try {
+      const res = await api("/api/budget/wake", { method: "POST", body: JSON.stringify({ pool }) });
+      ++state.reqSeq;
+      if (res?.budget && state.overview) {
+        state.overview = { ...state.overview, budget: res.budget };
+        state.receivedAt = Date.now();
+        renderAll(state.overview);
+      }
+      await loadOverview({ force: true });
+      showToast(tr(`Quota clock wake sent for ${pool} (via ${res.agent || "agent"})`, `已通过 ${res.agent || "代理"} 发送 ${pool} 配额倒计时激活请求`), "ok");
+    } catch (error) {
+      if (error.status === 401 && !state.reloadingAuth) {
+        state.reloadingAuth = true;
+        location.reload();
+        return;
+      }
+      showToast(tr(`Failed to start quota clock: ${error.message || "request failed"}`, `激活配额倒计时失败：${error.message || "请求失败"}`), "bad");
+    } finally {
+      budgetWakingPools.delete(pool);
+      if (state.overview) renderBudget(state.overview);
+    }
+  }
+
   const TW_CLOCK_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 4.6V8l2.3 1.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`;
   const twEnabledLiveRules = () => (Array.isArray(state.routing.liveTwRules) ? state.routing.liveTwRules : []).filter(r => r && r.enabled !== false);
   const twRuleSummary = rule => `${twTargetText(rule)} · ${rule.mode === "allow" ? tr("Allow only", "仅允许") : tr("Block", "屏蔽")} · ${twDaysText(rule.days)} ${twRangeText(rule)} ${twTzText(rule.tz)}`;
@@ -2545,18 +2580,25 @@
     const usageDays = state.usage.data?.days || state.usage.days;
     renderTable("budgetRows", rows, r => r.pool, r => {
       const pb = burnByPool.get(r.pool);
-      const isTightReserve = r.state === "NORMAL" && !r.burst_guarded && r.weekly_reserve_tier === "tight";
-      const isTailHint = r.state === "NORMAL" && !r.burst_guarded && r.weekly_reserve_tier === "tail_headroom";
-      const isPlainNormal = !r.gated && !r.burst_guarded && r.state === "NORMAL" && !isTightReserve && !isTailHint;
-      const statusLabel = r.gated ? (focusIsExclude ? tr("Excluded", "已排除") : tr("Gated", "已限流")) : r.state === "COOLDOWN" ? tr("Cooldown", "冷却中") : r.state === "EXPIRING_SURPLUS" ? tr("Burn first", "优先消耗") : r.burst_guarded ? tr("5h guard", "5h 保护") : r.state === "CONSERVE" ? conserveLabel(r) : isTightReserve ? t("Tight reserve") : isTailHint ? t("Tail headroom") : tr("Normal", "正常");
-      const tone = r.gated || r.state === "COOLDOWN" ? "bad" : r.state === "EXPIRING_SURPLUS" ? "info" : (r.burst_guarded || r.state === "CONSERVE" || isTightReserve) ? "warn" : isTailHint ? "tail-hint" : "ok";
-      const tip = r.reason ? ` title="${esc(r.reason)}"` : "";
+      const [statusLabel, tone] = burnStateView(r, { focusIsExclude });
+      const h5Guarded = r.five_hour_guard === "BURST_GUARDED" || Boolean(r.burst_guarded);
+      const isTightReserve = tone === "warn" && r.state === "NORMAL" && !h5Guarded && r.weekly_reserve_tier === "tight";
+      const isTailHint = tone === "tail-hint" && r.state === "NORMAL" && !h5Guarded && r.weekly_reserve_tier === "tail_headroom";
+      const isPlainNormal = tone === "ok" && !isTightReserve && !isTailHint;
+      const isBurnFirst = tone === "info";
+      const wkHeld = finite(r.weekly_eff_rem_pct) && r.reserved_wk_pct > 0, h5Held = finite(r.window_5h_eff_rem_pct) && r.reserved_h5_pct > 0;
+      const effTip = [
+        wkHeld ? tr(`weekly ${r.weekly_eff_rem_pct.toFixed(1)}% effective remaining`, `周有效剩余 ${r.weekly_eff_rem_pct.toFixed(1)}%`) : "",
+        h5Held ? tr(`5h ${r.window_5h_eff_rem_pct.toFixed(1)}% effective remaining`, `5h 有效剩余 ${r.window_5h_eff_rem_pct.toFixed(1)}%`) : "",
+      ].filter(Boolean).join(", ");
+      const statusTip = [r.reason, effTip ? `${tr("After reservations", "扣除预留后")}: ${effTip}` : ""].filter(Boolean).join(" · ");
+      const tip = statusTip ? ` title="${esc(statusTip)}"` : "";
       const mainStatusHtml = isPlainNormal
         ? `<span class="status-plain"${tip}><span class="dot ok" aria-hidden="true"></span>${esc(statusLabel)}</span>`
         : `<span class="pill status-pill ${tone}"${tip}>${esc(statusLabel)}</span>`;
       // Soft sub-tag distinguishing EXPIRING_SURPLUS triggers (mirrors backend classify_pool precedence).
       let burnSubHtml = "";
-      if (!r.gated && r.state === "EXPIRING_SURPLUS") {
+      if (isBurnFirst) {
         const wkLeft = r.weekly_hours_left;
         let subLabel, subMod;
         if (r.expiring_credit) { subLabel = tr("Credit expiring", "重置卡临期"); subMod = "is-credit"; }
@@ -2584,16 +2626,19 @@
       const extraResetHtml = hasExtraReset
         ? `<div class="subline muted tabular er-badge" title="${esc(tr("Announced extra quota reset (not a saved reset credit)", "已登记的临时额度重置（不同于已存重置额度）"))}"><span class="er-badge-txt">${esc(tr(`Extra reset in ${fmtDuration(r.extra_reset_hours_left * 3600)}`, `临时重置 · ${fmtDuration(r.extra_reset_hours_left * 3600)}后`))}${r.extra_reset_note ? ` · ${esc(r.extra_reset_note)}` : ""}</span><button type="button" class="er-clear" data-extra-reset-clear="${esc(r.pool)}" aria-label="${esc(tr(`Clear extra reset for ${r.label || r.pool}`, `清除 ${r.label || r.pool} 的临时重置`))}" title="${esc(tr("Clear", "清除"))}">×</button></div>`
         : "";
-      const wkNote = r.state === "EXPIRING_SURPLUS" && r.announced_reset && finite(r.extra_reset_hours_left)
+      const wkNote = isBurnFirst && r.announced_reset && finite(r.extra_reset_hours_left)
         ? esc(tr(`announced reset in ${fmtDuration(r.extra_reset_hours_left * 3600)}`, `临时重置 · ${fmtDuration(r.extra_reset_hours_left * 3600)}后`))
-        : r.state === "EXPIRING_SURPLUS" && r.expiring_credit && finite(r.credit_hours_left)
+        : isBurnFirst && r.expiring_credit && finite(r.credit_hours_left)
         ? esc(tr(`+${r.reset_credits_count}↺ expires ${fmtDuration(r.credit_hours_left * 3600)}`, `+${r.reset_credits_count}次重置 · ${fmtDuration(r.credit_hours_left * 3600)}后过期`))
-        : r.state === "EXPIRING_SURPLUS" && finite(b.pools?.[r.pool]?.net_surplus_pct) && b.pools[r.pool].net_surplus_pct > 0
+        : isBurnFirst && finite(b.pools?.[r.pool]?.net_surplus_pct) && b.pools[r.pool].net_surplus_pct > 0
         ? esc(tr(`${Math.round(b.pools[r.pool].net_surplus_pct)}% surplus`, `富余 ${Math.round(b.pools[r.pool].net_surplus_pct)}%`))
         : (!r.weekly_expired && finite(pb?.projected_leftover_pct)
           ? tr(`<span class="nowrap">~${esc(Math.round(pb.projected_leftover_pct))}%</span> left at reset`, `重置预计余 <span class="nowrap">~${esc(Math.round(pb.projected_leftover_pct))}%</span>`)
           : "");
-      const h5Note = r.burst_guarded ? esc(tr("<50% guard", "<50% 突发保护")) : "";
+      const h5Conserve = r.five_hour_guard === "CONSERVE" || r.conserve_scope === "5h" || r.conserve_scope === "both";
+      const h5Note = h5Guarded
+        ? esc(tr("5h guard · <50%", "5h 节流 · <50%"))
+        : h5Conserve ? esc(t("5h throttle")) : r.five_hour_guard === "UNVERIFIED" ? esc(tr("5h unverified", "5h 未确认")) : "";
       const credits = r.reset_credits_count > 0
         ? `<div class="subline muted tabular">${esc(tr(`+${r.reset_credits_count} reset${r.reset_credits_count === 1 ? "" : "s"}`, `+${r.reset_credits_count} 次重置机会`))}${finite(r.reset_credits_soonest) ? ` ${fmtDuration(r.reset_credits_soonest - (b.now || Date.now() / 1000))}` : ""}</div>` : "";
       const rangeVol = pb && finite(pb.runs_in_range) && pb.runs_in_range > 0
@@ -2619,13 +2664,20 @@
             return info ? `<span class="budget-agent-blocked" title="${esc(info.summary || "")}">${esc(aid)}</span>` : esc(aid);
           }).join(", ")
         : esc(r.is_hub ? tr("(self)", "(主控自身)") : "—");
+      const showWake = (r.pool === "agy" || r.pool === "agy-3p") && Boolean(r.awaiting_clock || r.awaiting_first_use)
+        && r.enabled_agent_count !== 0 && r.has_enabled_agents !== false;
+      const waking = budgetWakingPools.has(r.pool);
+      const wakeBtn = showWake
+        ? `<button type="button" class="btn ghost sm" data-wake-pool="${esc(r.pool)}"${waking ? " disabled aria-busy=\"true\"" : ""}>${esc(waking ? tr("Starting…", "激活中…") : tr("Start clock", "激活倒计时"))}</button>`
+        : "";
+      const burnBtn = canBurn(r) ? `<button type="button" class="btn ghost sm" data-burn-pool="${esc(r.pool)}">${esc(t("Focus 48h"))}</button>` : "";
+      const actionCell = wakeBtn || burnBtn ? `<div class="cell-actions">${burnBtn}${wakeBtn}</div>` : '<span class="muted">—</span>';
       const telemetryUnknown = !r.allowance_unavailable && (r.telemetry_unknown === true
         || (r.weekly_rem_pct == null && r.window_5h_rem_pct == null && String(r.source || "").includes("no quota API")));
       const quotaUnknownHtml = `<div class="subline muted tabular">${esc(t("No live quota API · 14d usage & cooldown"))}</div>`;
       // Outstanding reservations are already spent for the next dispatch, so the meters show what is left after them.
       const heldTip = tr("Remaining quota after reservations held by running workers", "扣除运行中进程预留后的剩余配额");
       const heldNote = pctHeld => pctHeld > 0 ? `<span class="nowrap" title="${esc(heldTip)}">${esc(tr(`${pctHeld.toFixed(pctHeld < 10 ? 1 : 0)}% reserved`, `已预留 ${pctHeld.toFixed(pctHeld < 10 ? 1 : 0)}%`))}</span>` : "";
-      const wkHeld = finite(r.weekly_eff_rem_pct) && r.reserved_wk_pct > 0, h5Held = finite(r.window_5h_eff_rem_pct) && r.reserved_h5_pct > 0;
       const joinNotes = (...notes) => notes.filter(Boolean).join(" · ");
       return [
         { className: "cell-pool", html: `<div class="budget-pool-head"><span class="budget-pool-name mono">${esc(r.label || r.pool)}</span>${expiredBadge}${twPill}</div>${rangeVol}` },
@@ -2633,7 +2685,7 @@
         { className: "cell-weekly", html: telemetryUnknown ? quotaUnknownHtml : quotaCell(wkHeld ? r.weekly_eff_rem_pct : r.weekly_rem_pct, r.weekly_hours_left, r, true, joinNotes(wkHeld && heldNote(r.reserved_wk_pct), wkNote, r.quota_period === "monthly" ? esc(tr("Monthly", "月度")) : "")) },
         { className: "cell-5h", html: telemetryUnknown ? `<span class="muted">—</span>` : quotaCell(h5Held ? r.window_5h_eff_rem_pct : r.window_5h_rem_pct, r.window_5h_hours_left, r, false, joinNotes(h5Held && heldNote(r.reserved_h5_pct), h5Note)) },
         { className: "cell-agents", html: `<span class="mono">${agentsHtml}</span>${credits}${extraResetHtml}` },
-        { className: "cell-action", html: canBurn(r) ? `<button type="button" class="btn ghost sm" data-burn-pool="${esc(r.pool)}">${esc(t("Focus 48h"))}</button>` : '<span class="muted">—</span>' },
+        { className: "cell-action", html: actionCell },
       ];
     }, tr("No quota snapshot yet. Click Refresh quota to collect telemetry.", "暂无配额快照，点击刷新配额以采集数据。"), 6);
     updateFreshness();
@@ -2840,7 +2892,7 @@
     const scanTarget = $("discoverScanTarget");
     if (scanTarget) {
       if (scanTarget.value !== ds.scanHarness) scanTarget.value = ds.scanHarness;
-      scanTarget.disabled = ds.scanning;
+      scanTarget.disabled = ds.scanning || ds.recheckingDisabled;
       const allOpt = scanTarget.querySelector('option[value="all"]');
       if (allOpt) {
         const allLabel = tr("All harnesses", "全部工具");
@@ -2854,7 +2906,7 @@
         : tr(`Scan ${ds.scanHarness}`, `扫描 ${ds.scanHarness}`);
       const label = ds.scanning ? tr("Scanning…", "扫描中…") : scanLabel;
       if (scanBtn.textContent !== label) scanBtn.textContent = label;
-      scanBtn.disabled = ds.scanning;
+      scanBtn.disabled = ds.scanning || ds.recheckingDisabled;
       if (ds.scanning) scanBtn.setAttribute("aria-busy", "true");
       else scanBtn.removeAttribute("aria-busy");
     }
@@ -2876,8 +2928,13 @@
     const stale = Array.isArray(data?.stale_agents) ? data.stale_agents : [];
     const newModels = Array.isArray(data?.new_models) ? data.new_models : [];
     const providers = Array.isArray(data?.new_providers) ? data.new_providers : [];
+    const inactivePools = Array.isArray(data?.inactive_pools) ? data.inactive_pools : [];
+    const reactivatedPools = Array.isArray(data?.reactivated_pools) ? data.reactivated_pools : [];
     const scanned = Boolean(data) && (finite(data.scanned_at) || harnesses.length > 0);
-    const parts = [];
+    const recheckBusy = Boolean(ds.recheckingDisabled);
+    const discoverBusy = Boolean(ds.scanning || ds.loading || ds.recheckingDisabled);
+    const recheckBarHtml = `<div class="dc-meta"><button type="button" class="btn ghost sm" data-dc-recheck-disabled="1"${recheckBusy ? " disabled aria-busy=\"true\"" : discoverBusy ? " disabled" : ""}>${esc(recheckBusy ? tr("Re-checking disabled pools…", "正在复检已停用池…") : tr("Re-check disabled", "复检已停用池"))}</button></div>`;
+    const parts = [recheckBarHtml];
     if (ds.error) {
       const msg = ds.errorStatus === 404
         ? tr("Discovery is not available on this server (HTTP 404).", "此服务器不支持模型发现（HTTP 404）。")
@@ -2888,10 +2945,15 @@
       if (ds.scanning) parts.push(`<div class="dc-note">${esc(tr("Scanning…", "扫描中…"))}</div>`);
       else if (ds.loading) parts.push(`<div class="dc-note">${esc(tr("Loading…", "加载中…"))}</div>`);
       else if (!ds.error) parts.push(`<div class="dc-note">${esc(tr("No scan yet. Click “Scan harnesses” to check installed CLIs for new models.", "尚未扫描。点击“扫描工具”检查已安装 CLI 的新模型。"))}</div>`);
-      setHtml($("discoverBody"), parts.join(""));
-      return;
+      // Inactive / reactivated pool lists come from the cached registry+snapshot scan and are
+      // valid even before any harness scan (e.g. right after a server restart).
+      if (!inactivePools.length && !reactivatedPools.length) {
+        setHtml($("discoverBody"), parts.join(""));
+        return;
+      }
     }
 
+    if (scanned) {
     const pills = harnesses.map(h => {
       const isSelected = ds.filterHarness === h.harness;
       if (h.ok === false) {
@@ -2906,6 +2968,41 @@
     harnesses.filter(h => h.ok === false && h.error).forEach(h => {
       parts.push(`<div class="dc-hint is-warn"><span class="mono">${esc(h.harness)}</span>: ${esc(String(h.error).slice(0, 160))}</div>`);
     });
+    }
+
+    if (inactivePools.length) {
+      const rows = inactivePools.map(item => {
+        const pool = String(item?.pool || "");
+        const isNoAllowance = item?.reason === "no_subscription_allowance";
+        const reasonLabel = isNoAllowance ? tr("No subscription allowance", "无订阅配额") : tr("CLI missing", "CLI 未安装");
+        const busyOwn = disablingDiscoverPools.has(pool);
+        const busy = busyOwn || discoverBusy;
+        const agents = Array.isArray(item?.agents) ? item.agents.join(", ") : "";
+        return discoverRow(
+          `<strong class="mono dc-title">${esc(pool)}</strong> <span class="pill warn">${esc(reasonLabel)}</span>`,
+          [`<span class="mono">${esc(agents)}</span>`, item?.detail ? esc(String(item.detail)) : ""],
+          `<button type="button" class="btn ghost sm" data-disable-pool="${esc(pool)}"${busy ? " disabled" : ""}${busyOwn ? " aria-busy=\"true\"" : ""}>${esc(busyOwn ? tr("Disabling…", "停用中…") : tr("Disable pool", "一键停用"))}</button>`
+        );
+      }).join("");
+      parts.push(discoverSection(tr("Inactive / Unsubscribed", "已停用 / 未续费"), "warn", inactivePools.length,
+        tr("These pools have no subscription allowance or no installed CLI. Disabling keeps every agent field for later re-enabling.", "这些池子无订阅配额或未安装对应 CLI。停用只切换启用状态，保留所有字段以便随时重新启用。"), rows));
+    }
+
+    if (reactivatedPools.length) {
+      const rows = reactivatedPools.map(item => {
+        const pool = String(item?.pool || "");
+        const busyOwn = enablingDiscoverPools.has(pool);
+        const busy = busyOwn || discoverBusy;
+        const agents = Array.isArray(item?.agents) ? item.agents.join(", ") : "";
+        return discoverRow(
+          `<strong class="mono dc-title">${esc(pool)}</strong> <span class="pill ok">${esc(tr("Ready to re-enable", "可恢复启用"))}</span>`,
+          [`<span class="mono">${esc(agents)}</span>`],
+          `<button type="button" class="btn sm" data-enable-pool="${esc(pool)}"${busy ? " disabled" : ""}${busyOwn ? " aria-busy=\"true\"" : ""}>${esc(busyOwn ? tr("Re-enabling…", "启用中…") : tr("Re-enable pool", "一键恢复启用"))}</button>`
+        );
+      }).join("");
+      parts.push(discoverSection(tr("Back online / Ready to re-enable", "已恢复可用"), "ok", reactivatedPools.length,
+        tr("These disabled pools have their CLI route on PATH and no subscription-allowance block reported. Re-enabling restores all agents in the pool.", "这些已停用池的 CLI 已在 PATH 中可用，且未报告无订阅配额。恢复启用将重新启用池内全部代理并保留原配置字段。"), rows));
+    }
 
     if (upgrades.length) {
       const rows = upgrades.map(u => {
@@ -3010,7 +3107,7 @@
     if (providers.length) {
       parts.push(`<div class="dc-providers"><span class="dc-sec-title">${esc(tr("New providers", "新服务商"))}</span>${providers.map(p => `<button type="button" class="pill info mono dc-pill-btn${ds.filterProvider === p ? " is-active" : ""}" data-dc-pick-provider="${esc(p)}" title="${esc(tr("Click to filter by provider", "点击筛选该服务商"))}">${esc(p)}</button>`).join("")}</div>`);
     }
-    if (!upgrades.length && !stale.length && !newModels.length && !providers.length) {
+    if (!inactivePools.length && !reactivatedPools.length && !upgrades.length && !stale.length && !newModels.length && !providers.length) {
       parts.push(`<div class="dc-note">${esc(tr("No new models, upgrades or stale entries. The registry is up to date.", "没有新模型、升级候选或失效配置，注册表已是最新。"))}</div>`);
     }
     setHtml($("discoverBody"), parts.join(""));
@@ -3043,6 +3140,83 @@
         ds.loading = false;
         renderDiscover();
       }
+    }
+  }
+
+  async function disableDiscoverPool(pool) {
+    const dsBusy = state.discover;
+    if (!pool || !discoverHostAllowed() || disablingDiscoverPools.has(pool) || dsBusy.scanning || dsBusy.loading || dsBusy.recheckingDisabled) return;
+    disablingDiscoverPools.add(pool);
+    renderDiscover();
+    try {
+      const res = await api("/api/agents/disable-pool", { method: "POST", body: JSON.stringify({ pool }) });
+      await Promise.all([loadOverview({ force: true }), loadDiscover()]);
+      showToast(tr(`Disabled ${res.disabled_count ?? 0} agents in ${pool}`, `已停用 ${pool} 中的 ${res.disabled_count ?? 0} 个代理`), "ok");
+    } catch (error) {
+      if (error.status === 401 && !state.reloadingAuth) {
+        state.reloadingAuth = true;
+        location.reload();
+        return;
+      }
+      showToast(tr(`Failed to disable pool: ${error.message || "request failed"}`, `停用池子失败：${error.message || "请求失败"}`), "bad");
+    } finally {
+      disablingDiscoverPools.delete(pool);
+      renderDiscover();
+    }
+  }
+
+  async function enableDiscoverPool(pool) {
+    const dsBusy = state.discover;
+    if (!pool || !discoverHostAllowed() || enablingDiscoverPools.has(pool) || dsBusy.scanning || dsBusy.loading || dsBusy.recheckingDisabled) return;
+    enablingDiscoverPools.add(pool);
+    renderDiscover();
+    try {
+      const res = await api("/api/agents/enable-pool", { method: "POST", body: JSON.stringify({ pool }) });
+      await Promise.all([loadOverview({ force: true }), loadDiscover()]);
+      showToast(tr(`Enabled ${res.enabled_count ?? 0} agents in ${pool}`, `已恢复启用 ${pool} 中的 ${res.enabled_count ?? 0} 个代理`), "ok");
+    } catch (error) {
+      if (error.status === 401 && !state.reloadingAuth) {
+        state.reloadingAuth = true;
+        location.reload();
+        return;
+      }
+      showToast(tr(`Failed to re-enable pool: ${error.message || "request failed"}`, `恢复启用失败：${error.message || "请求失败"}`), "bad");
+    } finally {
+      enablingDiscoverPools.delete(pool);
+      renderDiscover();
+    }
+  }
+
+  async function recheckDisabledDiscoverPools() {
+    const ds = state.discover;
+    if (ds.recheckingDisabled || ds.loading || ds.scanning || !discoverHostAllowed()) return;
+    ++ds.seq; // Supersede any in-flight cached GET.
+    ds.started = true;
+    ds.recheckingDisabled = true;
+    ds.collapsed = false;
+    renderDiscover();
+    try {
+      // Origin/CSRF-checked POST; GET discovery endpoints are cache-only.
+      const data = await api("/api/agents/discover", { method: "POST", body: JSON.stringify({ recheck_disabled: true }) });
+      ds.data = data;
+      ds.error = "";
+      ds.errorStatus = 0;
+      const count = Array.isArray(data?.reactivated_pools) ? data.reactivated_pools.length : 0;
+      showToast(count
+        ? tr(`${count} disabled pool(s) back online`, `${count} 个已停用池已恢复可用`)
+        : tr("No disabled pools are ready to re-enable yet", "暂无已恢复可用的已停用池"), "ok");
+    } catch (error) {
+      if (error.status === 401 && !state.reloadingAuth) {
+        state.reloadingAuth = true;
+        location.reload();
+        return;
+      }
+      ds.error = error.name === "AbortError" ? tr("request timed out", "请求超时") : error.message || tr("request failed", "请求失败");
+      ds.errorStatus = error.status || 0;
+      showToast(tr(`Re-check failed: ${ds.error}`, `复检失败：${ds.error}`), "bad");
+    } finally {
+      ds.recheckingDisabled = false;
+      renderDiscover();
     }
   }
 
@@ -3750,19 +3924,31 @@
       if (tier === "low") return t("Low remaining");
       return t("Weekly conserve");
     }
-    if (scope === "5h") return t("5h throttle");
+    if (scope === "5h" || (!scope && pool?.five_hour_guard === "CONSERVE")) return t("5h throttle");
     return t("Conserve");
   }
 
-  function burnStateView(row) {
-    const s = row.state || "NORMAL";
-    if (s === "EXPIRING_SURPLUS") return ["Burn first", "info"];
-    if (s === "COOLDOWN") return ["Cooldown", "bad"];
-    if (s === "CONSERVE") return [conserveLabel(row), "warn"];
+  // Single source of truth for pool status badge label/tone. Precedence mirrors classify_pool:
+  // gated > cooldown > zero enabled agents > weekly/5h CONSERVE > 5h BURST_GUARDED > 5h UNVERIFIED
+  // > Burn first (authoritative backend state only) > tight/tail hints > plain Healthy/Normal.
+  function burnStateView(row, opts = {}) {
+    const r = row || {};
+    const s = r.state || "NORMAL";
+    const noEnabled = hasNoEnabledAgents(r);
+    const weeklyConserve = s === "CONSERVE" || r.conserve_scope === "weekly" || r.conserve_scope === "both";
+    const fiveConserve = r.five_hour_guard === "CONSERVE" || r.conserve_scope === "5h";
+    const h5Burst = r.five_hour_guard === "BURST_GUARDED" || Boolean(r.burst_guarded);
+    if (r.gated) return [opts.focusIsExclude ? tr("Excluded", "已排除") : tr("Gated", "已限流"), "bad"];
+    if (s === "COOLDOWN") return [tr("Cooldown", "冷却中"), "bad"];
+    if (noEnabled) return [tr("No enabled agents", "无可用 Agent"), "muted"];
+    if (weeklyConserve || fiveConserve) return [conserveLabel(r), "warn"];
+    if (h5Burst) return [tr("5h guard", "5h 节流"), "warn"];
+    if (r.five_hour_guard === "UNVERIFIED") return [tr("5h unverified", "5h 未确认"), ""];
+    if (s === "EXPIRING_SURPLUS") return [tr("Burn first", "优先消耗"), "info"];
     if (s === "NORMAL") {
-      if (row.weekly_reserve_tier === "tight" && !row.burst_guarded) return [t("Tight reserve"), "warn"];
-      if (row.weekly_reserve_tier === "tail_headroom" && !row.burst_guarded) return [t("Tail headroom"), "tail-hint"];
-      return [t("Normal"), "ok"];
+      if (r.weekly_reserve_tier === "tight" && !h5Burst) return [t("Tight reserve"), "warn"];
+      if (r.weekly_reserve_tier === "tail_headroom" && !h5Burst) return [t("Tail headroom"), "tail-hint"];
+      return [tr("Normal", "正常"), "ok"];
     }
     return [cap(s.toLowerCase().replace(/_/g, " ")), ""];
   }
@@ -17824,6 +18010,11 @@
         }
         return;
       }
+      const wakeBtn = event.target.closest("[data-wake-pool]");
+      if (wakeBtn) {
+        if (!wakeBtn.disabled) void wakeAgyPool(wakeBtn.dataset.wakePool);
+        return;
+      }
       const button = event.target.closest("[data-burn-pool]");
       if (button && !button.disabled) burnPool(button.dataset.burnPool);
     });
@@ -18271,6 +18462,15 @@
       const btn = event.target.closest("button");
       if (!btn || btn.disabled || !$("discoverBody")?.contains(btn)) return;
       if (btn.dataset.dcUpgrade) prefillUpgrade(btn.dataset.dcUpgrade);
+      else if (btn.hasAttribute("data-dc-recheck-disabled")) {
+        void recheckDisabledDiscoverPools();
+      }
+      else if (btn.hasAttribute("data-enable-pool")) {
+        void enableDiscoverPool(btn.dataset.enablePool);
+      }
+      else if (btn.hasAttribute("data-disable-pool")) {
+        void disableDiscoverPool(btn.dataset.disablePool);
+      }
       else if (btn.dataset.dcAdd !== undefined) prefillAdd(Number(btn.dataset.dcAdd));
       else if (btn.dataset.dcEdit) openDiscoverDrawer(btn.dataset.dcEdit);
       else if (btn.dataset.dcDel) {

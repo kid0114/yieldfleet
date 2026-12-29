@@ -31,6 +31,7 @@ THREAT_MODEL:
 import argparse
 import contextlib
 import datetime
+import fleet_compat
 import difflib
 import importlib.util
 import json
@@ -2944,7 +2945,7 @@ def run_self_tests() -> int:
     from unittest.mock import patch
 
     # Existing hook regressions must not inherit the user's live schedules or native sentinels.
-    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or "/tmp") as td, \
+    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or tempfile.gettempdir()) as td, \
             patch.dict(os.environ, {"AGY_ROUTING_CONFIG": os.path.join(td, "routing.json"),
                                     "AGY_NATIVE_STATE_DIR": os.path.join(td, "native")}):
         return _run_self_tests()
@@ -2956,7 +2957,7 @@ def _run_self_tests() -> int:
     tests: List[Tuple[str, bool]] = []
     with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH")) as td, \
             patch.dict(globals(), {"PLUGIN_ROOT": os.path.realpath(td)}), \
-            patch.dict(os.environ, {"HOME": td, "PLUGIN_DATA": os.path.join(td, "plugin-data"),
+            patch.dict(os.environ, {"HOME": td, "USERPROFILE": td, "PLUGIN_DATA": os.path.join(td, "plugin-data"),
                                     "PLUGIN_ROOT": td}, clear=True):
         marker_path = os.path.join(td, ".agy-fleet-install.json")
         for dirname in ("custom-config", "plugin-data"):
@@ -3122,7 +3123,7 @@ def _run_self_tests() -> int:
     ))
 
     # 21-26: Hot-reloaded config, /gate auto/ask/off, and temporary timer auto-revert
-    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or "/tmp") as td, patch.dict(os.environ, {"AGY_BUDGET_DIR": os.path.join(td, "isolated-budget")}):
+    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or tempfile.gettempdir()) as td, patch.dict(os.environ, {"AGY_BUDGET_DIR": os.path.join(td, "isolated-budget")}):
         tmp_cfg = os.path.join(td, "english-gate.json")
         res_auto = evaluate_slash_hook(
             {"hookEventName": "PreInvocation", "invocationNum": 1, "lastUserInput": "<USER_REQUEST>\n/gate auto 30m\n</USER_REQUEST>"},
@@ -3438,7 +3439,7 @@ def _run_self_tests() -> int:
     # Native /fleet dispatch, nested gate controls, and legacy compatibility.
     # Mock subprocess output: self-tests must never query real accounts or quotas.
     import subprocess
-    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or "/tmp") as td, patch.dict(os.environ, {"AGY_BUDGET_DIR": os.path.join(td, "isolated-budget")}):
+    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or tempfile.gettempdir()) as td, patch.dict(os.environ, {"AGY_BUDGET_DIR": os.path.join(td, "isolated-budget")}):
         tmp_cfg = os.path.join(td, "english-gate.json")
 
         def slash(command: str) -> Dict[str, Any]:
@@ -3601,7 +3602,7 @@ def _run_self_tests() -> int:
                       first_hit.get("terminationBehavior") == "terminate" and replay_hit == {} and mid_turn == {}))
 
     # Focus-pool cooldown relaxation (universal quota fallback, read-only helper)
-    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or "/tmp") as _td:
+    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or tempfile.gettempdir()) as _td:
         _bdir = os.path.join(_td, "budget")
         os.makedirs(_bdir)
         _now = 1800000000.0
@@ -3696,7 +3697,7 @@ def _run_self_tests() -> int:
         ))
 
     # Scheme A only/exclude rules: legacy entries, scope precedence, GPT transport and CLI output.
-    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or "/tmp") as _rule_td, \
+    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or tempfile.gettempdir()) as _rule_td, \
             patch.dict(os.environ, {"AGY_BUDGET_DIR": os.path.join(_rule_td, "empty-budget")}):
         _rule_cfg_path = os.path.join(_rule_td, "english-gate.json")
         _legacy_cfg = _default_cfg_copy()
@@ -4123,7 +4124,7 @@ def _run_self_tests() -> int:
                                   "CommandLine": "$'grok\\x00suffix' -p 'Search'"}}}, cfg=_excl_grok_cfg6)["decision"] == "deny"
                               and evaluate_hook({"conversationId": None, "toolCall": {"name": "run_command", "args": {
                                   "CommandLine": "cat <<$'\\xc3\\xa9'\nhello\né\ngrok -p Search"}}}, cfg=_excl_grok_cfg6)["decision"] == "deny"))
-        with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or "/tmp") as _cid_td:
+        with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or tempfile.gettempdir()) as _cid_td:
             _cid_cfg = os.path.join(_cid_td, "english-gate.json")
             execute_gate_command(["session-only", "pi"], config_path=_cid_cfg, now=7800.0, conv_id="conv-cid")
             _cid_commands = (["ask", "on"], ["ask", "off"], ["ask", "deny"], ["cjk", "auto"], ["auto"], ["deny"],
@@ -4142,7 +4143,7 @@ def _run_self_tests() -> int:
     from contextlib import redirect_stderr
     import io
 
-    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or "/tmp") as tw_td:
+    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or tempfile.gettempdir()) as tw_td:
         tw_registry = {
             "agents": {
                 "opus": {"pool": "claude", "route": "claude", "model": "opus"},
@@ -4366,7 +4367,7 @@ def _run_self_tests() -> int:
     # Native worker telemetry bridge: O(1) idle PreInvocation + fail-open PreToolUse spool
     import subprocess as _subprocess
     with patch(__name__ + "._load_fleet_native") as load_native:
-        with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or "/tmp") as native_td:
+        with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or tempfile.gettempdir()) as native_td:
             native_state = os.path.join(native_td, "native")
             with patch.dict(os.environ, {"AGY_NATIVE_STATE_DIR": native_state}):
                 t0 = time.perf_counter()
@@ -4418,7 +4419,7 @@ def _run_self_tests() -> int:
                         "args": {"Prompt": "帮我查一下日志"}}), cfg=default_cfg)["decision"] == "deny",
                 ))
 
-    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or "/tmp") as native_td:
+    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or tempfile.gettempdir()) as native_td:
         blocker = os.path.join(native_td, "blocked")
         with open(blocker, "w", encoding="utf-8") as fh:
             fh.write("not a dir")
@@ -4461,6 +4462,13 @@ def resolve_gpt_backend(cfg: Dict[str, Any], conv_id: Optional[str] = None) -> s
 
 
 def main() -> int:
+    if fleet_compat.IS_WINDOWS:
+        for stream in (sys.stdin, sys.stdout):
+            if hasattr(stream, "reconfigure"):
+                try:
+                    stream.reconfigure(encoding="utf-8", errors="replace")
+                except (OSError, ValueError):
+                    pass
     parser = argparse.ArgumentParser(description="Fleet controller and English-only gate for agy (/fleet; legacy /gate).")
     parser.add_argument("--mode", choices=("agent", "doc", "hook", "slash"), help="Execution mode")
     parser.add_argument("--text", default=None, help="Text to validate (reads stdin if omitted)")

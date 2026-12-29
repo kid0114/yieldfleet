@@ -22,10 +22,8 @@ from contextlib import contextmanager, nullcontext
 import datetime
 import gzip
 import shlex
-try:
-    import fcntl
-except ImportError:  # Windows: retain functionality without advisory file locking.
-    fcntl = None
+import fleet_compat
+from fleet_compat import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import inspect
@@ -260,7 +258,8 @@ def _file_lock(lock_name):
     os.chmod(parent, 0o700)
     fd = os.open(os.path.join(parent, lock_name), os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        os.fchmod(fd, 0o600)
+        if not fleet_compat.IS_WINDOWS:
+            os.fchmod(fd, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
             yield
@@ -307,7 +306,8 @@ def _atomic_write_bytes(path: str, payload: bytes, mode: int = 0o600) -> None:
     fd, tmp = tempfile.mkstemp(prefix='.panel-rollback.', dir=parent)
     try:
         with os.fdopen(fd, 'wb') as stream:
-            os.fchmod(stream.fileno(), mode)
+            if not fleet_compat.IS_WINDOWS:
+                os.fchmod(stream.fileno(), mode)
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
@@ -516,7 +516,8 @@ def write_lan_settings(settings: Dict[str, Any]) -> None:
     fd, tmp = tempfile.mkstemp(prefix=".panel-lan.", suffix=".tmp", dir=parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            os.fchmod(f.fileno(), 0o600)
+            if not fleet_compat.IS_WINDOWS:
+                os.fchmod(f.fileno(), 0o600)
             json.dump(settings, f, indent=2)
             f.write("\n")
         os.replace(tmp, os.path.join(parent, "panel-lan.json"))
@@ -552,24 +553,113 @@ def _parse_interfaces(output: str, *, ip_command: bool = False) -> List[Tuple[st
     return entries
 
 
+def _decode_console_output(raw: Any) -> str:
+    """Decode console bytes (UTF-8, OEM/ANSI codepage, then lossy) without ever raising."""
+    if isinstance(raw, str):
+        return raw
+    if not isinstance(raw, (bytes, bytearray)):
+        return ""
+    encodings = ["utf-8"]
+    try:
+        import ctypes
+        oem = int(ctypes.windll.kernel32.GetOEMCP())  # type: ignore[attr-defined]
+        if oem:
+            encodings.append(f"cp{oem}")
+    except Exception:
+        pass
+    try:
+        import locale
+        encodings.append(locale.getpreferredencoding(False))
+    except Exception:
+        pass
+    for enc in encodings:
+        try:
+            return bytes(raw).decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return bytes(raw).decode("utf-8", errors="replace")
+
+
+_IPCONFIG_BAD_LABEL = re.compile(r"gateway|subnet|mask|dns|dhcp|wins|\u7f51\u5173|\u5b50\u7f51|\u63a9\u7801", re.IGNORECASE)
+
+
+def _parse_windows_ipconfig(output: str) -> List[Tuple[str, str]]:
+    """Parse (localized) `ipconfig` output into (adapter header name, IPv4) pairs.
+
+    Adapter headers are the unindented lines ending in a colon (any language); address rows
+    are indented `<label> . . . : a.b.c.d` lines whose label names IPv4 / IP Address.
+    """
+    entries: List[Tuple[str, str]] = []
+    name = ""
+    for line in (output or "").splitlines():
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            stripped = line.strip()
+            if stripped.endswith((":", "\uff1a")):
+                name = stripped.rstrip(":\uff1a").strip()
+            continue
+        label, sep, value = line.partition(":")
+        if not sep or not name:
+            continue
+        if not re.search(r"IPv4|IP[ -]?Address|IP[ -]?Adresse", label, re.IGNORECASE) or _IPCONFIG_BAD_LABEL.search(label):
+            continue
+        match = re.search(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])", value)
+        if match:
+            entries.append((name, match[1]))
+    return entries
+
+
+_VIRTUAL_INTERFACE_RE = re.compile(
+    r"wireguard|(?<![a-z])wg\d|(?<![a-z])tap(?![a-z])|(?<![a-z])u?tun(?![a-z])|wintun|vethernet|wsl|"
+    r"tailscale|zerotier|hamachi|loopback|hyper-v|vmware|virtualbox|vbox|docker|openvpn|vpn|npcap|"
+    r"bluetooth|isatap|teredo|clash|sing-?box|virtual|pseudo|(?<![a-z])veth|(?<![a-z])virbr|(?<![a-z])br-",
+    re.IGNORECASE)
+_PHYSICAL_UNIX_RE = re.compile(r"^(en\d+|en[opsx]|eth|wlan|wl)")
+_PHYSICAL_WINDOWS_RE = re.compile(
+    r"ethernet|wi-?fi|wlan|wireless|local area connection|\blan\b|"
+    r"\u4ee5\u592a\u7f51|\u65e0\u7ebf|\u672c\u5730\u8fde\u63a5|\u7121\u7dda|\u30a4\u30fc\u30b5\u30cd\u30c3\u30c8", re.IGNORECASE)
+
+
+def _is_physical_interface(name: str) -> bool:
+    """True for physical Ethernet/Wi-Fi adapters; tunnels/virtual adapters need explicit --networks."""
+    name = str(name or "").strip()
+    if not name or _VIRTUAL_INTERFACE_RE.search(name):
+        return False
+    return bool(_PHYSICAL_UNIX_RE.match(name) or _PHYSICAL_WINDOWS_RE.search(name))
+
+
 def _read_interfaces(*, force: bool = False) -> List[Tuple[str, str]]:
     global _INTERFACE_CACHE
     with _INTERFACE_LOCK:
         now = time.monotonic()
         if not force and _INTERFACE_CACHE is not None and now - _INTERFACE_CACHE[0] < 5.0:
             return list(_INTERFACE_CACHE[1])
-        commands = [(["/sbin/ifconfig"], False)] if platform.system() == "Darwin" else [
-            (["ip", "-o", "-4", "addr", "show"], True), (["ifconfig"], False),
-        ]
+        commands = ([(["ipconfig"], False)] if fleet_compat.IS_WINDOWS else
+                    [(["/sbin/ifconfig"], False)] if platform.system() == "Darwin" else [
+                        (["ip", "-o", "-4", "addr", "show"], True), (["ifconfig"], False),
+                    ])
         entries = []
         for command, ip_command in commands:
             try:
+                if fleet_compat.IS_WINDOWS:
+                    result = subprocess.run(command, capture_output=True, timeout=2)
+                    if result.returncode == 0:
+                        entries = _parse_windows_ipconfig(_decode_console_output(result.stdout))
+                        break
+                    continue
                 result = subprocess.run(command, capture_output=True, text=True, timeout=2)
                 if result.returncode == 0:
                     entries = _parse_interfaces(result.stdout, ip_command=ip_command)
                     break
             except (OSError, subprocess.TimeoutExpired):
                 continue
+        if fleet_compat.IS_WINDOWS and not entries:
+            try:
+                entries = [("windows", item[4][0]) for item in
+                           socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)]
+            except OSError:
+                pass
         _INTERFACE_CACHE = (now, entries)
         return list(entries)
 
@@ -584,7 +674,7 @@ def get_lan_addresses(networks, interfaces=None) -> List[str]:
             continue
         if ip.version != 4 or ip.is_loopback or ip.is_unspecified:
             continue
-        physical = re.match(r"^(en\d+|en[opsx]|eth|wlan|wl)", name) is not None
+        physical = _is_physical_interface(name)
         if physical or any(ip in net for net in nets):
             entries.append((0 if physical else 1, str(ip)))
     return list(dict.fromkeys(address for _, address in sorted(entries, key=lambda row: row[0])))
@@ -664,6 +754,8 @@ def probe_health(port: int, timeout: float = 1.2) -> Optional[Dict[str, Any]]:
 def _pid_alive(pid: Any) -> bool:
     if not isinstance(pid, int) or pid <= 1:
         return False
+    if fleet_compat.IS_WINDOWS:
+        return fleet_compat.pid_alive(pid)
     try:
         os.kill(pid, 0)
         return True
@@ -809,6 +901,15 @@ def _verify_external_runner_process(pid: Any, rec: Dict[str, Any]) -> bool:
     rec_pid = rec.get("runner_pid")
     if not isinstance(rec_pid, int) or isinstance(rec_pid, bool) or rec_pid != pid:
         return False
+    if fleet_compat.IS_WINDOWS:
+        token = rec.get("process_start_token")
+        if not isinstance(token, str) or not token.strip():
+            return False
+        try:
+            alive, live_token = fleet_compat.process_identity(pid)
+        except Exception:
+            return False
+        return alive and isinstance(live_token, str) and live_token == token
     runner_script = rec.get("runner_script")
     if not isinstance(runner_script, str) or not runner_script.strip():
         return False
@@ -834,11 +935,8 @@ def _verify_external_runner_process(pid: Any, rec: Dict[str, Any]) -> bool:
         uid = int(parts[0])
     except (TypeError, ValueError):
         return False
-    try:
-        my_uid = os.getuid()  # type: ignore[attr-defined]
-    except Exception:
-        return False
-    if uid != my_uid:
+    my_uid = fleet_compat.current_uid()
+    if my_uid is not None and uid != my_uid:
         return False
     # (d) Live birth time must match the recorded start tightly.
     live_epoch = _parse_lstart_epoch(" ".join(parts[1:6]))
@@ -1102,15 +1200,19 @@ def _inspect_transcript_tail(
         return False, "", []
     step_limit = max_steps if isinstance(max_steps, int) and not isinstance(max_steps, bool) else 5
     fd = None
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
-        fd = os.open(brain_dir, flags)
-        for component in (conv_id, ".system_generated", "logs"):
-            child_fd = os.open(component, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child_fd
-        leaf = os.open("transcript.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                       dir_fd=fd)
+        if fleet_compat.IS_WINDOWS:
+            leaf = fleet_compat.open_in_dir_nofollow(
+                brain_dir, (conv_id, ".system_generated", "logs", "transcript.jsonl"), nonblock=True)
+        else:
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            fd = os.open(brain_dir, flags)
+            for component in (conv_id, ".system_generated", "logs"):
+                child_fd = os.open(component, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child_fd
+            leaf = os.open("transcript.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                           dir_fd=fd)
         try:
             st = os.fstat(leaf)
             if not stat.S_ISREG(st.st_mode):
@@ -1269,7 +1371,8 @@ def _read_main_sessions(
     fd = None
     if agy_sessions_dir and os.path.isdir(agy_sessions_dir) and not os.path.islink(agy_sessions_dir):
         try:
-            fd = os.open(agy_sessions_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fd = (agy_sessions_dir if fleet_compat.IS_WINDOWS else
+                  os.open(agy_sessions_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW))
         except OSError:
             pass
     brain_dir = history_mod._agy_brain_dir(source)
@@ -1286,7 +1389,9 @@ def _read_main_sessions(
                 try:
                     if not entry.is_file(follow_symlinks=False):
                         continue
-                    leaf = os.open(entry.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                    leaf = (fleet_compat.open_in_dir_nofollow(
+                        agy_sessions_dir, (entry.name,), nonblock=True) if fleet_compat.IS_WINDOWS else
+                        os.open(entry.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd))
                     with os.fdopen(leaf, encoding="utf-8") as stream:
                         st = os.fstat(stream.fileno())
                         if not stat.S_ISREG(st.st_mode):
@@ -1312,7 +1417,7 @@ def _read_main_sessions(
     except OSError:
         pass
     finally:
-        if fd is not None:
+        if fd is not None and not fleet_compat.IS_WINDOWS:
             os.close(fd)
 
     outcomes = budget_mod.load_main_outcomes()
@@ -1698,6 +1803,18 @@ def _evaluate_budget_payload(
             and row.get("window_5h_rem_pct") is None
             and "no quota API" in src
         )
+        # Forward authoritative pacing + agent-availability metadata for panel status/burn projection.
+        row["enabled_agent_count"] = info.get("enabled_agent_count", row.get("enabled_agent_count"))
+        has_enabled = info.get("has_enabled_agents", row.get("has_enabled_agents"))
+        row["has_enabled_agents"] = True if has_enabled is None else bool(has_enabled)
+        row["five_hour_guard"] = info.get("five_hour_guard") or row.get("five_hour_guard") or "NONE"
+        row["five_hour_blend"] = info.get("five_hour_blend", row.get("five_hour_blend"))
+        row["weekly_opportunity"] = info.get("weekly_opportunity") or row.get("weekly_opportunity") or row.get("state")
+        row["burst_guarded"] = bool(info.get("burst_guarded", row.get("burst_guarded")))
+        row["pool_lambda"] = info.get("pool_lambda", row.get("pool_lambda"))
+        # AGY clock-start state (awaiting_clock) rides alongside awaiting_first_use for the wake button.
+        row["awaiting_first_use"] = bool(row.get("awaiting_first_use", info.get("awaiting_first_use")))
+        row["awaiting_clock"] = bool(info.get("awaiting_clock", row.get("awaiting_clock")))
     return {
         "now": ev["now"],
         "collected_at": ev["collected_at"],
@@ -2075,8 +2192,10 @@ class FleetHTTPServer(ThreadingHTTPServer):
         self.stop_event = threading.Event()
         self.auto_refresh = auto_refresh
         # An injected collector persists its snapshot just like get_snapshot does.
+        # Default collector accepts force: scheduled refreshes pass force=False so the
+        # collectors honor the 6h allowance_unavailable backoff; manual refresh forces.
         self.refresh_fn = refresh_fn if refresh_fn is not None else (
-            lambda now: self.budget_mod.get_snapshot(refresh=True, now=now)
+            lambda now, force=True: self.budget_mod.get_snapshot(refresh=bool(force), now=now)
         )
         self.auto_refresh_backoff = auto_refresh_backoff
         self.refresh_in_flight = False
@@ -2594,10 +2713,41 @@ class FleetHTTPServer(ThreadingHTTPServer):
             "upgrades": list(raw.get("upgrades") or []),
             "new_models": list(raw.get("new_models") or []),
             "new_providers": list(raw.get("new_providers") or []),
+            "inactive_pools": list(raw.get("inactive_pools") or []),
+            "reactivated_pools": list(raw.get("reactivated_pools") or []),
         }
 
+    def _recheck_disabled_pool_lists(self) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Explicit user-triggered disabled-pool probe + read-only inactive/reactivated scan."""
+        snap = None
+        collect_fn = getattr(self.budget_mod, "collect_snapshot", None)
+        if callable(collect_fn):
+            kwargs: Dict[str, Any] = {"force": True}
+            try:
+                params = inspect.signature(collect_fn).parameters
+                if "include_disabled" in params or any(p.kind is p.VAR_KEYWORD for p in params.values()):
+                    kwargs["include_disabled"] = True
+            except (TypeError, ValueError):
+                kwargs["include_disabled"] = True
+            try:
+                with self.refresh_lock:
+                    candidate = collect_fn(**kwargs)
+                if isinstance(candidate, dict):
+                    snap = candidate
+            except Exception:
+                snap = None
+        if snap is None:
+            snap = self._cached_snapshot()
+        reg_path = self.reg_mod._config_path("agents.json", "AGY_AGENTS_REGISTRY", fallback=True)
+        registry = self.reg_mod.load_registry(reg_path)
+        return (
+            self.discover_mod.scan_inactive_pools(registry, snap),
+            self.discover_mod.scan_disabled_pools(registry, snap),
+        )
+
     def discover_payload(self, *, refresh: bool = False,
-                         harnesses: Optional[List[str]] = None) -> Dict[str, Any]:
+                         harnesses: Optional[List[str]] = None,
+                         recheck_disabled: bool = False) -> Dict[str, Any]:
         """Return cached or freshly probed discovery diff for authenticated viewers."""
         valid = {"pi", "omp", "agy", "grok", "muse"}
         selected = [str(h).strip().lower() for h in (harnesses or []) if str(h).strip().lower() in valid]
@@ -2628,7 +2778,7 @@ class FleetHTTPServer(ThreadingHTTPServer):
                 raw_probes = self._discover_raw
                 scanned_at = self._discover_scanned_at
         if raw_probes is None:
-            return {
+            result = {
                 "ok": True,
                 "scanned_at": None,
                 "harnesses": [],
@@ -2637,9 +2787,17 @@ class FleetHTTPServer(ThreadingHTTPServer):
                 "upgrades": [],
                 "new_models": [],
                 "new_providers": [],
+                "inactive_pools": [],
+                "reactivated_pools": [],
             }
-        diff = self.discover_mod.diff_probes(raw_probes, reg_mod=self.reg_mod, scanned_at=scanned_at)
-        return self._serialize_discover(diff)
+        else:
+            diff = self.discover_mod.diff_probes(raw_probes, reg_mod=self.reg_mod, scanned_at=scanned_at)
+            result = self._serialize_discover(diff)
+        if recheck_disabled:
+            inactive, reactivated = self._recheck_disabled_pool_lists()
+            result["inactive_pools"] = inactive
+            result["reactivated_pools"] = reactivated
+        return result
 
     def _cached_snapshot(self):
         return _load_json_safe(self.budget_mod._snapshot_path(), None)
@@ -2690,12 +2848,24 @@ class FleetHTTPServer(ThreadingHTTPServer):
         if isinstance(old_at, (int, float)) and collected_at <= old_at:
             raise RuntimeError("refresh did not advance collected_at")
 
-    def _perform_refresh(self, now: float) -> Dict[str, Any]:
+    def _call_refresh_fn(self, now: float, force: bool) -> Dict[str, Any]:
+        """Forced refreshes keep the legacy one-argument call; scheduled ones add force=False
+        only when the injected collector can accept it."""
+        if force:
+            return self.refresh_fn(now)
+        try:
+            params = inspect.signature(self.refresh_fn).parameters
+            takes_force = "force" in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
+        except (TypeError, ValueError):
+            takes_force = False
+        return self.refresh_fn(now, force=False) if takes_force else self.refresh_fn(now)
+
+    def _perform_refresh(self, now: float, *, force: bool = True) -> Dict[str, Any]:
         """Called with refresh_lock held; partial success still advances usable data."""
         before = self._cached_snapshot()
         persisted: Any = None
         try:
-            snap = self.refresh_fn(now)
+            snap = self._call_refresh_fn(now, force)
             persisted = self._cached_snapshot()
             old_at = before.get("collected_at") if isinstance(before, dict) else None
             for candidate in (snap, persisted):
@@ -2803,7 +2973,7 @@ class FleetHTTPServer(ThreadingHTTPServer):
                     return
                 # A manual refresh may have updated disk while this job was queued.
                 if self._snapshot_needs_refresh(self._cached_snapshot(), now=now)[0]:
-                    self._perform_refresh(now)
+                    self._perform_refresh(now, force=False)
         except Exception:
             pass  # _perform_refresh records the error and retry deadline.
         finally:
@@ -3110,11 +3280,11 @@ class FleetHandler(BaseHTTPRequestHandler):
                                "/api/overview", "/api/budget/pick", "/api/candidates", "/api/ledger", "/api/usage",
                                "/api/heatmap", "/api/matrix", "/api/routing", "/api/routing/preview",
                                "/api/routing/ladder", "/api/insights/main",
-                               "/api/agents/discover"),
-                       "POST": ("/api/pair", "/api/budget/refresh", "/api/budget/extra-reset", "/api/fx/refresh", "/api/gate", "/api/workers/kill", "/api/outcomes",
+                               "/api/agents/discover", "/api/discover"),
+                       "POST": ("/api/pair", "/api/budget/refresh", "/api/budget/wake", "/api/budget/extra-reset", "/api/fx/refresh", "/api/gate", "/api/workers/kill", "/api/outcomes",
                                 "/api/main-outcomes", "/api/workflows/verdict", "/api/workflows/close",
                                 "/api/routing/config", "/api/routing/preview", "/api/routing",
-                                "/api/routing/ladder", "/api/agents/discover", "/api/agents")}
+                                "/api/routing/ladder", "/api/agents/discover", "/api/discover", "/api/agents/disable-pool", "/api/agents/enable-pool", "/api/agents")}
             run_detail_get = self.command == 'GET' and path.startswith('/api/runs/')
             agent_delete = self.command == "DELETE" and re.fullmatch(r"/api/agents/[^/]+", path) is not None
             if path not in allowed.get(self.command, ()) and not run_detail_get and not agent_delete:
@@ -3447,9 +3617,10 @@ class FleetHandler(BaseHTTPRequestHandler):
             self._send_json(200 if detail else 404, dict(ok=True, **detail) if detail else {'ok': False, 'error': 'Run not found'})
             return
 
-        if path == "/api/agents/discover":
+        if path in ("/api/agents/discover", "/api/discover"):
             try:
-                # GET is strictly cache-only; live scans require Origin-checked POST.
+                # GET is strictly cache-only (no live collection, CSRF-safe); disabled-pool
+                # re-checks require the Origin-checked POST {"recheck_disabled": true}.
                 self._send_json(200, self.server.discover_payload(refresh=False))
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
@@ -3764,6 +3935,30 @@ class FleetHandler(BaseHTTPRequestHandler):
                 self._send_json(502, {"ok": False, "error": str(exc)})
             return
 
+        if path == "/api/budget/wake":
+            pool = body.get("pool") if isinstance(body, dict) else None
+            if set(body) - {"pool"} or pool not in ("agy", "agy-3p"):
+                self._send_json(400, {"ok": False, "error": "pool must be 'agy' or 'agy-3p'"})
+                return
+            wake_fn = getattr(self.server.budget_mod, "wake_agy_pool", None)
+            if not callable(wake_fn):
+                self._send_json(501, {"ok": False, "error": "Budget wake support is unavailable"})
+                return
+            try:
+                with self.server.refresh_lock:
+                    result = wake_fn(pool)
+                if not isinstance(result, dict) or not result.get("ok"):
+                    self.server.clear_response_cache()
+                    self._send_json(400, result if isinstance(result, dict)
+                                    else {"ok": False, "error": "Budget wake failed"})
+                    return
+                self.server.clear_response_cache()
+                ov = self.server.overview()
+                self._send_json(200, dict(result, budget=ov.get("budget"), wake=result))
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            return
+
         if path == "/api/budget/refresh":
             try:
                 self.server.refresh_budget()
@@ -3831,15 +4026,65 @@ class FleetHandler(BaseHTTPRequestHandler):
             self._handle_post_gate(body)
             return
 
-        if path == "/api/agents/discover":
+        if path in ("/api/agents/discover", "/api/discover"):
             try:
                 raw_harnesses = body.get("harnesses") if isinstance(body, dict) else None
                 if raw_harnesses is not None and not isinstance(raw_harnesses, list):
                     self._send_json(400, {"ok": False, "error": "harnesses must be a list of harness names"})
                     return
-                self._send_json(200, self.server.discover_payload(refresh=True, harnesses=raw_harnesses))
+                recheck = bool(body.get("recheck_disabled")) if isinstance(body, dict) else False
+                # The live disabled-pool probe is browser-reachable, so it always needs an Origin.
+                if recheck and not self._check_origin(remote=True):
+                    return
+                self._send_json(200, self.server.discover_payload(
+                    refresh=True, harnesses=raw_harnesses, recheck_disabled=recheck))
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
+            return
+
+        if path in ("/api/agents/disable-pool", "/api/agents/enable-pool"):
+            enabling = path == "/api/agents/enable-pool"
+            pool = body.get("pool") if isinstance(body, dict) else None
+            if (set(body) - {"pool"} or not isinstance(pool, str)
+                    or re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", pool) is None):
+                self._send_json(400, {"ok": False, "error": "Invalid pool"})
+                return
+            if not (self.is_local_client or self.device is not None):
+                self._send_json(403, {"ok": False, "error": "Agent pool management requires a local or paired session"})
+                return
+            reg_mod = self.server.reg_mod
+            with self.server.write_lock:
+                if not self._recheck_paired_session():
+                    return
+                write_path = reg_mod._config_path("agents.json", "AGY_AGENTS_REGISTRY")
+                read_path = reg_mod._config_path("agents.json", "AGY_AGENTS_REGISTRY", fallback=True)
+                try:
+                    data = copy.deepcopy(reg_mod.load_registry(read_path))
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": f"Cannot load registry: {exc}"})
+                    return
+                agents = data.get("agents") if isinstance(data, dict) else None
+                matched = [
+                    aid for aid, spec in (agents.items() if isinstance(agents, dict) else [])
+                    if isinstance(spec, dict) and str(spec.get("pool") or "").strip().lower() == pool
+                ]
+                if not matched:
+                    self._send_json(404, {"ok": False, "error": f"Pool '{pool}' has no registered agents"})
+                    return
+                for aid in matched:
+                    agents[aid]["enabled"] = enabling
+                try:
+                    reg_mod.save_registry(data, write_path)
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": f"Cannot save registry: {exc}"})
+                    return
+            self.server.clear_response_cache()
+            self._send_json(200, {
+                "ok": True,
+                "pool": pool,
+                ("enabled" if enabling else "disabled"): sorted(matched),
+                ("enabled_count" if enabling else "disabled_count"): len(matched),
+            })
             return
 
         if self.command == 'PUT' and path.startswith('/api/agents/'):
@@ -4122,7 +4367,13 @@ class FleetHandler(BaseHTTPRequestHandler):
                 except (ValueError, TypeError) as exc:
                     self._send_json(400, {'ok': False, 'error': str(exc)})
                     return
-            data.setdefault("agents", {})[aid] = entry
+            prev_entry = data.setdefault("agents", {}).get(aid)
+            # An unrelated edit must never silently re-enable a disabled agent.
+            if isinstance(body.get("enabled"), bool):
+                entry["enabled"] = body["enabled"]
+            elif isinstance(prev_entry, dict) and "enabled" in prev_entry:
+                entry["enabled"] = prev_entry["enabled"]
+            data["agents"][aid] = entry
 
             # Replace aliases previously owned by aid, then apply new list
             amap = data.setdefault("aliases", {})
@@ -4278,7 +4529,9 @@ class FleetHandler(BaseHTTPRequestHandler):
             return
         # Open via O_NOFOLLOW so a symlink cannot escape the status dir.
         try:
-            snap_fd = os.open(st_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            snap_fd = (fleet_compat.open_regular_nofollow(st_file, nonblock=True)
+                       if fleet_compat.IS_WINDOWS else
+                       os.open(st_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)))
         except FileNotFoundError:
             self._send_json(404, {"ok": False, "error": f"No active worker snapshot for PID {raw_pid}"})
             return
@@ -4322,7 +4575,10 @@ class FleetHandler(BaseHTTPRequestHandler):
             self._send_json(403, {"ok": False, "error": "Worker PID does not match a verified external runner process"})
             return
         try:
-            os.kill(raw_pid, signal.SIGTERM)
+            if fleet_compat.IS_WINDOWS:
+                fleet_compat.kill_process_group(raw_pid, force=True)
+            else:
+                os.kill(raw_pid, signal.SIGTERM)
         except OSError as exc:
             self._send_json(409, {"ok": False, "error": f"Could not signal PID {raw_pid}: {exc}"})
             return
@@ -4358,7 +4614,8 @@ def _try_acquire_serve_lock() -> Tuple[Optional[int], bool]:
     os.makedirs(panel_dir, mode=0o700, exist_ok=True)
     fd = os.open(os.path.join(panel_dir, "panel-serve.lock"), os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        os.fchmod(fd, 0o600)
+        if not fleet_compat.IS_WINDOWS:
+            os.fchmod(fd, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         os.close(fd)
@@ -4448,14 +4705,7 @@ def _cmd_serve_locked(port: int, *, lan: bool = False) -> int:
 
 
 def _open_browser(url: str) -> None:
-    try:
-        sys_name = platform.system()
-        if sys_name == "Darwin":
-            subprocess.Popen(["open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        elif sys_name == "Linux":
-            subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    except Exception:
-        pass
+    fleet_compat.open_browser_url(url)
 
 
 def _cli_error(message: str, as_json: bool) -> int:
@@ -4527,7 +4777,7 @@ def _cmd_ensure_locked(port: int, *, open_browser: bool = False, as_json: bool =
     log_f = open(_panel_log_path(), "a", encoding="utf-8")
     try:
         proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log_f, stderr=log_f,
-                                start_new_session=True, close_fds=True)
+                                **fleet_compat.detached_popen_kwargs(), close_fds=True)
     finally:
         log_f.close()
 
@@ -4628,6 +4878,69 @@ def _cmd_stop_locked(*, as_json: bool = False) -> int:
 # Offline Integration Self-Tests (deterministic HTTP + real loopback, isolated data)
 # ---------------------------------------------------------------------------
 
+def _audit_hook_source(script_path: str, violation_path: str, *, platform: Optional[str] = None) -> str:
+    """sitecustomize.py source guarding the detached CLI self-test lifecycle against external I/O."""
+    plat = sys.platform if platform is None else platform
+    script_norm = os.path.normcase(os.path.realpath(script_path))
+    if plat == "win32":
+        # On Windows subprocess.Popen audit passes args[0]=executable and args[1]=command-line str
+        # (or list/tuple). stop --json also invokes taskkill via fleet_compat.terminate_process_tree.
+        return "\n".join([
+            "import os, sys, shlex",
+            f"_SCRIPT = {script_norm!r}",
+            f"_VIOLATION = {violation_path!r}",
+            "def _norm(p):",
+            "    try: return os.path.normcase(os.path.realpath(str(p)))",
+            "    except Exception: return ''",
+            "def _tokens(argv):",
+            "    if isinstance(argv, (list, tuple)): return [str(x) for x in argv]",
+            "    if isinstance(argv, str): return [t.strip('\"') for t in shlex.split(argv, posix=False) if t.strip('\"')]",
+            "    return []",
+            "def guard(event, args):",
+            "    forbidden = False",
+            "    if event == 'subprocess.Popen':",
+            "        exe = args[0] if len(args) > 0 else None",
+            "        argv = args[1] if len(args) > 1 else None",
+            "        toks = _tokens(argv)",
+            "        py_exe = _norm(sys.executable)",
+            "        ok_serve = False",
+            "        if toks and (_norm(toks[0]) == py_exe or (exe is not None and _norm(exe) == py_exe)):",
+            "            for i in range(len(toks) - 1):",
+            "                if _norm(toks[i]) == _SCRIPT and toks[i + 1] == 'serve':",
+            "                    ok_serve = True",
+            "                    break",
+            "        names = {str(p).replace('\\\\', '/').rsplit('/', 1)[-1].lower() for p in (([exe] if exe else []) + toks[:1])}",
+            "        forbidden = not (ok_serve or bool(names & {'taskkill', 'taskkill.exe'}))",
+            "    elif event in ('socket.connect', 'socket.bind'):",
+            "        address = args[1]",
+            "        forbidden = not (isinstance(address, tuple) and address[0] in ('127.0.0.1', '::1', 'localhost'))",
+            "    elif event == 'socket.getaddrinfo':",
+            "        forbidden = args[0] not in ('127.0.0.1', '::1', 'localhost')",
+            "    if forbidden:",
+            f"        with open({violation_path!r}, 'a') as f: f.write(event + '\\n')",
+            "        raise RuntimeError('external I/O forbidden in fleet self-test')",
+            "sys.addaudithook(guard)",
+            "",
+        ])
+    return (
+        "import os, sys\n"
+        "def guard(event, args):\n"
+        "    forbidden = False\n"
+        "    if event == 'subprocess.Popen':\n"
+        "        argv = args[1]\n"
+        f"        forbidden = not (isinstance(argv, (list, tuple)) and len(argv) >= 3 and os.path.realpath(argv[0]) == os.path.realpath(sys.executable) and os.path.realpath(argv[1]) == {script_path!r} and argv[2] == 'serve')\n"
+        "    elif event in ('socket.connect', 'socket.bind'):\n"
+        "        address = args[1]\n"
+        "        forbidden = not (isinstance(address, tuple) and address[0] in ('127.0.0.1', '::1', 'localhost'))\n"
+        "    elif event == 'socket.getaddrinfo':\n"
+        "        forbidden = args[0] not in ('127.0.0.1', '::1', 'localhost')\n"
+        "    if forbidden:\n"
+        f"        with open({violation_path!r}, 'a') as f: f.write(event + '\\n')\n"
+        "        raise RuntimeError('external I/O forbidden in fleet self-test')\n"
+        "sys.addaudithook(guard)\n"
+    )
+
+
 def run_self_tests() -> int:
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import ExitStack, redirect_stdout
@@ -4688,7 +5001,7 @@ def run_self_tests() -> int:
         result = (status, json.loads(txt) if "application/json" in response_headers.get("Content-Type", "") else txt)
         return (*result, response_headers) if with_headers else result
 
-    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or "/tmp") as raw_td, ExitStack() as offline:
+    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or tempfile.gettempdir()) as raw_td, ExitStack() as offline:
         deterministic = offline.enter_context(ExitStack())
         guards = [deterministic.enter_context(patch(target, side_effect=AssertionError(f"live I/O forbidden: {target}")))
                   for target in ("subprocess.run", "subprocess.Popen", "socket.socket.connect",
@@ -4930,6 +5243,84 @@ def run_self_tests() -> int:
                           and "pending" not in awaiting_payload["brief"]
                           and awaiting_payload["errors"] == awaiting_snapshot["errors"]))
 
+            burst5_snapshot = {
+                "collected_at": fixed_now, "errors": {},
+                "pools": {"kimi": {
+                    "pool": "kimi", "conf": "high",
+                    "weekly_rem_pct": 60.0, "weekly_resets_at": fixed_now + 140 * 3600,
+                    "window_5h_rem_pct": 32.0, "window_5h_resets_at": fixed_now + 2 * 3600,
+                    "exhausted": False,
+                }},
+            }
+            burst5_payload = _evaluate_budget_payload(
+                srv.budget_mod, {}, None, snapshot=burst5_snapshot, now=fixed_now,
+            )
+            burst5_row = burst5_payload["rows"][0]
+            tests.append(("budget payload surfaces 5h BURST_GUARDED with weekly NORMAL and burst_guarded=False",
+                          burst5_row["five_hour_guard"] == "BURST_GUARDED"
+                          and burst5_row["weekly_opportunity"] == "NORMAL"
+                          and burst5_row["burst_guarded"] is False
+                          and burst5_row["five_hour_blend"] is not None
+                          and burst5_row["pool_lambda"] > 1.0))
+
+            class _MetaBudgetStub:
+                _snapshot_path = staticmethod(lambda: os.path.join(td, "nonexistent-snapshot.json"))
+
+                @staticmethod
+                def load_overrides(now=None):
+                    return {}
+
+                @staticmethod
+                def snapshot_needs_refresh(snap, now=None):
+                    return False, "fresh"
+
+                @staticmethod
+                def evaluate_all(snap, overrides=None, reg_data=None, gate_pool=None, now=None):
+                    return {
+                        "now": now, "collected_at": snap["collected_at"], "age_sec": 0.0,
+                        "stale": False, "hub_conserve": False, "gate_rule": None,
+                        "reg_data": reg_data or {},
+                        "pools": {
+                            "kimi": {"pool": "kimi", "state": "EXPIRING_SURPLUS", "five_hour_guard": "BURST_GUARDED",
+                                     "five_hour_blend": 0.6, "weekly_opportunity": "EXPIRING_SURPLUS",
+                                     "burst_guarded": False, "pool_lambda": 1.96,
+                                     "enabled_agent_count": 0, "has_enabled_agents": False},
+                            "claude": {"pool": "claude", "state": "NORMAL", "five_hour_guard": "NONE",
+                                       "weekly_opportunity": "NORMAL", "enabled_agent_count": 3,
+                                       "has_enabled_agents": True},
+                            "omp": {"pool": "omp", "state": "NORMAL", "five_hour_guard": "UNVERIFIED"},
+                        },
+                    }
+
+                @staticmethod
+                def _display_rows(ev):
+                    rows = [{"pool": pk, "label": pk, "state": info["state"], "glyph": "▲"}
+                            for pk, info in ev["pools"].items()]
+                    return rows, len(rows), len(rows)
+
+                @staticmethod
+                def render_budget_brief(ev):
+                    return "[budget] stub"
+
+            meta_payload = _evaluate_budget_payload(
+                _MetaBudgetStub, {}, None, snapshot={"collected_at": fixed_now, "pools": {"kimi": {}, "claude": {}, "omp": {}}},
+                now=fixed_now,
+            )
+            meta_by_pool = {r["pool"]: r for r in meta_payload["rows"]}
+            tests.append(("budget payload forwards zero-enabled-agent metadata and 5h guard fields",
+                          meta_by_pool["kimi"]["enabled_agent_count"] == 0
+                          and meta_by_pool["kimi"]["has_enabled_agents"] is False
+                          and meta_by_pool["kimi"]["five_hour_guard"] == "BURST_GUARDED"
+                          and meta_by_pool["kimi"]["five_hour_blend"] == 0.6
+                          and meta_by_pool["kimi"]["weekly_opportunity"] == "EXPIRING_SURPLUS"
+                          and meta_by_pool["kimi"]["burst_guarded"] is False
+                          and meta_by_pool["kimi"]["pool_lambda"] == 1.96
+                          and meta_by_pool["claude"]["enabled_agent_count"] == 3
+                          and meta_by_pool["claude"]["has_enabled_agents"] is True
+                          and meta_by_pool["omp"]["enabled_agent_count"] is None
+                          and meta_by_pool["omp"]["has_enabled_agents"] is True
+                          and meta_by_pool["omp"]["five_hour_guard"] == "UNVERIFIED"))
+
             for method in ('GET', 'POST', 'PUT', 'DELETE'):
                 with patch.object(FleetHandler, '_authorize', side_effect=RuntimeError('backend exploded')):
                     error_code, error_body = http_req(base + '/api/health', method=method)
@@ -4958,7 +5349,9 @@ def run_self_tests() -> int:
                 srv._discover_raw, srv._discover_scanned_at = saved_discovery
             tests.append(('discovery probes never hold the short-lived cached-result swap lock',
                           probe_swap_lock_available == [True]))
-            with patch('os.kill', side_effect=PermissionError):
+            with patch('os.kill', side_effect=PermissionError), (
+                    patch.object(fleet_compat, "pid_alive", return_value=True)
+                    if fleet_compat.IS_WINDOWS else nullcontext()):
                 tests.append(('EPERM means an existing PID is alive, not stale', _pid_alive(515151)))
             malformed_worker_path = os.path.join(wdir, 'malformed-numbers.json')
             _atomic_write_json(malformed_worker_path, {'state': 'running', 'kind': 'native',
@@ -5053,7 +5446,8 @@ def run_self_tests() -> int:
                                dict(running_rec, updatedAt=(fixed_now - 8) * 1000, steps=999))
             os.symlink(os.path.join(main_dir, "main-running.json"), os.path.join(main_dir, "linked.json"))
             os.mkdir(os.path.join(main_dir, "directory.json"))
-            os.mkfifo(os.path.join(main_dir, "pipe.json"))
+            if not fleet_compat.IS_WINDOWS:
+                os.mkfifo(os.path.join(main_dir, "pipe.json"))
             with open(os.path.join(main_dir, "broken.json"), "w") as stream:
                 stream.write('{"partial":')
             main_ratings = {
@@ -5850,7 +6244,7 @@ def run_self_tests() -> int:
                                                                             'specialty': 'backend-systems',
                                                                             'deadline_s': 180.0, 'timeout_s': 240.0}
                           and _load_json_safe(routing_path, None) == policy
-                          and os.stat(routing_path).st_mode & 0o777 == 0o600))
+                          and (fleet_compat.IS_WINDOWS or os.stat(routing_path).st_mode & 0o777 == 0o600)))
             tests.append(('POST routing config returns updated routing and pinned resolution without collectors',
                           c_saved == 200 and saved_routing['routing']['policy'] == evaluated(policy)
                           and saved_routing['routing']['mode'] == 'manual'
@@ -5872,13 +6266,13 @@ def run_self_tests() -> int:
                           and all(next(c for c in post_role['candidates'] if c['pair_id'] == post_role[engine]['winner'])['authority_match']
                                   for engine in ('ec', 'loss'))))
             c_blocked, blocked_pin = http_req(base + '/api/routing/preview', 'POST', {'policy': {'role_overrides': {
-                'project-coding': {'pin': 'k3:xhigh', 'specialty': 'long-context-synthesis'}}}}, {'Origin': base})
-            blocked_role = blocked_pin['routing']['roles']['project-coding']
+                'review': {'pin': 'k3:low', 'specialty': 'long-context-synthesis'}}}}, {'Origin': base})
+            blocked_role = blocked_pin['routing']['roles']['review']
             tests.append(('pin outside the quality envelope is reported as blocked with its reason, never silently ranked',
                           c_blocked == 200 and blocked_role['winner']['source'] == 'pin_blocked_gate'
-                          and blocked_role['winner']['pinned_pair_id'] == 'k3:xhigh'
+                          and blocked_role['winner']['pinned_pair_id'] == 'k3:low'
                           and blocked_role['winner']['pinned_unavailable_reason'] == 'quality_envelope'
-                          and 'k3:xhigh' not in blocked_role['ec']['ranked']
+                          and 'k3:low' not in blocked_role['ec']['ranked']
                           and all(c['capabilities']['long_ctx_1m'] for c in blocked_role['candidates'])
                           and _load_json_safe(routing_path, None) == policy))
             catalog_before = _load_json_safe(routing_path, None)
@@ -6332,7 +6726,7 @@ def run_self_tests() -> int:
                               c_econ_save == 200 and econ_save['policy']['usd_cny_rate'] == 7.6
                               and econ_save['policy']['pool_economics'] == economics_patch['pool_economics']
                               and _load_json_safe(routing_path, {}) == econ_save['policy']
-                              and os.stat(routing_path).st_mode & 0o777 == 0o600
+                              and (fleet_compat.IS_WINDOWS or os.stat(routing_path).st_mode & 0o777 == 0o600)
                               and saved_econ == prev_routing['economics']
                               and all(set(c['ec']['basis']) == {'effective', 'sub_cash', 'api_list'}
                                       for role in econ_save['routing']['roles'].values() for c in role['candidates'])
@@ -7723,6 +8117,29 @@ def run_self_tests() -> int:
                 rules_sync.call_count == 2 and d_add["synced"] and d_del["synced"]
                 and rules_fingerprint() == rules_before,
             ))
+            # An unrelated edit of a disabled agent must keep enabled=False; explicit enabled still wins.
+            off_agent = {
+                "id": "ds-off", "route": "pi", "pool": "deepseek", "model": "deepseek/r2",
+                "thinking_levels": ["low", "high"], "default_thinking": "high", "fast_thinking": "low",
+                "in_roster": False, "description": "Disabled worker for enabled-flag preservation.",
+            }
+            c_off_add, _ = http_req(f"{base}/api/agents", method="POST", body=dict(off_agent, enabled=False),
+                                    headers={"Origin": base})
+            c_off_edit, _ = http_req(f"{base}/api/agents", method="POST",
+                                     body=dict(off_agent, description="Edited description only, still disabled."),
+                                     headers={"Origin": base})
+            off_after_edit = srv.reg_mod.load_registry(reg_path)["agents"].get("ds-off", {})
+            c_off_on, _ = http_req(f"{base}/api/agents", method="POST", body=dict(off_agent, enabled=True),
+                                   headers={"Origin": base})
+            off_after_enable = srv.reg_mod.load_registry(reg_path)["agents"].get("ds-off", {})
+            http_req(f"{base}/api/agents/ds-off", method="DELETE", headers={"Origin": base})
+            tests.append((
+                "editing a disabled agent description preserves enabled=False unless enabled is explicit",
+                c_off_add == c_off_edit == c_off_on == 200
+                and off_after_edit.get("enabled") is False
+                and "Edited description" in off_after_edit.get("description", "")
+                and off_after_enable.get("enabled") is True,
+            ))
 
             # Wave-1 baseline CRUD is local-only and validated before registry writes.
             profile_agent = dict(id='baseline-wave1', route='pi', pool='deepseek', model='deepseek/r2',
@@ -8381,6 +8798,7 @@ def run_self_tests() -> int:
                 "U08: GET/POST /api/agents/discover stays idle until POST scan, enforces Origin, and returns UI schema",
                 c_d0 == 200 and d_d0["scanned_at"] is None and d_d0["harnesses"] == [] and calls_before == 0
                 and c_d_csrf == 403
+                and isinstance(d_d1.get("inactive_pools"), list)
                 and c_d1 == 200 and isinstance(d_d1["harnesses"], list) and len(d_d1["harnesses"]) == 5
                 and isinstance(d_d1["scanned_at"], (int, float))
                 and any(u["agent_id"] == "astra" and u["suggested_model"] == "openai-codex/gpt-6.4-astra" for u in d_d1["upgrades"])
@@ -8388,6 +8806,114 @@ def run_self_tests() -> int:
                 and any(m["model"] == "claude-opus-5-5" and m["suggested_pool"] == "agy-3p" for m in d_d1["new_models"])
                 and c_d2 == 200 and disc_calls[0] == 1 and len(d_d2["upgrades"]) == len(d_d1["upgrades"]),
             ))
+
+            reg_bytes_before_pool_disable = open(reg_path, "rb").read()
+            c_dis_csrf, _ = http_req(f"{base}/api/agents/disable-pool", method="POST",
+                                     body={"pool": "muse"}, headers={"Origin": "http://evil.example"})
+            c_dis, d_dis = http_req(f"{base}/api/agents/disable-pool", method="POST",
+                                    body={"pool": "muse"}, headers={"Origin": base})
+            disabled_reg = srv.reg_mod.load_registry(reg_path)
+            muse_after_disable = [spec for spec in disabled_reg["agents"].values() if spec.get("pool") == "muse"]
+            _atomic_write_bytes(reg_path, reg_bytes_before_pool_disable, 0o600)
+            tests.append(("POST /api/agents/disable-pool disables only target pool fields safely with CSRF check",
+                          c_dis_csrf == 403 and c_dis == 200 and muse_after_disable
+                          and all(spec.get("enabled") is False for spec in muse_after_disable)
+                          and all(spec.get("route") == "muse" for spec in muse_after_disable)))
+
+            import shutil as _shutil
+            orig_reg_before_enable = reg_bytes_before_pool_disable
+            reg_before_enable = json.loads(orig_reg_before_enable.decode("utf-8"))
+            try:
+                c_dis2, _ = http_req(f"{base}/api/agents/disable-pool", method="POST",
+                                     body={"pool": "muse"}, headers={"Origin": base})
+                c_en_csrf, _ = http_req(f"{base}/api/agents/enable-pool", method="POST",
+                                        body={"pool": "muse"}, headers={"Origin": "http://evil.example"})
+                c_en_bad, _ = http_req(f"{base}/api/agents/enable-pool", method="POST",
+                                       body={"pool": "Bad Pool!"}, headers={"Origin": base})
+                c_en_404, _ = http_req(f"{base}/api/agents/enable-pool", method="POST",
+                                       body={"pool": "nonexistent-pool"}, headers={"Origin": base})
+                muse_still_disabled = all(
+                    spec.get("enabled") is False
+                    for spec in srv.reg_mod.load_registry(reg_path)["agents"].values()
+                    if spec.get("pool") == "muse"
+                )
+
+                recheck_calls = []
+                def fake_recheck_collect(*, force=False, include_disabled=False):
+                    recheck_calls.append({"force": force, "include_disabled": include_disabled})
+                    return {"collected_at": fixed_now, "errors": {},
+                            "pools": {"muse": {"pool": "muse", "allowance_unavailable": False, "weekly_rem_pct": 50.0}}}
+
+                real_which = _shutil.which
+                with patch.object(srv.budget_mod, "collect_snapshot", side_effect=fake_recheck_collect), \
+                        patch("shutil.which", side_effect=lambda name: "/usr/bin/muse" if name == "muse" else real_which(name)):
+                    c_rc_get, d_rc_get = http_req(f"{base}/api/discover?recheck_disabled=1")
+                    calls_after_get = len(recheck_calls)
+                    c_rc_csrf, _ = http_req(f"{base}/api/discover", method="POST",
+                                            body={"recheck_disabled": True}, headers={"Origin": "http://evil.example"})
+                    c_rc_noorigin, _ = http_req(f"{base}/api/agents/discover", method="POST",
+                                                body={"recheck_disabled": True})
+                    calls_after_csrf = len(recheck_calls)
+                    c_rc_post, d_rc_post = http_req(f"{base}/api/discover", method="POST",
+                                                    body={"recheck_disabled": True}, headers={"Origin": base})
+
+                c_en, d_en = http_req(f"{base}/api/agents/enable-pool", method="POST",
+                                      body={"pool": "muse"}, headers={"Origin": base})
+                reg_after_enable = srv.reg_mod.load_registry(reg_path)
+                reg_expected_non_muse = {
+                    aid: spec for aid, spec in reg_before_enable["agents"].items() if spec.get("pool") != "muse"
+                }
+                reg_actual_non_muse = {
+                    aid: spec for aid, spec in reg_after_enable["agents"].items() if spec.get("pool") != "muse"
+                }
+                expected_muse = {
+                    aid: dict(spec, enabled=True) for aid, spec in reg_before_enable["agents"].items()
+                    if spec.get("pool") == "muse"
+                }
+                actual_muse = {
+                    aid: spec for aid, spec in reg_after_enable["agents"].items() if spec.get("pool") == "muse"
+                }
+            finally:
+                _atomic_write_bytes(reg_path, orig_reg_before_enable, 0o600)
+                srv.clear_response_cache()
+
+            reactivated_names_get = [r["pool"] for r in d_rc_get.get("reactivated_pools", [])]
+            reactivated_names_post = [r["pool"] for r in d_rc_post.get("reactivated_pools", [])]
+            tests.append(("POST /api/agents/enable-pool restores only target pool enabled=True preserving fields with CSRF check",
+                          c_dis2 == 200 and c_en_csrf == 403 and c_en_bad == 400 and c_en_404 == 404 and muse_still_disabled
+                          and c_en == 200 and d_en.get("enabled_count") == len(expected_muse) > 0
+                          and actual_muse == expected_muse and reg_actual_non_muse == reg_expected_non_muse))
+            tests.append(("GET ?recheck_disabled=1 stays cache-only; Origin-checked POST recheck_disabled runs collect_snapshot(force=True, include_disabled=True)",
+                          c_rc_get == 200 and c_rc_post == 200
+                          and "muse" in reactivated_names_post
+                          and calls_after_get == 0 and calls_after_csrf == 0 and len(recheck_calls) == 1
+                          and all(c == {"force": True, "include_disabled": True} for c in recheck_calls)
+                          and c_rc_csrf == 403 and c_rc_noorigin == 403))
+
+            orig_wake_fn = getattr(srv.budget_mod, "wake_agy_pool", None)
+            wake_calls = []
+            def fake_wake(target_pool):
+                wake_calls.append(target_pool)
+                return {"ok": True, "pool": target_pool, "agent": "test-wake-agent",
+                        "weekly_resets_at": fixed_now + 86400, "window_5h_resets_at": fixed_now + 3600,
+                        "weekly_rem_pct": 99.0}
+            try:
+                srv.budget_mod.wake_agy_pool = fake_wake
+                c_w_bad, _ = http_req(f"{base}/api/budget/wake", method="POST",
+                                      body={"pool": "muse"}, headers={"Origin": base})
+                c_w_csrf, _ = http_req(f"{base}/api/budget/wake", method="POST",
+                                       body={"pool": "agy"}, headers={"Origin": "http://evil.example"})
+                c_w_ok, d_w_ok = http_req(f"{base}/api/budget/wake", method="POST",
+                                          body={"pool": "agy"}, headers={"Origin": base})
+            finally:
+                if orig_wake_fn is None:
+                    delattr(srv.budget_mod, "wake_agy_pool")
+                else:
+                    srv.budget_mod.wake_agy_pool = orig_wake_fn
+            tests.append(("POST /api/budget/wake validates pool, enforces CSRF, and returns refreshed budget",
+                          c_w_bad == 400 and c_w_csrf == 403 and c_w_ok == 200
+                          and d_w_ok.get("weekly_resets_at") == fixed_now + 86400
+                          and isinstance(d_w_ok.get("budget"), dict) and wake_calls == ["agy"]))
 
             # 6. Worker kill rejects unknown arbitrary PIDs safely
             c_k, _ = http_req(f"{base}/api/workers/kill", method="POST", body={"runner_pid": 999999}, headers={"Origin": base})
@@ -8516,9 +9042,42 @@ def run_self_tests() -> int:
             tests.append(("minimal/forged-native/recycled-PID snapshots are rejected by kill handler with 403 and zero os.kill calls",
                           strict_ok))
 
+            windows_pid = 515201
+            windows_path = os.path.join(wdir, f"{windows_pid}.json")
+            try:
+                for case, saved_token, live_identity, expected in (
+                        ("matching token", "win32:123", (True, "win32:123"), 200),
+                        ("missing token", None, (True, "win32:123"), 403),
+                        ("empty token", "", (True, "win32:123"), 403),
+                        ("recycled PID", "win32:123", (True, "win32:456"), 403),
+                        ("dead PID", "win32:123", (False, None), 403),
+                        ("unavailable identity", "win32:123", (True, None), 403)):
+                    windows_rec = dict(runner_pid=windows_pid, pid=windows_pid, state="running",
+                                       kind="external", killable=True)
+                    if saved_token is not None:
+                        windows_rec["process_start_token"] = saved_token
+                    _atomic_write_json(windows_path, windows_rec)
+                    with patch.object(fleet_compat, "IS_WINDOWS", True), \
+                            patch.object(fleet_compat, "process_identity", return_value=live_identity), \
+                            patch.object(fleet_compat, "kill_process_group") as tree_kill, \
+                            patch("os.kill", side_effect=AssertionError("Windows must not signal directly")), \
+                            patch("subprocess.run", side_effect=AssertionError("Windows must not run ps")):
+                        status, _ = http_req(f"{base}/api/workers/kill", method="POST",
+                                             body={"runner_pid": windows_pid}, headers={"Origin": base})
+                    tests.append(("Windows worker stop: " + case,
+                                  status == expected and (tree_kill.call_args == ((windows_pid,), {"force": True})
+                                                          if expected == 200 else not tree_kill.called)))
+            finally:
+                os.unlink(windows_path)
+
+            # Exercise the original POSIX ps verifier on every host.
+            def verify_posix_runner(pid, rec):
+                with patch.object(fleet_compat, "IS_WINDOWS", False):
+                    return _verify_external_runner_process(pid, rec)
+
             # P0-1: _verify_external_runner_process is exercised directly here;
             # only subprocess.run (the ps call) is mocked, never the verifier.
-            verify_uid = os.getuid()
+            verify_uid = fleet_compat.current_uid() or 0
             verify_pid = 515200
             verify_script = os.path.join(SCRIPT_DIR, "agent-stream.py")
             verify_lstart = time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(fixed_now))
@@ -8529,34 +9088,34 @@ def run_self_tests() -> int:
             def _fake_ps(stdout_text):
                 return Mock(return_value=Mock(returncode=0, stdout=stdout_text))
 
-            genuine_cmd = f"{verify_uid} {verify_lstart} {sys.executable} {verify_script} --backend codex -- run task"
+            genuine_cmd = f"{verify_uid} {verify_lstart} {shlex.quote(sys.executable)} {shlex.quote(verify_script)} --backend codex -- run task"
             with patch("subprocess.run", _fake_ps(genuine_cmd)):
-                verify_genuine = _verify_external_runner_process(verify_pid, dict(verify_rec))
-            direct_cmd = f"{verify_uid} {verify_lstart} {verify_script} --backend claude -- run task"
+                verify_genuine = verify_posix_runner(verify_pid, dict(verify_rec))
+            direct_cmd = f"{verify_uid} {verify_lstart} {shlex.quote(verify_script)} --backend claude -- run task"
             with patch("subprocess.run", _fake_ps(direct_cmd)):
-                verify_direct = _verify_external_runner_process(verify_pid, dict(verify_rec))
+                verify_direct = verify_posix_runner(verify_pid, dict(verify_rec))
             # Recorded start may itself be an lstart string (as agent-stream now writes).
             with patch("subprocess.run", _fake_ps(genuine_cmd)):
-                verify_lstart_rec = _verify_external_runner_process(
+                verify_lstart_rec = verify_posix_runner(
                     verify_pid, dict(verify_rec, runner_started_at=verify_lstart))
             tests.append(("_verify_external_runner_process accepts exact argv+lstart via mocked ps",
                           verify_genuine is True and verify_direct is True and verify_lstart_rec is True))
             recycled_cmd = f"{verify_uid} {verify_lstart} /usr/local/bin/agy --prompt please-use-codex-and-agent-stream.py-for-this"
             with patch("subprocess.run", _fake_ps(recycled_cmd)):
-                verify_recycled = _verify_external_runner_process(verify_pid, dict(verify_rec))
+                verify_recycled = verify_posix_runner(verify_pid, dict(verify_rec))
             unrelated_cmd = f"{verify_uid} {verify_lstart} {sys.executable} /tmp/unrelated.py codex agent-stream.py"
             with patch("subprocess.run", _fake_ps(unrelated_cmd)):
-                verify_unrelated = _verify_external_runner_process(verify_pid, dict(verify_rec))
+                verify_unrelated = verify_posix_runner(verify_pid, dict(verify_rec))
             tests.append(("_verify_external_runner_process rejects recycled PID with codex only in prompt/unrelated args",
                           verify_recycled is False and verify_unrelated is False))
             stale_lstart = time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(fixed_now + 3600))
-            stale_cmd = f"{verify_uid} {stale_lstart} {sys.executable} {verify_script} --backend codex -- run task"
+            stale_cmd = f"{verify_uid} {stale_lstart} {shlex.quote(sys.executable)} {shlex.quote(verify_script)} --backend codex -- run task"
             with patch("subprocess.run", _fake_ps(stale_cmd)):
-                verify_stale = _verify_external_runner_process(verify_pid, dict(verify_rec))
+                verify_stale = verify_posix_runner(verify_pid, dict(verify_rec))
             early_lstart = time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(fixed_now - 3600))
-            early_cmd = f"{verify_uid} {early_lstart} {sys.executable} {verify_script} --backend codex -- run task"
+            early_cmd = f"{verify_uid} {early_lstart} {shlex.quote(sys.executable)} {shlex.quote(verify_script)} --backend codex -- run task"
             with patch("subprocess.run", _fake_ps(early_cmd)):
-                verify_early = _verify_external_runner_process(verify_pid, dict(verify_rec))
+                verify_early = verify_posix_runner(verify_pid, dict(verify_rec))
             tests.append(("_verify_external_runner_process rejects mismatched lstart (recycled PID)",
                           verify_stale is False and verify_early is False))
             missing_ok = True
@@ -8567,12 +9126,12 @@ def run_self_tests() -> int:
                     {k: v for k, v in verify_rec.items() if k != "runner_pid"},
                     dict(verify_rec, runner_pid=verify_pid + 1)):
                 with patch("subprocess.run", _fake_ps(genuine_cmd)):
-                    missing_ok = missing_ok and _verify_external_runner_process(verify_pid, missing_rec) is False
-            wrong_uid_cmd = f"{verify_uid + 1} {verify_lstart} {sys.executable} {verify_script} --backend codex -- run task"
+                    missing_ok = missing_ok and verify_posix_runner(verify_pid, missing_rec) is False
+            wrong_uid_cmd = f"{verify_uid + 1} {verify_lstart} {shlex.quote(sys.executable)} {shlex.quote(verify_script)} --backend codex -- run task"
             with patch("subprocess.run", _fake_ps(wrong_uid_cmd)):
-                verify_wrong_uid = _verify_external_runner_process(verify_pid, dict(verify_rec))
+                verify_wrong_uid = verify_posix_runner(verify_pid, dict(verify_rec))
             tests.append(("_verify_external_runner_process fails closed on missing identity metadata and wrong uid",
-                          missing_ok is True and verify_wrong_uid is False))
+                          missing_ok is True and (fleet_compat.IS_WINDOWS or verify_wrong_uid is False)))
 
             # 6d. The panel serve singleton lock blocks a second holder on the
             # same state dir while allowing isolated state dirs.
@@ -8777,7 +9336,7 @@ def run_self_tests() -> int:
                 old_tag = wire_req(base + "/static/panel.js")[1]["ETag"]
                 with open(asset_file, "w", encoding="utf-8") as stream:
                     stream.write("let v = 2;")
-                os.utime(asset_file, ns=(10**18 + 1, 10**18 + 1))
+                os.utime(asset_file, ns=(10**18 + 1000, 10**18 + 1000))
                 c_edit, h_edit, b_edit = wire_req(base + "/static/panel.js", headers={"If-None-Match": old_tag})
             tests.append(("ETags change immediately with file edits and with the rendered brand",
                           c_brand == 304 and b_brand == b"" and c_rebrand == 200 and b"Etag Brand" not in b_rebrand
@@ -9445,6 +10004,39 @@ def run_self_tests() -> int:
             _atomic_write_json(sched_path, sched_saved)
 
         # LAN settings and pairing stay entirely in the temporary panel directory.
+        force_calls: List[Any] = []
+
+        def force_aware_refresh(now, force=True):
+            force_calls.append(force)
+            result = {"version": 1, "collected_at": now, "pools": {"kimi": dict(sched_kimi, weekly_rem_pct=44.0)},
+                      "errors": {}}
+            _atomic_write_json(sched_path, result)
+            return result
+
+        _atomic_write_json(sched_path, sched_snapshot(T - 100))
+        force_srv = scheduler_server(0, force_aware_refresh)
+        try:
+            with force_srv.refresh_lock:
+                force_srv._perform_refresh(T, force=False)
+            clock.return_value = T + 1
+            with force_srv.refresh_lock:
+                force_srv._perform_refresh(T + 1)
+            default_srv = scheduler_server(0, None)
+            try:
+                with patch.object(default_srv.budget_mod, "get_snapshot", return_value={}) as gs_default:
+                    default_srv.refresh_fn(T, force=False)
+                    default_srv.refresh_fn(T)
+            finally:
+                default_srv.server_close()
+            tests.append(("scheduled refresh passes force=False while manual refresh stays forced",
+                          force_calls == [False, True]
+                          and [c.kwargs.get("refresh") for c in gs_default.call_args_list] == [False, True]))
+        finally:
+            force_srv.server_close()
+            clock.return_value = fixed_now
+            _atomic_write_json(sched_path, sched_saved)
+
+        # LAN settings and pairing stay entirely in the temporary panel directory.
         clock.return_value = fixed_now
         mono_clock.return_value = fixed_mono
         interfaces = [("lo0", "127.0.0.1"), ("bridge0", "192.168.64.1"), ("utun8", "10.77.0.1"),
@@ -9468,6 +10060,59 @@ def run_self_tests() -> int:
         tests.append(("Linux predictable Ethernet names are physical interfaces without a saved CIDR",
                       get_lan_addresses([], predictable_nics + [("bridge0", "192.168.64.1"), ("utun0", "10.66.0.2")])
                       == [ip for _, ip in predictable_nics]))
+        win_en = ("Windows IP Configuration\r\n\r\nEthernet adapter Ethernet:\r\n\r\n"
+                  "   Connection-specific DNS Suffix  . : lan\r\n"
+                  "   IPv4 Address. . . . . . . . . . . : 192.168.1.20(Preferred)\r\n"
+                  "   Subnet Mask . . . . . . . . . . . : 255.255.255.0\r\n"
+                  "   Default Gateway . . . . . . . . . : 192.168.1.1\r\n\r\n"
+                  "Wireless LAN adapter Wi-Fi:\r\n\r\n"
+                  "   IPv4 Address. . . . . . . . . . . : 192.168.2.30\r\n\r\n"
+                  "Unknown adapter WireGuard Tunnel:\r\n\r\n"
+                  "   IPv4 Address. . . . . . . . . . . : 10.66.0.2\r\n\r\n"
+                  "Ethernet adapter vEthernet (WSL):\r\n\r\n"
+                  "   IPv4 Address. . . . . . . . . . . : 172.20.0.1\r\n\r\n"
+                  "Ethernet adapter Tailscale:\r\n\r\n"
+                  "   IPv4 Address. . . . . . . . . . . : 100.64.0.9\r\n\r\n"
+                  "Ethernet adapter TAP-Windows Adapter V9:\r\n\r\n"
+                  "   IPv4 Address. . . . . . . . . . . : 10.8.0.2\r\n")
+        win_loc = ("Windows-IP-Konfiguration\r\n\r\nEthernet-Adapter Ethernet:\r\n\r\n"
+                   "   IPv4-Adresse  . . . . . . . . . . : 192.168.3.40\r\n"
+                   "   Standardgateway . . . . . . . . . : 192.168.3.1\r\n\r\n"
+                   "Drahtlos-LAN-Adapter WLAN:\r\n\r\n"
+                   "   IPv4-Adresse  . . . . . . . . . . : 192.168.4.50\r\n\r\n"
+                   "\u4ee5\u592a\u7f51\u9002\u914d\u5668 \u4ee5\u592a\u7f51:\r\n\r\n"
+                   "   IPv4 \u5730\u5740 . . . . . . . . . . . . : 192.168.9.60\r\n\r\n"
+                   "\u4ee5\u592a\u7f51\u9002\u914d\u5668 vEthernet (Default Switch):\r\n\r\n"
+                   "   IPv4 \u5730\u5740 . . . . . . . . . . . . : 172.30.0.1\r\n")
+        win_en_entries = _parse_windows_ipconfig(win_en)
+        win_loc_entries = _parse_windows_ipconfig(win_loc)
+        tests.append(("Windows ipconfig parser preserves English and localized adapter names",
+                      [ip for _, ip in win_en_entries] == ["192.168.1.20", "192.168.2.30", "10.66.0.2", "172.20.0.1",
+                                                             "100.64.0.9", "10.8.0.2"]
+                      and win_en_entries[0][0] == "Ethernet adapter Ethernet"
+                      and [ip for _, ip in win_loc_entries] == ["192.168.3.40", "192.168.4.50", "192.168.9.60", "172.30.0.1"]))
+        tests.append(("Windows Ethernet/Wi-Fi are physical by default while WireGuard/TAP/vEthernet/WSL/Tailscale need --networks",
+                      get_lan_addresses([], win_en_entries) == ["192.168.1.20", "192.168.2.30"]
+                      and get_lan_addresses([], win_loc_entries) == ["192.168.3.40", "192.168.4.50", "192.168.9.60"]
+                      and get_lan_addresses(["10.66.0.0/24"], win_en_entries)
+                      == ["192.168.1.20", "192.168.2.30", "10.66.0.2"]
+                      and get_lan_addresses([], [("windows", "192.168.1.20")]) == []))
+        tests.append(("Windows console output decodes OEM/UTF-8 bytes lossy-safely",
+                      _decode_console_output("IPv4 \u5730\u5740".encode("utf-8")) == "IPv4 \u5730\u5740"
+                      and isinstance(_decode_console_output(b"IPv4 Address . : 192.168.1.5\r\n\xff\xfe\x81"), str)
+                      and _parse_windows_ipconfig(_decode_console_output(
+                          b"Ethernet adapter Ethernet:\r\n   IPv4 Address. . : 192.168.1.5\r\n\xff\xfe\x81")) ==
+                      [("Ethernet adapter Ethernet", "192.168.1.5")]))
+        saved_iface_cache = globals().get("_INTERFACE_CACHE")
+        fake_ipconfig = type("R", (), {"returncode": 0, "stdout": win_en.encode("utf-8")})()
+        try:
+            with patch.object(fleet_compat, "IS_WINDOWS", True), \
+                    patch(__name__ + ".subprocess.run", return_value=fake_ipconfig):
+                win_read = _read_interfaces(force=True)
+        finally:
+            globals()["_INTERFACE_CACHE"] = saved_iface_cache  # drop the simulated Windows cache entry
+        tests.append(("Windows _read_interfaces keeps adapter names from raw ipconfig bytes",
+                      win_read == win_en_entries))
         for invalid in (["::/0"], ["bad"], ["10.0.0.1/33"], [""], [123], "10.66.0.0/24"):
             try:
                 set_lan_networks(invalid)
@@ -9479,7 +10124,7 @@ def run_self_tests() -> int:
         private_before_replace = []
 
         def inspect_replace(source, target):
-            private_before_replace.append(os.stat(source).st_mode & 0o777 == 0o600)
+            private_before_replace.append(fleet_compat.IS_WINDOWS or os.stat(source).st_mode & 0o777 == 0o600)
             return real_replace(source, target)
 
         malformed = {"networks": ["10.66.0.1/24", "::/0", "bad"], "devices": [
@@ -9489,8 +10134,9 @@ def run_self_tests() -> int:
             write_lan_settings(malformed)
         tests.append(("LAN settings prune invalid networks/devices and are private before atomic replace",
                       read_lan_settings(now=fixed_now) == {"networks": ["10.66.0.0/24"], "devices": []}
-                      and private_before_replace == [True] and os.stat(pdir).st_mode & 0o777 == 0o700
-                      and os.stat(os.path.join(pdir, "panel-lan.json")).st_mode & 0o777 == 0o600))
+                      and private_before_replace == [True]
+                      and (fleet_compat.IS_WINDOWS or os.stat(pdir).st_mode & 0o777 == 0o700)
+                      and (fleet_compat.IS_WINDOWS or os.stat(os.path.join(pdir, "panel-lan.json")).st_mode & 0o777 == 0o600)))
         with patch(__name__ + ".fcntl", None), \
                 patch(__name__ + "._panel_dir", side_effect=AssertionError("no-op lock must not touch disk")):
             fallback_entered = False
@@ -9501,7 +10147,7 @@ def run_self_tests() -> int:
             with patch.object(fcntl, "flock", wraps=fcntl.flock) as flock:
                 try:
                     with _file_lock("self-test.lock"):
-                        private_lock = os.stat(os.path.join(pdir, "self-test.lock")).st_mode & 0o777 == 0o600
+                        private_lock = fleet_compat.IS_WINDOWS or os.stat(os.path.join(pdir, "self-test.lock")).st_mode & 0o777 == 0o600
                         raise RuntimeError("exercise lock release")
                 except RuntimeError:
                     pass
@@ -9509,6 +10155,20 @@ def run_self_tests() -> int:
                           private_lock and [call.args[1] for call in flock.call_args_list] == [fcntl.LOCK_EX, fcntl.LOCK_UN]))
 
             def child_lock_probe():
+                if not hasattr(os, 'fork'):
+                    # Win32 LockFileEx excludes distinct open handles even in one process.
+                    fd = os.open(os.path.join(pdir, 'panel-lifecycle.lock'), os.O_RDWR)
+                    try:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except (BlockingIOError, OSError):
+                            outcome = b"blocked"
+                        else:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                            outcome = b"acquired"
+                    finally:
+                        os.close(fd)
+                    return (outcome, 0)
                 # A forked child independently opens the inode: no exec, network or live data.
                 read_fd, write_fd = os.pipe()
                 pid = os.fork()
@@ -9880,10 +10540,13 @@ def run_self_tests() -> int:
             c_gate, _ = phone("/api/gate", "POST", {"action": "set_check", "interval": 60}, cookie=cookie)
             _atomic_write_json(os.path.join(wdir, "515151.json"), {"runner_pid": 515151, "state": "running", "kind": "external", "killable": True})
             with patch("os.kill") as kill, \
+                    patch.object(fleet_compat, "kill_process_group") as tree_kill, \
                     patch.dict(globals(), {"_verify_external_runner_process": Mock(return_value=True)}):
                 c_kill, _ = phone("/api/workers/kill", "POST", {"runner_pid": 515151}, cookie=cookie)
                 tests.append(("paired phones can refresh quota, change gate and stop workers with same-origin POSTs",
-                              c_refresh == c_gate == c_kill == 200 and kill.call_args.args == (515151, signal.SIGTERM)))
+                              c_refresh == c_gate == c_kill == 200
+                              and (tree_kill.call_args == ((515151,), {"force": True}) if fleet_compat.IS_WINDOWS
+                                   else kill.call_args.args == (515151, signal.SIGTERM))))
             class RevokingWriteLock:
                 def __enter__(self):
                     lan_srv.revoke_devices()
@@ -10189,7 +10852,7 @@ def run_self_tests() -> int:
                     tests.append((f"concurrent networks/revoke updates preserve both keys without resurrecting devices ({first_key} first)",
                                   not writer_errors and not first_writer.is_alive() and not second_writer.is_alive()
                                   and read_lan_settings() == {"networks": ["10.77.0.0/24"], "devices": []}
-                                  and os.stat(os.path.join(pdir, "panel-lan.json")).st_mode & 0o777 == 0o600))
+                                  and (fleet_compat.IS_WINDOWS or os.stat(os.path.join(pdir, "panel-lan.json")).st_mode & 0o777 == 0o600)))
                 set_lan_networks(["10.66.0.0/24"])
         finally:
             lan_srv.server_close()
@@ -10232,7 +10895,8 @@ def run_self_tests() -> int:
                           all(rc == 0 for rc, _ in results) and j1["already_running"] is False
                           and j2["already_running"] is True and j1["pid"] == j2["pid"]
                           and j3["stopped"] is True and spawn.call_count == 1 and not daemon_alive
-                          and spawn.call_args.kwargs["start_new_session"] is True))
+                          and all(spawn.call_args.kwargs.get(key) == value
+                                  for key, value in fleet_compat.detached_popen_kwargs().items())))
             with patch(__name__ + "._read_interfaces", return_value=interfaces):
                 upgrade_results = []
                 for command in (lambda: cmd_ensure(DEFAULT_PORT, as_json=True),
@@ -10481,23 +11145,57 @@ def run_self_tests() -> int:
         os.makedirs(audit_dir)
         violation_path = os.path.join(audit_dir, "forbidden-io.log")
         script_path = os.path.realpath(__file__)
-        audit_source = (
-            "import os, sys\n"
-            "def guard(event, args):\n"
-            "    forbidden = False\n"
-            "    if event == 'subprocess.Popen':\n"
-            "        argv = args[1]\n"
-            f"        forbidden = not (isinstance(argv, (list, tuple)) and len(argv) >= 3 and os.path.realpath(argv[0]) == os.path.realpath(sys.executable) and os.path.realpath(argv[1]) == {script_path!r} and argv[2] == 'serve')\n"
-            "    elif event in ('socket.connect', 'socket.bind'):\n"
-            "        address = args[1]\n"
-            "        forbidden = not (isinstance(address, tuple) and address[0] in ('127.0.0.1', '::1', 'localhost'))\n"
-            "    elif event == 'socket.getaddrinfo':\n"
-            "        forbidden = args[0] not in ('127.0.0.1', '::1', 'localhost')\n"
-            "    if forbidden:\n"
-            f"        with open({violation_path!r}, 'a') as f: f.write(event + '\\n')\n"
-            "        raise RuntimeError('external I/O forbidden in fleet self-test')\n"
-            "sys.addaudithook(guard)\n"
+        audit_source = _audit_hook_source(script_path, violation_path)
+
+        def _sim_audit_guard(source):
+            import builtins as _builtins
+            written = []
+
+            class _FakeFile:
+                def write(self, text):
+                    written.append(text)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_exc):
+                    return False
+
+            body = "\n".join(line for line in source.splitlines() if not line.startswith("sys.addaudithook("))
+            ns = {"__builtins__": {**vars(_builtins), "open": lambda *_a, **_k: _FakeFile()}}
+            exec(body, ns)
+            guard = ns["guard"]
+
+            def blocked(event, args):
+                try:
+                    guard(event, args)
+                    return False
+                except RuntimeError:
+                    return True
+            return blocked, written
+
+        win_guard, win_written = _sim_audit_guard(_audit_hook_source(script_path, violation_path, platform="win32"))
+        win_allowed = (
+            not win_guard("subprocess.Popen", (sys.executable, f'"{sys.executable}" "{script_path}" serve --port 0', None, None))
+            and not win_guard("subprocess.Popen", (None, f'{sys.executable} "{script_path}" serve', None, None))
+            and not win_guard("subprocess.Popen", (sys.executable, [sys.executable, script_path, "serve", "--port", "0"], None, None))
+            and not win_guard("subprocess.Popen", (None, "taskkill /T /F /PID 4321", None, None))
+            and not win_guard("subprocess.Popen", ("C:\\Windows\\System32\\taskkill.exe", '"C:\\Windows\\System32\\taskkill.exe" /PID 4321', None, None))
         )
+        win_blocked = (
+            win_guard("subprocess.Popen", (sys.executable, f'"{sys.executable}" "{script_path}" stop --json', None, None))
+            and win_guard("subprocess.Popen", (sys.executable, [sys.executable, script_path, "stop"], None, None))
+            and win_guard("subprocess.Popen", (None, "curl https://example.com", None, None))
+            and len(win_written) == 3
+        )
+        posix_guard, _ = _sim_audit_guard(_audit_hook_source(script_path, violation_path, platform="darwin"))
+        posix_ok = (
+            not posix_guard("subprocess.Popen", (sys.executable, [sys.executable, script_path, "serve"], None, None))
+            and posix_guard("subprocess.Popen", (sys.executable, f"{sys.executable} {script_path} serve", None, None))
+            and posix_guard("subprocess.Popen", ("taskkill", ["taskkill", "/PID", "1"], None, None))
+        )
+        tests.append(("audit hook allows Windows str/list serve + taskkill stop, blocks others and stays strict on POSIX",
+                      win_allowed and win_blocked and posix_ok))
         with open(os.path.join(audit_dir, "sitecustomize.py"), "w", encoding="utf-8") as f:
             f.write(audit_source)
         _atomic_write_json(snapshot_path, dict(real_fixture, collected_at=time.time()))
