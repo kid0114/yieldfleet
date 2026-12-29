@@ -1044,6 +1044,23 @@
             <div class="cal-actions"><button type="button" class="btn sm" id="fCalibRunBtn" disabled>Run micro-bench</button></div>
             <p class="form-hint cal-note" id="fCalibRunHelp" hidden></p>
           </div>
+          <details class="cal-details cal-frontier" id="fCalibFrontier">
+            <summary id="fCalibFrontierSummary"><span class="cal-frontier-sum-row"><span class="cal-frontier-sum">Lx Frontier probes (benchmark only)</span><span class="cal-tag cal-frontier-pill">0% routing</span></span></summary>
+            <p class="form-hint cal-note" id="fCalibFrontierHint">Open-ended execution-graded probes (up to 600s each). Does not affect routing or L0-L4 tiers.</p>
+            <div class="cal-sub" id="fCalibFrontierProbesTitle">Probes</div>
+            <div class="cal-tiers" id="fCalibFrontierProbes" role="group" aria-labelledby="fCalibFrontierProbesTitle"></div>
+            <div class="cal-sub" id="fCalibFrontierLevelsTitle">Thinking levels (up to 3)</div>
+            <div class="cal-tiers" id="fCalibFrontierLevels" role="group" aria-labelledby="fCalibFrontierLevelsTitle"></div>
+            <div class="cal-field cal-timeout">
+              <label for="fCalibFrontierTimeout" id="fCalibFrontierTimeoutLabel">Probe timeout</label>
+              <select class="field" id="fCalibFrontierTimeout"><option value="600">600s</option><option value="480">480s</option></select>
+            </div>
+            <p class="cal-preview tabular" id="fCalibFrontierPreview" aria-live="polite"></p>
+            <div class="cal-banner" id="fCalibFrontierStatus" role="status" hidden></div>
+            <div class="cal-msg" id="fCalibFrontierError" role="alert" hidden></div>
+            <div class="cal-actions"><button type="button" class="btn sm" id="fCalibFrontierRunBtn" disabled>Run Lx</button></div>
+            <div id="fCalibFrontierResults" aria-live="polite"></div>
+          </details>
           <details class="cal-details" id="fCalibHintDetails">
             <summary id="fCalibHintSummary">Manual external hint (fallback)</summary>
             <div class="cal-grid">

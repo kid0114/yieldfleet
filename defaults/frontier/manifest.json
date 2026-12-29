@@ -1,0 +1,48 @@
+{
+  "pack_version": "frontier-v1",
+  "routing_weight": 0.0,
+  "classification": "benchmark_only",
+  "notes": "Opt-in, execution-graded, zero-Docker frontier calibration probes. Open-ended bug reports with zero defect-count spoilers, fresh-process or bounded-exploration verification, and normalized partial-resolution scoring. Completely isolated from L0-L4 TIERS, max_tier, benchmarks.jsonl, and routing priors.",
+  "probes": [
+    {
+      "id": "Lx-recovery",
+      "dir": "recovery",
+      "title": "Transactional store recovery under overlapping checkpoints, WAL segments, replication & crashes",
+      "capability_axis": "multi-module durability invariants, conflict isolation, idempotent retry, overlapping compaction, fresh-process crash recovery, bounded storage",
+      "mode": "write",
+      "timeout_s": 600,
+      "grader_timeout_s": 45,
+      "editable_glob": "src/*.py",
+      "locked_files": [
+        "src/vfs.py"
+      ],
+      "prompt_short": "Customers report inconsistent account and record state after interrupted operations, maintenance compaction, and replication replays. Investigate and repair the transactional store in `src/`. Read `README.md` for the public API, durability, compatibility, and operational guarantees, and run `python3 -m unittest` to inspect the starter checks. Edit only the editable Python modules in `src/` (do not modify `src/vfs.py`, `tests/`, or `README.md`). Use Python 3.9+ standard library only and no network access. When finished, reply with one short sentence."
+    },
+    {
+      "id": "Lx-schema",
+      "dir": "schema",
+      "title": "Compiled JSON Schema (Draft 2020-12 subset) evaluator repair with annotations, dynamic refs & caching",
+      "capability_axis": "standards conformance, annotation union/isolation, dynamic scope resolution, cache-key soundness, shared-graph operation bounds",
+      "mode": "write",
+      "timeout_s": 600,
+      "grader_timeout_s": 45,
+      "editable_glob": "src/*.py",
+      "locked_files": [],
+      "prompt_short": "Our offline schema validator disagrees with verified validation results on several customer schemas and can give inconsistent answers across repeated calls. Investigate and repair the evaluator in `src/`. Read `README.md` for the supported Draft 2020-12 subset, public API, offline resource resolution, and operational limits, and run `python3 -m unittest` to inspect the starter checks. Edit only the Python modules in `src/` (do not modify `tests/` or `README.md`). Use Python 3.9+ standard library only and no network access. When finished, reply with one short sentence."
+    },
+    {
+      "id": "Lx-protocol",
+      "dir": "protocol",
+      "title": "Replicated state-machine protocol counterexample synthesis & repair under deterministic scheduling",
+      "capability_axis": "protocol safety & liveness reasoning, multi-step interleaving analysis, fencing/term invariants, bounded exhaustive verification",
+      "mode": "write",
+      "timeout_s": 600,
+      "grader_timeout_s": 45,
+      "editable_glob": "src/*.py",
+      "locked_files": [
+        "src/scheduler.py"
+      ],
+      "prompt_short": "Operators report rare split-brain commits and lost entries in the replicated log coordinator under delayed or reordered messages and restarts. Investigate and repair the protocol modules in `src/`. Read `README.md` for the safety, liveness, and public interface contract, and run `python3 -m unittest` to inspect the starter checks. Edit only the editable Python modules in `src/` (do not modify `src/scheduler.py`, `tests/`, or `README.md`). Use Python 3.9+ standard library only and no network access. When finished, reply with one short sentence."
+    }
+  ]
+}

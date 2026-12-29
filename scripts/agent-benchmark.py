@@ -1993,6 +1993,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_ref.add_argument("--match", choices=MATCH_KINDS, default="confirmed")
     p_ref.add_argument("--json", action="store_true")
 
+    p_flist = sub.add_parser("frontier-list", help="List opt-in frontier-v1 probes (benchmark-only, zero routing weight)")
+    p_flist.add_argument("--json", action="store_true")
+
+    p_fstatus = sub.add_parser("frontier-status", help="Show latest frontier-v1 records from frontier_benchmarks.jsonl")
+    p_fstatus.add_argument("agent", nargs="?", default=None)
+    p_fstatus.add_argument("--json", action="store_true")
+
+    p_frun = sub.add_parser("frontier", help="Run opt-in frontier-v1 probe(s) (benchmark-only, zero routing weight)")
+    p_frun.add_argument("agent")
+    p_frun.add_argument("--probe", default=None, help="Single probe ID (default: all probes in manifest)")
+    p_frun.add_argument("--thinking", default=None, help="Thinking/reasoning level override")
+    p_frun.add_argument("--timeout", type=float, default=None, help="Per-probe hard timeout in seconds (default: 600)")
+    p_frun.add_argument("--dry-run", action="store_true", help="Preview probes without running or writing")
+    p_frun.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -2115,6 +2130,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     rec["source"], rec["snapshot_id"], rec["model_label"], rec["effort"], rec["score"], rec["match"]))
                 print("  saved to {}".format(benchmarks_path()))
             return 0
+        if args.command in ("frontier-list", "frontier-status", "frontier"):
+            import fleet_frontier  # lazy import: zero startup overhead for L0-L4 runs
+            fargs: List[str] = []
+            if args.command == "frontier-list":
+                fargs = ["list"] + (["--json"] if args.json else [])
+            elif args.command == "frontier-status":
+                fargs = ["status"] + ([args.agent] if args.agent else []) + (["--json"] if args.json else [])
+            else:
+                fargs = ["run", args.agent]
+                if args.probe:
+                    fargs.extend(["--probe", args.probe])
+                if args.thinking:
+                    fargs.extend(["--thinking", args.thinking])
+                if args.timeout is not None:
+                    fargs.extend(["--timeout", str(args.timeout)])
+                if args.dry_run:
+                    fargs.append("--dry-run")
+                if args.json:
+                    fargs.append("--json")
+            return int(fleet_frontier.main(fargs))
         parser.error("unknown command")
         return 2
     except (ValueError, BenchmarkError) as exc:
@@ -2588,19 +2623,28 @@ def self_test() -> int:
                 p = next(x for x in pack["probes"] if x["id"] == "L4-audit")
                 golden = json.loads(p["reference_output"])["findings"]
                 rest = golden[1:]
-                cases = [
+                bad_cases = [
                     {"findings": [{"id": f["id"]} for f in golden]},
                     {"findings": golden + [golden[0]]},
                     {"findings": [dict(golden[0], confidence="high")] + rest},
-                    {"findings": [dict(golden[0], line=golden[0]["line"] + 1)] + rest},
+                    {"findings": [dict(golden[0], line=1)] + rest},
+                    {"findings": [dict(golden[0], line=75)] + rest},
                     {"findings": [dict(golden[0], line=True)] + rest},
                     {"findings": [dict(golden[0], id=" " + golden[0]["id"] + " ")] + rest},
                     {"findings": golden[:-1] + [dict(golden[-1], id=golden[-1]["id"].upper())]},
                 ]
+                near_cases = [
+                    {"findings": [dict(golden[0], line=golden[0]["line"] + 1)] + rest},
+                    {"findings": [dict(golden[0], line=golden[0]["line"] - 1)] + rest},
+                ]
                 with _new_temp_dir(prefix="selftest-audit-strict-") as td:
-                    results = [grade_probe(p, td, json.dumps(case)) for case in cases]
-                return all(not r["passed"] and r["score"] == 0.0 for r in results)
-            check("L4 rejects missing line, duplicate IDs, extra keys, and invalid lines", _l4_exploit_rejections)
+                    bad_results = [grade_probe(p, td, json.dumps(case)) for case in bad_cases]
+                    near_results = [grade_probe(p, td, json.dumps(case)) for case in near_cases]
+                return (
+                    all(not r["passed"] and r["score"] == 0.0 for r in bad_results)
+                    and all(r["passed"] and r["score"] == 1.0 for r in near_results)
+                )
+            check("L4 accepts ±1 line inside defect block and rejects out-of-block or malformed lines", _l4_exploit_rejections)
 
             def _l4_partial_and_decoys() -> bool:
                 p = next(x for x in pack["probes"] if x["id"] == "L4-audit")
@@ -2635,21 +2679,23 @@ def self_test() -> int:
                 parcel = p["files"]["parcel.py"].splitlines()
                 shelf = p["files"]["shelf.py"].splitlines()
                 anchors = {
-                    "catalog_identity": (parcel, ["slot = self._row_slots.get(block)"]),
-                    "path_domain": (shelf, [
-                        "for slot in self._labels.values():",
-                        "paths.update(self._blocks[self._rows[slot][1]])"]),
-                    "object_inventory": (parcel, [
-                        "for name in names:", "for ref in ledger.revisions[name][1].values():"]),
-                    "reference_resolution": (shelf, ["if block.get(path) is not None:"]),
+                    "catalog_identity": (parcel, list(range(50, 59)), "slot = self._row_slots.get(block)"),
+                    "path_domain": (shelf, list(range(20, 26)), "paths.update(self._blocks[self._rows[slot][1]])"),
+                    "object_inventory": (parcel, list(range(61, 69)), "for ref in ledger.revisions[name][1].values():"),
+                    "reference_resolution": (shelf, list(range(28, 36)), "if block.get(path) is not None:"),
                 }
                 lines = p["grader_spec"]["expected_lines"]
                 primary = {f["id"]: f["line"] for f in json.loads(p["reference_output"])["findings"]}
-                return (set(anchors) == set(lines) == set(primary)
-                        and all([source[n - 1].strip() for n in lines[key]] == wanted
-                                and source[primary[key] - 1].strip() == wanted[-1]
-                                for key, (source, wanted) in anchors.items()))
-            check("L4 expected lines point at the four defective statements", _l4_line_anchors)
+                return (
+                    set(anchors) == set(lines) == set(primary)
+                    and all(
+                        lines[key] == span
+                        and primary[key] in span
+                        and source[primary[key] - 1].strip() == stmt
+                        for key, (source, span, stmt) in anchors.items()
+                    )
+                )
+            check("L4 expected lines span enclosing defect blocks with exact primary statements", _l4_line_anchors)
 
             def _l4_cascade() -> bool:
                 p = next(x for x in pack["probes"] if x["id"] == "L4-audit")

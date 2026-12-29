@@ -2136,6 +2136,7 @@ class FleetHTTPServer(ThreadingHTTPServer):
         bench_hint_fn: Optional[Callable[..., Dict[str, Any]]] = None,
         bench_fetch_fn: Optional[Callable[..., Dict[str, Any]]] = None,
         bench_ref_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+        frontier_run_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     ):
         self.lan = bool(lan)
         self.interfaces_fn = interfaces_fn
@@ -2172,6 +2173,13 @@ class FleetHTTPServer(ThreadingHTTPServer):
         self.bench_lock = threading.Lock()
         self._bench_jobs: Dict[str, Dict[str, Any]] = {}
         self._bench_threads: List[threading.Thread] = []
+        # Opt-in frontier-v1 calibration: separate storage, zero routing weight.
+        self.frontier_mod = _load_sibling('fleet_frontier.py', 'fleet_panel_frontier')
+        self.frontier_run_fn = (frontier_run_fn if frontier_run_fn is not None
+                                else self.frontier_mod.run_frontier)
+        self.frontier_lock = threading.Lock()
+        self._frontier_jobs: Dict[str, Dict[str, Any]] = {}
+        self._frontier_threads: List[threading.Thread] = []
         self.discover_fn = discover_fn
         self.discover_lock = threading.Lock()
         self.discover_probe_lock = threading.Lock()
@@ -2367,6 +2375,109 @@ class FleetHTTPServer(ThreadingHTTPServer):
                 self._bench_threads.remove(worker)
                 job.update(running=False, finished_at=time.time(), error=safe_error(exc))
                 return 500, {'ok': False, 'error': 'Could not start benchmark worker'}
+        return 202, dict(ok=True, accepted=True, agent_id=agent_id, job=accepted)
+
+    def frontier_jobs_snapshot(self, agent_id=None) -> Dict[str, Dict[str, Any]]:
+        with self.frontier_lock:
+            jobs = self._frontier_jobs if agent_id is None else {
+                aid: job for aid, job in self._frontier_jobs.items() if aid == agent_id}
+            return copy.deepcopy(jobs)
+
+    def frontier_payload(self, agent_id=None) -> Dict[str, Any]:
+        # Read-only: never launches probes or touches benchmarks.jsonl.
+        fm = self.frontier_mod
+        listing = fm.list_probes()
+        return dict(ok=True, pack_version=listing['pack_version'], routing_weight=0.0,
+                    probes=listing['probes'], status=fm.collect_frontier_status(agent=agent_id),
+                    jobs=self.frontier_jobs_snapshot(agent_id))
+
+    def start_frontier_job(self, agent_id, probe_ids, thinking=None, timeout=None,
+                           thinkings=None) -> Tuple[int, Dict[str, Any]]:
+        """Run (arms x probe_ids) sequentially in one background worker; results go to frontier storage only."""
+        probe_ids = list(probe_ids)
+        arms = list(thinkings) if thinkings else [thinking]
+        if len(arms) > 1 and timeout is None:
+            timeout = self.frontier_mod.DEFAULT_TIMEOUT_S  # One limit keeps the arms comparable.
+
+        def safe_error(exc):
+            first_line = str(exc).splitlines()[:1]
+            return ''.join(ch for ch in (first_line[0] if first_line else type(exc).__name__)
+                           if ch.isprintable())[:240] or type(exc).__name__
+
+        def cancelled_result():
+            return self.frontier_mod._non_measurement(
+                agent_id, self.frontier_mod.FRONTIER_PACK_VERSION, 'cancelled',
+                'frontier run cancelled during shutdown')
+
+        def run_one(arm, probe_id):
+            kwargs = dict(probe_id=probe_id, thinking=arm, timeout=timeout, dry_run=False)
+            try:
+                params = inspect.signature(self.frontier_run_fn).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if 'cancel_event' in params:
+                kwargs['cancel_event'] = self.stop_event
+            return self.frontier_run_fn(agent_id, **kwargs)
+
+        def run_job():
+            job_error = None
+            try:
+                for arm in arms:
+                    for probe_id in probe_ids:
+                        result = error = None
+                        with self.frontier_lock:
+                            stopping = self.stop_event.is_set()
+                            if not stopping:
+                                job['thinking_current'] = arm
+                                job['probe_current'] = probe_id
+                        try:
+                            result = cancelled_result() if stopping else run_one(arm, probe_id)
+                            if not isinstance(result, dict):
+                                result, error = None, 'Invalid frontier result'
+                        except Exception as exc:
+                            error = safe_error(exc)
+                        cancelled = stopping or (result or {}).get('reason') == 'cancelled'
+                        if error is not None and job_error is None:
+                            job_error = error if len(arms) == 1 else f'{arm}: {error}'
+                        with self.frontier_lock:
+                            job['last_result'] = copy.deepcopy(result)
+                            if not cancelled:
+                                job['arm_results'].append(dict(
+                                    {'thinking': arm, 'probe_id': probe_id, 'error': error},
+                                    **copy.deepcopy(result or {})))
+                                job['completed_runs'] += 1
+                        if cancelled:
+                            return
+            except Exception as exc:
+                job_error = job_error or safe_error(exc)
+            finally:
+                with self.frontier_lock:
+                    job.update(running=False, finished_at=time.time(), thinking_current=None,
+                               probe_current=None, error=job_error)
+
+        with self.frontier_lock:
+            self._frontier_threads = [t for t in self._frontier_threads if t.is_alive()]
+            if self.stop_event.is_set():
+                return 503, {'ok': False, 'error': 'Server is shutting down'}
+            if self._frontier_jobs.get(agent_id, {}).get('running'):
+                return 409, {'ok': False, 'error': 'A frontier run is already running for this agent'}
+            if sum(bool(j.get('running')) for j in self._frontier_jobs.values()) >= 2:
+                return 429, {'ok': False, 'error': 'At most two frontier runs may run concurrently'}
+            job = dict(running=True, started_at=time.time(), finished_at=None,
+                       probe_ids=list(probe_ids), thinking=arms[0] if len(arms) == 1 else None,
+                       thinkings=[arm for arm in arms if arm is not None], thinking_current=None,
+                       probe_current=None, completed_runs=0, total_runs=len(arms) * len(probe_ids),
+                       arm_results=[], last_result=None, error=None)
+            self._frontier_jobs[agent_id] = job
+            accepted = copy.deepcopy(job)
+            worker = threading.Thread(target=run_job, name=f'fleet-frontier-{agent_id}', daemon=True)
+            self._frontier_threads.append(worker)
+            try:
+                worker.start()
+            except Exception as exc:
+                self._frontier_threads.remove(worker)
+                job.update(running=False, finished_at=time.time(), error=safe_error(exc))
+                return 500, {'ok': False, 'error': 'Could not start frontier worker'}
         return 202, dict(ok=True, accepted=True, agent_id=agent_id, job=accepted)
 
     def main_insights_payload(self, *, days, tier, provenance, combo_tier='all',
@@ -2759,12 +2870,17 @@ class FleetHTTPServer(ThreadingHTTPServer):
         with self.bench_lock:
             self._bench_threads = [t for t in self._bench_threads if t.is_alive()]
             bench_workers = list(self._bench_threads)
+        with self.frontier_lock:
+            self._frontier_threads = [t for t in self._frontier_threads if t.is_alive()]
+            frontier_workers = list(self._frontier_threads)
         # Never hold the state/job locks while a worker's finally block drains.
-        for bench_worker in bench_workers:
+        for bench_worker in bench_workers + frontier_workers:
             if bench_worker is not threading.current_thread():
                 bench_worker.join(timeout=5.0)
         with self.bench_lock:
             self._bench_threads = [t for t in self._bench_threads if t.is_alive()]
+        with self.frontier_lock:
+            self._frontier_threads = [t for t in self._frontier_threads if t.is_alive()]
         if scheduler and scheduler is not threading.current_thread() and scheduler.is_alive():
             scheduler.join(timeout=2.0)
         if worker and worker is not threading.current_thread() and worker.is_alive():
@@ -3450,13 +3566,15 @@ class FleetHandler(BaseHTTPRequestHandler):
                                "/api/heatmap", "/api/matrix", "/api/routing", "/api/routing/preview",
                                "/api/routing/ladder", "/api/insights/main",
                                "/api/agents/discover", "/api/discover", "/api/benchmarks",
-                               "/api/benchmarks/position", "/api/benchmarks/compare"),
+                               "/api/benchmarks/position", "/api/benchmarks/compare",
+                               "/api/benchmarks/frontier"),
                        "POST": ("/api/pair", "/api/budget/refresh", "/api/budget/wake", "/api/budget/extra-reset", "/api/fx/refresh", "/api/gate", "/api/workers/kill", "/api/outcomes",
                                 "/api/main-outcomes", "/api/workflows/verdict", "/api/workflows/close",
                                 "/api/routing/config", "/api/routing/preview", "/api/routing",
                                 "/api/routing/ladder", "/api/agents/discover", "/api/discover", "/api/agents/disable-pool", "/api/agents/enable-pool", "/api/agents",
                                 "/api/benchmarks/hint", "/api/benchmarks/run",
-                                "/api/benchmarks/fetch", "/api/benchmarks/ref")}
+                                "/api/benchmarks/fetch", "/api/benchmarks/ref",
+                                "/api/benchmarks/frontier/run")}
             run_detail_get = self.command == 'GET' and path.startswith('/api/runs/')
             agent_delete = self.command == "DELETE" and re.fullmatch(r"/api/agents/[^/]+", path) is not None
             if path not in allowed.get(self.command, ()) and not run_detail_get and not agent_delete:
@@ -3814,6 +3932,17 @@ class FleetHandler(BaseHTTPRequestHandler):
             self._handle_benchmark_get(path, parsed.query)
             return
 
+        if path == '/api/benchmarks/frontier':
+            try:
+                agent_qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                aid = (self.server.bench_mod.validate_agent_id(agent_qs['agent'][0])
+                       if 'agent' in agent_qs else None)
+            except ValueError as exc:
+                self._send_raw_json(400, {'ok': False, 'error': str(exc)})
+                return
+            self._send_raw_json(200, self.server.frontier_payload(aid))
+            return
+
         if path == "/api/ledger":
             try:
                 limit = int((qs.get("limit") or ["30"])[0])
@@ -3839,7 +3968,8 @@ class FleetHandler(BaseHTTPRequestHandler):
             else:
                 self._send_json(200, {"ok": True, "revoked": self.server.revoke_devices()})
             return
-        max_bytes = (8192 if path in ('/api/benchmarks/hint', '/api/benchmarks/run', '/api/benchmarks/ref') else
+        max_bytes = (8192 if path in ('/api/benchmarks/hint', '/api/benchmarks/run', '/api/benchmarks/ref',
+                                      '/api/benchmarks/frontier/run') else
                      1024 if path == '/api/pair' else 4096 if path in (
                          '/api/outcomes', '/api/main-outcomes', '/api/workflows/verdict', '/api/workflows/close',
                          '/api/benchmarks/fetch')
@@ -3855,6 +3985,12 @@ class FleetHandler(BaseHTTPRequestHandler):
             if not self._check_origin(remote=True) or not self._recheck_paired_session():
                 return
             self._handle_benchmark_post(path, body)
+            return
+
+        if path == '/api/benchmarks/frontier/run':
+            if not self._check_origin(remote=True) or not self._recheck_paired_session():
+                return
+            self._handle_frontier_run_post(body)
             return
 
         if path in ('/api/routing/roles', '/api/routing/specialties'):
@@ -4496,6 +4632,49 @@ class FleetHandler(BaseHTTPRequestHandler):
                 code, payload = self.server.start_benchmark_job(
                     aid, selected, thinking=thinking, timeout=timeout, thinkings=thinkings)
                 self._send_raw_json(code, payload)
+        except (ValueError, OverflowError) as exc:
+            self._send_raw_json(400, {'ok': False, 'error': str(exc)})
+
+    def _handle_frontier_run_post(self, body: Dict[str, Any]) -> None:
+        bench = self.server.bench_mod
+        try:
+            if set(body) - {'agent_id', 'probe_ids', 'thinking', 'thinkings', 'timeout'}:
+                raise ValueError('Unknown frontier fields')
+            aid = self._validate_canonical_agent(body)
+            if aid is None:
+                return
+            probe_ids = body.get('probe_ids')
+            if (not isinstance(probe_ids, list) or not probe_ids
+                    or not all(isinstance(pid, str) for pid in probe_ids)):
+                raise ValueError('probe_ids must be a non-empty list of probe ids')
+            if len(set(probe_ids)) != len(probe_ids):
+                raise ValueError('probe_ids must be unique')
+            valid = {p['id'] for p in self.server.frontier_mod.list_probes()['probes']}
+            if any(pid not in valid for pid in probe_ids):
+                raise ValueError('Unknown frontier probe; expected one of: ' + ', '.join(sorted(valid)))
+            thinking = body.get('thinking')
+            thinking = None if thinking is None or thinking == '' else bench._clean_thinking(thinking)
+            thinkings = body.get('thinkings')
+            if thinkings is not None:
+                if thinking is not None:
+                    raise ValueError('Use either thinking or thinkings, not both')
+                if (not isinstance(thinkings, list) or not 1 <= len(thinkings) <= 3
+                        or not all(isinstance(level, str) for level in thinkings)):
+                    raise ValueError('thinkings must be a list of 1 to 3 thinking levels')
+                thinkings = [bench._clean_thinking(level) for level in thinkings]
+                if len(set(thinkings)) != len(thinkings):
+                    raise ValueError('thinkings must be unique')
+            timeout = body.get('timeout')
+            if timeout is not None and timeout != '':
+                if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                        or not math.isfinite(timeout) or not 30 <= timeout <= 1200):
+                    raise ValueError('timeout must be a finite number between 30 and 1200 seconds')
+                timeout = float(timeout)
+            else:
+                timeout = None
+            code, payload = self.server.start_frontier_job(
+                aid, probe_ids, thinking=thinking, timeout=timeout, thinkings=thinkings)
+            self._send_raw_json(code, payload)
         except (ValueError, OverflowError) as exc:
             self._send_raw_json(400, {'ok': False, 'error': str(exc)})
 
@@ -5506,6 +5685,19 @@ def run_self_tests() -> int:
             'locked': bench_server[0].write_lock.locked() or bench_server[0].bench_lock.locked()})
         bench_ref = Mock(side_effect=lambda aid, **kwargs: dict(kwargs, ev='external_ref', agent_id=aid))
 
+        frontier_gate = threading.Event()
+        frontier_calls = []
+
+        def fake_frontier_run(agent_id, probe_id=None, thinking=None, timeout=None, dry_run=False,
+                              cancel_event=None):
+            frontier_calls.append(dict(agent_id=agent_id, probe_id=probe_id, thinking=thinking,
+                                       timeout=timeout, dry_run=dry_run, cancel=cancel_event is not None))
+            frontier_gate.wait(2)
+            return {'ok': True, 'written': False, 'routing_weight': 0.0, 'agent_id': agent_id,
+                    'runs': [{'probe_id': probe_id, 'thinking': thinking}]}
+
+        frontier_run = fake_frontier_run  # Plain function: its signature advertises cancel_event.
+
         def await_benchmarks(server):
             for _ in range(600):
                 if not any(job['running'] for job in server.benchmark_jobs_snapshot().values()):
@@ -5518,7 +5710,7 @@ def run_self_tests() -> int:
                               auto_refresh_backoff=(0.25, 0.5, 1.0), bind_and_activate=False,
                               auto_refresh_poll_sec=0,
                               history_roots=history_roots, bench_run_fn=bench_run, bench_hint_fn=bench_hint,
-                              bench_fetch_fn=bench_fetch, bench_ref_fn=bench_ref,
+                              bench_fetch_fn=bench_fetch, bench_ref_fn=bench_ref, frontier_run_fn=frontier_run,
                               fx_fetch_fn=lambda: {"rate": 6.6806, "source": "mock-fx", "fetched_at": fixed_now})
         bench_server[:] = [srv]
         rules_sync = isolate_rules(srv)
@@ -9355,6 +9547,95 @@ def run_self_tests() -> int:
                                       c_alias == 400 and alias_error['error'] ==
                                       'Agent id resolves to a different canonical agent'
                                       and calls_before_alias == (bench_run.call_count, bench_hint.call_count)))
+
+            # 5c. Opt-in frontier-v1 endpoints: read-only GET, async POST, zero routing weight, mocked runner.
+            def frontier_post(payload, headers=None):
+                return http_req(base + '/api/benchmarks/frontier/run', method='POST', body=payload,
+                                headers={'Origin': base} if headers is None else headers)
+
+            def await_frontier(server):
+                for _ in range(600):
+                    if not any(j['running'] for j in server.frontier_jobs_snapshot().values()):
+                        return True
+                    threading.Event().wait(0.005)
+                return False
+
+            bench_bytes_before = open(bench_path, 'rb').read() if os.path.exists(bench_path) else None
+            frontier_store = srv.frontier_mod.frontier_path()
+            fr_ids = [p['id'] for p in srv.frontier_mod.list_probes()['probes']]
+            c_fr_all, fr_all = http_req(base + '/api/benchmarks/frontier')
+            c_fr_one, fr_one = http_req(base + '/api/benchmarks/frontier?agent=' + aid)
+            tests.append(('frontier GET lists probes read-only with zero routing weight and no jobs or files',
+                          c_fr_all == c_fr_one == 200 and fr_all['ok'] and fr_all['routing_weight'] == 0.0
+                          and fr_all['pack_version'] == srv.frontier_mod.FRONTIER_PACK_VERSION
+                          and [p['id'] for p in fr_all['probes']] == fr_ids
+                          and fr_all['status']['routing_weight'] == 0.0 and fr_all['jobs'] == fr_one['jobs'] == {}
+                          and not frontier_calls and not os.path.exists(frontier_store)))
+            tests.append(('frontier GET rejects invalid and explicitly empty agent filters',
+                          all(http_req(base + '/api/benchmarks/frontier?agent=' + bad)[0] == 400
+                              for bad in ('../outside', '', 'bad%20id'))))
+            fr_probe = fr_ids[0]
+            fr_invalid = [('unknown probe', {'probe_ids': ['nope']}), ('missing probes', {}),
+                          ('empty probes', {'probe_ids': []}), ('duplicate probes', {'probe_ids': [fr_probe] * 2}),
+                          ('non-string probe', {'probe_ids': [3]}), ('unknown field', {'probe_ids': [fr_probe], 'tiers': ['L0']}),
+                          ('invalid agent', {'agent_id': '../bad', 'probe_ids': [fr_probe]}),
+                          ('short timeout', {'probe_ids': [fr_probe], 'timeout': 29}),
+                          ('long timeout', {'probe_ids': [fr_probe], 'timeout': 1201}),
+                          ('boolean timeout', {'probe_ids': [fr_probe], 'timeout': True}),
+                          ('nonfinite timeout', {'probe_ids': [fr_probe], 'timeout': float('nan')}),
+                          ('huge timeout', {'probe_ids': [fr_probe], 'timeout': 10 ** 400}),
+                          ('bad thinking', {'probe_ids': [fr_probe], 'thinking': 'bad level'}),
+                          ('thinking and thinkings', {'probe_ids': [fr_probe], 'thinking': 'high', 'thinkings': ['low']}),
+                          ('duplicate thinkings', {'probe_ids': [fr_probe], 'thinkings': ['low', ' LOW ']}),
+                          ('too many thinkings', {'probe_ids': [fr_probe], 'thinkings': ['a', 'b', 'c', 'd']})]
+            tests.append(('frontier run rejects invalid payloads with 400 before launching: ' + ', '.join(l for l, _ in fr_invalid),
+                          all(frontier_post(dict({'agent_id': aid}, **payload))[0] == 400 for _, payload in fr_invalid)
+                          and not frontier_calls))
+            tests.append(('frontier run rejects unknown agent, alias conflicts and missing/foreign Origin',
+                          frontier_post({'agent_id': 'missing-benchmark-agent', 'probe_ids': [fr_probe]})[0] == 404
+                          and frontier_post({'agent_id': aid.upper(), 'probe_ids': [fr_probe]})[0] in (400, 404)
+                          and frontier_post({'agent_id': aid, 'probe_ids': [fr_probe]}, {})[0] == 403
+                          and frontier_post({'agent_id': aid, 'probe_ids': [fr_probe]},
+                                            {'Origin': 'http://evil.example'})[0] == 403
+                          and frontier_post({'agent_id': aid, 'padding': 'x' * 8192})[0] == 413
+                          and not frontier_calls))
+            frontier_gate.clear()
+            try:
+                c_fr_run, fr_acc = frontier_post({'agent_id': aid, 'probe_ids': fr_ids[:2], 'thinking': ' HIGH ',
+                                                  'timeout': 45})
+                c_fr_dup, _ = frontier_post({'agent_id': aid, 'probe_ids': [fr_probe]})
+                c_fr_second, _ = frontier_post({'agent_id': second_aid, 'probe_ids': [fr_probe],
+                                                'thinkings': ['low', 'high']})
+                c_fr_cap, _ = frontier_post({'agent_id': third_aid, 'probe_ids': [fr_probe]})
+                c_fr_poll, fr_poll = http_req(base + '/api/benchmarks/frontier?agent=' + aid)
+                tests.append(('frontier run returns 202 with a running job; busy agent 409, third job 429',
+                              c_fr_run == 202 and fr_acc['ok'] and fr_acc['accepted'] and fr_acc['agent_id'] == aid
+                              and fr_acc['job']['running'] and fr_acc['job']['total_runs'] == 2
+                              and fr_acc['job']['probe_ids'] == fr_ids[:2] and fr_acc['job']['thinking'] == 'high'
+                              and c_fr_dup == 409 and c_fr_second == 202 and c_fr_cap == 429
+                              and c_fr_poll == 200 and set(fr_poll['jobs']) == {aid} and fr_poll['jobs'][aid]['running']))
+                frontier_gate.set()
+                fr_done_ok = await_frontier(srv)
+            finally:
+                frontier_gate.set()
+                await_frontier(srv)
+            c_fr_done, fr_done = http_req(base + '/api/benchmarks/frontier')
+            fr_job, fr_job2 = fr_done['jobs'][aid], fr_done['jobs'][second_aid]
+            fr_calls = {(c['agent_id'], c['probe_id'], c['thinking']): c for c in frontier_calls}
+            tests.append(('frontier run executes (arms x probes) sequentially with cancel event and finishes cleanly',
+                          fr_done_ok and c_fr_done == 200 and not fr_job['running'] and fr_job['error'] is None
+                          and fr_job['completed_runs'] == fr_job['total_runs'] == 2
+                          and [r['probe_id'] for r in fr_job['arm_results']] == fr_ids[:2]
+                          and fr_job['finished_at'] is not None and fr_job['probe_current'] is None
+                          and fr_job2['total_runs'] == 2 and fr_job2['completed_runs'] == 2
+                          and [r['thinking'] for r in fr_job2['arm_results']] == ['low', 'high']
+                          and fr_calls[(aid, fr_ids[0], 'high')]['timeout'] == 45.0
+                          and fr_calls[(aid, fr_ids[0], 'high')]['cancel'] and not fr_calls[(aid, fr_ids[0], 'high')]['dry_run']
+                          and fr_calls[(second_aid, fr_probe, 'low')]['timeout'] == srv.frontier_mod.DEFAULT_TIMEOUT_S
+                          and len(frontier_calls) == 4))
+            tests.append(('frontier run never writes benchmarks.jsonl or frontier storage when the runner is mocked',
+                          (open(bench_path, 'rb').read() if os.path.exists(bench_path) else None) == bench_bytes_before
+                          and not os.path.exists(frontier_store)))
 
             # External leaderboard feeds: cached snapshots come from the real parser via a mock fetcher.
             feeds = srv.feeds_mod

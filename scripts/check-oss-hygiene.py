@@ -191,6 +191,10 @@ def scan(root):
                         pass
                 if SYNTHETIC.search(line) and (path.suffix in {".md", ".rst", ".txt"} or line.lstrip().startswith("#")):
                     continue
+                rel_posix = path.relative_to(root).as_posix()
+                if (rel_posix.startswith("defaults/frontier/schema/fixtures/")
+                        and re.search(r'"(?:core|validation)"\s*:\s*"' + re.escape(literal) + r'"', line)):
+                    continue
                 rules.add("private-ip")
             for rule in sorted(rules):
                 findings.append({"file": path.relative_to(root).as_posix(), "line": number,

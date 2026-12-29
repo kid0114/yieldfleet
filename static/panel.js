@@ -16980,6 +16980,9 @@
   const CAL_TIERS = [["L0", "Lookup", "查找"], ["L1", "Format", "格式"], ["L2", "Bugfix", "修复"], ["L3", "Invariant", "不变量"], ["L4", "Audit", "审计"]];
   const CAL_CUSTOM = "__custom__";
   const CAL_POLL_MS = 2500;
+  const FRONTIER_POLL_MS = 3000;
+  const FRONTIER_DEFAULT_TIMEOUT = "600";
+  const FRONTIER_FALLBACK_PROBES = [{ id: "Lx-recovery", title: "Lx recovery" }, { id: "Lx-schema", title: "Lx schema" }, { id: "Lx-protocol", title: "Lx protocol" }];
   const CAL_MATCH_DEBOUNCE_MS = 350;
   const CAL_MAX_LEVELS = 3;
   const CAL_SWEEP_TIMEOUT = "180";
@@ -17054,10 +17057,13 @@
       source: "tbench", view: "mine", levels: null, timeout: null, fetching: "", fetchError: "", savingRef: false,
       savedModel: agentId ? String(state.overview?.agents?.registry?.agents?.[agentId]?.model || "").trim() : "",
       board: { seq: 0, abort: null, timer: 0, data: null, loading: false, error: "", pick: "", model: "" },
-      peers: { thinking: "high", seq: 0, abort: null, data: null, loading: false, error: "" } };
+      peers: { thinking: "high", seq: 0, abort: null, data: null, loading: false, error: "" },
+      frontier: { seq: 0, abort: null, timer: 0, data: null, loading: false, loadError: "", pollError: "", postError: "",
+        posting: false, finished: false, startedLocal: 0, selected: new Set(["Lx-recovery"]), levels: null, timeout: FRONTIER_DEFAULT_TIMEOUT } };
     const select = $("fCalibSource");
     if (select) { select._lastHtml = null; select.innerHTML = ""; }
     if ($("fCalibHintDetails")) $("fCalibHintDetails").open = false;
+    if ($("fCalibFrontier")) $("fCalibFrontier").open = false;
   }
 
   // Cancels polling and invalidates every in-flight response for the previous drawer.
@@ -17066,14 +17072,17 @@
     if (cal) {
       clearTimeout(cal.timer);
       clearTimeout(cal.board.timer);
+      clearTimeout(cal.frontier.timer);
       cal.board.abort?.abort();
       cal.peers.abort?.abort();
+      cal.frontier.abort?.abort();
     }
     state.cal = null;
     ["fCalibSourceCustom", "fCalibScore", "fCalibTps", "fCalibTtft", "fCalibNote"].forEach(id => { if ($(id)) $(id).value = ""; });
     $("fCalibTiers")?.querySelectorAll("input[data-cal-tier]").forEach(box => { box.checked = box.defaultChecked; });
     ["fCalibHintError", "fCalibRunError", "fCalibRunStatus", "fCalibBoardError", "fCalibLevelsNote", "fCalibFeedInfo",
-      "fCalibCandidates", "fCalibPosition", "fCalibSummary", "fCalibLevels", "fCalibPreview"].forEach(id => {
+      "fCalibCandidates", "fCalibPosition", "fCalibSummary", "fCalibLevels", "fCalibPreview",
+      "fCalibFrontierProbes", "fCalibFrontierLevels", "fCalibFrontierPreview", "fCalibFrontierStatus", "fCalibFrontierError", "fCalibFrontierResults"].forEach(id => {
       const el = $(id);
       if (!el) return;
       if (el.matches(".cal-msg, .cal-banner, #fCalibLevelsNote")) el.hidden = true;
@@ -17185,6 +17194,285 @@
     const token = cal.token;
     clearTimeout(cal.timer);
     cal.timer = setTimeout(() => { if (calCurrent(token)) void calLoad({ poll: true }); }, CAL_POLL_MS);
+  }
+
+  // ---- Lx Frontier probes (opt-in, benchmark only; never affects routing or L0-L4 tiers) ----
+  const calFrontierJob = () => {
+    const cal = state.cal;
+    return cal?.agentId ? calObj(cal.frontier?.data?.jobs?.[cal.agentId]) : null;
+  };
+  const calFrontierRunning = () => Boolean(calFrontierJob()?.running) || Boolean(state.cal?.frontier?.posting);
+  const calFrontierProbes = () => {
+    const list = calList(state.cal?.frontier?.data?.probes).map(probe => ({ id: String(probe.id || ""), title: String(probe.title || probe.id || "") })).filter(probe => probe.id);
+    return list.length ? list : FRONTIER_FALLBACK_PROBES;
+  };
+  const calFrontierSelectedProbes = () => calFrontierProbes().map(probe => probe.id).filter(id => state.cal?.frontier?.selected?.has(id));
+  // Untouched level chips follow the agent's default thinking, same as the L0-L4 sweep.
+  function calFrontierRunLevels() {
+    const cal = state.cal;
+    const levels = calFormLevels();
+    const chosen = cal?.frontier?.levels;
+    if (!chosen) return levels.filter(level => level === calDefaultThinking());
+    return levels.filter(level => chosen.has(level)).slice(0, CAL_MAX_LEVELS);
+  }
+
+  async function calFrontierLoad({ poll = false } = {}) {
+    const cal = state.cal;
+    if (!cal?.agentId) return;
+    const fr = cal.frontier;
+    const wasRunning = Boolean(calFrontierJob()?.running);
+    clearTimeout(fr.timer);
+    const token = cal.token, seq = ++fr.seq;
+    fr.abort?.abort();
+    const controller = new AbortController();
+    fr.abort = controller;
+    if (!poll) { fr.loading = true; fr.loadError = ""; }
+    renderFrontier();
+    try {
+      const data = await api(`/api/benchmarks/frontier?agent=${encodeURIComponent(cal.agentId)}`, { signal: controller.signal });
+      if (!calCurrent(token) || seq !== fr.seq) return;
+      fr.data = calObj(data) || {};
+      fr.loading = false;
+      fr.loadError = "";
+      fr.pollError = "";
+      const nextJob = calFrontierJob();
+      if (wasRunning && !nextJob?.running) {
+        fr.postError = "";
+        if (!nextJob) {
+          fr.finished = false;
+          fr.pollError = tr("Run status lost; check results above or retry.", "运行状态已丢失，请查看结果或重试。");
+        } else {
+          const results = calList(nextJob.arm_results).filter(Boolean);
+          const hasMeasured = results.some(item => item && (item.ev === "frontier_bench" || item.ok === true));
+          fr.finished = !nextJob.error && hasMeasured;
+        }
+      }
+    } catch (error) {
+      if (!calCurrent(token) || seq !== fr.seq || error.name === "AbortError") return;
+      fr.loading = false;
+      if (!poll) fr.loadError = error.message;
+      else fr.pollError = error.message; // Transient: keep the banner and retry.
+    }
+    renderFrontier();
+    calFrontierSchedulePoll();
+  }
+
+  function calFrontierSchedulePoll() {
+    const cal = state.cal;
+    const fr = cal?.frontier;
+    if (!cal?.agentId || !fr || !calFrontierJob()?.running) return;
+    const token = cal.token;
+    clearTimeout(fr.timer);
+    fr.timer = setTimeout(() => { if (calCurrent(token)) void calFrontierLoad({ poll: true }); }, FRONTIER_POLL_MS);
+  }
+
+  async function calFrontierRun() {
+    const cal = state.cal;
+    if (!cal?.agentId || cal.frontier.posting || calFrontierJob()?.running || state.savingAgent || calModelDirty()) return;
+    const probeIds = calFrontierSelectedProbes();
+    if (!probeIds.length) return;
+    const levels = calFrontierRunLevels();
+    const fr = cal.frontier, token = cal.token;
+    clearTimeout(fr.timer);
+    fr.abort?.abort();
+    ++fr.seq; // Prevent any in-flight GET from overwriting the newly launched job.
+    const body = { agent_id: cal.agentId, probe_ids: probeIds, timeout: Number(fr.timeout) || Number(FRONTIER_DEFAULT_TIMEOUT) };
+    if (levels.length > 1) body.thinkings = levels;
+    else if (levels.length === 1) body.thinking = levels[0];
+    fr.posting = true;
+    fr.postError = "";
+    fr.finished = false;
+    fr.startedLocal = Date.now();
+    renderFrontier();
+    try {
+      const result = await api("/api/benchmarks/frontier/run", { method: "POST", body: JSON.stringify(body) });
+      if (!calCurrent(token)) return;
+      fr.posting = false;
+      const job = { ...calObj(result.job), running: true };
+      fr.data = { ...fr.data, jobs: { ...calObj(fr.data?.jobs), [cal.agentId]: job } };
+      renderFrontier();
+      calFrontierSchedulePoll();
+    } catch (error) {
+      if (!calCurrent(token)) return;
+      fr.posting = false;
+      fr.postError = error.message;
+      renderFrontier();
+      void calFrontierLoad({ poll: true }); // e.g. 409: pick up the job that is already running.
+    }
+  }
+
+  const FRONTIER_STOP_LABELS = {
+    self_done: ["done", "已完成"],
+    timeout: ["timeout", "超时"],
+    cancelled: ["cancelled", "已取消"],
+    error: ["error", "错误"],
+  };
+  const FRONTIER_INV_LABELS = {
+    atomicity_conflicts: ["atomicity", "原子冲突"],
+    retry_idempotency: ["retry", "幂等重试"],
+    crash_durability: ["crash", "崩溃持久"],
+    overlapping_checkpoint: ["checkpoint", "重叠快照"],
+    legacy_compat: ["legacy", "旧盘兼容"],
+    replication_convergence: ["replication", "复制收敛"],
+    reclamation_bounds: ["reclaim", "空间回收"],
+    composed_adversarial: ["composed", "组合对抗"],
+    election_safety: ["election", "选举安全"],
+    log_matching: ["log match", "日志匹配"],
+    leader_completeness: ["leader", "主完备性"],
+    figure8_commit_safety: ["fig-8", "图8提交"],
+    stale_rpc_handling: ["stale rpc", "过期RPC"],
+    restart_durability: ["restart", "重启持久"],
+    ordinary_validation: ["ordinary", "常规校验"],
+    branch_annotation_union: ["branch union", "分支注解"],
+    failed_branch_isolation: ["branch isol.", "失败隔离"],
+    unevaluated_properties: ["uneval props", "未评属性"],
+    contains_unevaluated_items: ["contains/items", "contains项"],
+    dynamic_scope_refs: ["dynamicRef", "动态引用"],
+    cache_isolation: ["cache isol.", "缓存隔离"],
+    shared_graph_bounds: ["DAG bounds", "DAG步数"],
+    cross_feature_compositions: ["cross-feat", "交叉组合"],
+  };
+
+  function calFrontierRunCard(run) {
+    const resolved = run.fully_resolved === true;
+    const pct = finite(run.resolution_pct) ? run.resolution_pct : null;
+    const badge = resolved ? [tr("PASS", "通过"), "is-ok"]
+      : pct !== null && pct > 0 ? [tr("PARTIAL", "部分解决"), "is-warn"]
+        : [tr(pct !== null && pct < 0 ? "REGRESSED" : "FAIL", pct !== null && pct < 0 ? "回退" : "未解决"), "is-bad"];
+    const stopPair = FRONTIER_STOP_LABELS[run.stop_reason];
+    const stopText = stopPair ? tr(stopPair[0], stopPair[1]) : String(run.stop_reason || "");
+    const stop = run.timed_out
+      ? `<span class="cal-tag is-warn" title="${esc(tr("timed out", "超时"))}">⏱\uFE0E ${esc(tr("timeout", "超时"))}</span>`
+      : stopText ? `<span class="cal-tag">${esc(stopText)}</span>` : "";
+    const violations = Array.isArray(run.critical_violations) ? run.critical_violations.length : 0;
+    const gates = calObj(run.gates) || {};
+    const gateChip = (key, en, zh, shortEn, shortZh) => {
+      const value = gates[key];
+      const ok = value === true || value === "pass" || value === "passed" || (typeof value === "number" && value > 0);
+      const label = tr(en, zh);
+      const short = tr(shortEn, shortZh);
+      const glyph = ok ? "✓" : "✕";
+      const aria = `${label}: ${ok ? tr("pass", "通过") : tr("fail", "未通过")}`;
+      return `<span class="cal-frontier-gate${ok ? " is-ok" : " is-bad"}" role="img" aria-label="${esc(aria)}" title="${esc(aria)}">${esc(short)} <span aria-hidden="true">${glyph}</span></span>`;
+    };
+    const fmtSignedPct = v => `${v > 0 ? "+" : v < 0 ? "−" : ""}${calNum(Math.abs(v))}%`;
+    const scores = [
+      finite(run.raw_score) ? `${tr("raw", "原始")} ${calNum(run.raw_score)}` : "",
+      finite(run.baseline_score) ? `${tr("base", "基线")} ${calNum(run.baseline_score)}` : "",
+      pct !== null ? `${fmtSignedPct(pct)} ${tr("resolution", "解决率")}` : "",
+      finite(run.fixed) || finite(run.regressed)
+        ? `${tr("fixed", "修复")} +${finite(run.fixed) ? run.fixed : 0} / ${tr("regressed", "回退")} −${finite(run.regressed) ? run.regressed : 0}` : "",
+    ].filter(Boolean).map(part => `<span>${esc(part)}</span>`).join("");
+    const meta = [
+      finite(run.total_latency_s) ? `${run.total_latency_s.toFixed(1)}s` : "",
+      finite(run.cost_api_eq) ? (run.cost_api_eq > 0 && run.cost_api_eq < 0.01 ? "<$0.01" : `$${run.cost_api_eq.toFixed(2)}`) : tr("cost unknown", "成本未知"),
+      calDate(run.ts)].filter(Boolean).map(part => `<span style="white-space:nowrap">${esc(part)}</span>`).join(" · ");
+    const chips = Object.entries(calObj(run.invariant_profile) || {}).map(([name, item]) => {
+      const info = calObj(item) || {};
+      const scorePct = finite(info.score_pct) ? Math.round(info.score_pct) : null;
+      const ok = info.passed === true || (finite(info.passed) && finite(info.total) && info.total > 0 && info.passed >= info.total);
+      const pair = FRONTIER_INV_LABELS[name];
+      const label = pair ? tr(pair[0], pair[1]) : name;
+      return `<span class="cal-frontier-chip${ok ? " is-ok" : ""}" title="${esc(name)}">${esc(label)}${scorePct !== null ? ` ${scorePct}%` : ""}</span>`;
+    }).join("");
+    return `<article class="cal-arm cal-frontier-run">
+      <div class="cal-arm-head"><span class="cal-think mono">${esc(run.probe_id || "-")}</span>${run.thinking ? `<span class="cal-tag mono">${esc(run.thinking)}</span>` : ""}<span class="cal-frontier-badge ${badge[1]}">${esc(badge[0])}</span>${stop}${violations ? `<span class="cal-tag is-bad" title="${esc(tr("Critical violations", "严重违反"))}">⚠ ${violations}</span>` : ""}</div>
+      ${scores ? `<div class="cal-frontier-stats tabular">${scores}</div>` : ""}
+      <div class="cal-frontier-row">${gateChip("integrity", "Integrity", "完整性", "I", "完整")}${gateChip("parity", "Parity", "一致性", "P", "一致")}${gateChip("liveness_or_efficiency", "Liveness/efficiency", "活性/效率", "L", "效率")}</div>
+      ${chips ? `<div class="cal-frontier-chips">${chips}</div>` : ""}
+      <div class="cal-meta">${meta}</div></article>`;
+  }
+
+  function calFrontierResultsHtml() {
+    const cal = state.cal;
+    if (!cal) return "";
+    if (!cal.agentId) return `<p class="cal-empty">${esc(tr("Save the agent first to run Lx probes.", "先保存代理后即可运行 Lx 难题。"))}</p>`;
+    const fr = cal.frontier;
+    if (fr.loading && !fr.data) return `<p class="cal-empty">${esc(tr("Loading Lx probes…", "正在读取 Lx 难题…"))}</p>`;
+    if (fr.loadError) return `<div class="cal-msg is-warn"><span>${esc(tr("Lx data is unavailable right now", "暂时无法读取 Lx 数据"))}: ${esc(fr.loadError)}</span> <button type="button" class="btn sm" data-cal-frontier-retry data-cal-key="frontier-retry">${esc(tr("Retry", "重试"))}</button></div>`;
+    const runs = calList(fr.data?.status?.runs_by_agent?.[cal.agentId]).slice().sort((a, b) => calMs(b.ts) - calMs(a.ts)).slice(0, 6);
+    if (!fr.data && !fr.loadError) return `<p class="cal-empty">${esc(tr("Expand to load Lx results.", "展开后读取 Lx 结果。"))}</p>`;
+    if (!runs.length) return `<p class="cal-empty">${esc(tr("No Lx runs recorded yet.", "尚无 Lx 运行记录。"))}</p>`;
+    return runs.map(calFrontierRunCard).join("");
+  }
+
+  function renderFrontier() {
+    const cal = state.cal;
+    if (!cal || !$("fCalibFrontier")) return;
+    const fr = cal.frontier;
+    const running = calFrontierRunning();
+    const weight = finite(fr.data?.routing_weight) ? fr.data.routing_weight : 0;
+    const pill = `${Math.round(weight * 100)}% ${tr("routing", "路由权重")}`;
+    calSetHtml($("fCalibFrontierSummary"), `<span class="cal-frontier-sum-row"><span class="cal-frontier-sum">${esc(tr("Lx Frontier probes (benchmark only)", "Lx 进阶难题（仅测评）"))}</span><span class="cal-tag cal-frontier-pill">${esc(pill)}</span></span>`);
+    text("fCalibFrontierHint", tr("Open-ended execution-graded probes (up to 600s each). Does not affect routing or L0-L4 tiers.", "开放式执行打分难题（每题最多 600s），不影响路由与 L0-L4 档位。"));
+    text("fCalibFrontierProbesTitle", tr("Probes", "难题"));
+    calSetHtml($("fCalibFrontierProbes"), calFrontierProbes().map(probe =>
+      `<label class="cal-tier"><input type="checkbox" data-cal-fprobe="${esc(probe.id)}" data-cal-key="fprobe:${esc(probe.id)}"${fr.selected.has(probe.id) ? " checked" : ""}${running ? " disabled" : ""}><span><b class="mono">${esc(probe.id)}</b></span></label>`).join(""));
+    const levels = calFormLevels(), chosen = calFrontierRunLevels(), def = calDefaultThinking();
+    const full = chosen.length >= CAL_MAX_LEVELS;
+    text("fCalibFrontierLevelsTitle", tr("Thinking levels (up to 3)", "思考档位（最多 3 个）"));
+    calSetHtml($("fCalibFrontierLevels"), levels.map(level => {
+      const on = chosen.includes(level);
+      return `<label class="cal-tier cal-level"><input type="checkbox" data-cal-flevel="${esc(level)}" data-cal-key="flevel:${esc(level)}"${on ? " checked" : ""}${running || (full && !on) ? " disabled" : ""}><span><b class="mono">${esc(level)}</b>${level === def ? ` <small>${esc(tr("default", "默认"))}</small>` : ""}</span></label>`;
+    }).join(""));
+    text("fCalibFrontierTimeoutLabel", tr("Probe timeout", "单项超时"));
+    const timeout = $("fCalibFrontierTimeout");
+    if (timeout) { timeout.value = fr.timeout; timeout.disabled = running; }
+    const probes = calFrontierSelectedProbes().length, count = Math.max(1, chosen.length), runs = probes * count;
+    text("fCalibFrontierPreview", tr(`${probes} probe${probes === 1 ? "" : "s"} × ${count} level${count === 1 ? "" : "s"} = ${runs} run${runs === 1 ? "" : "s"}`, `${probes} 题 × ${count} 档 = ${runs} 次运行`));
+    const banner = $("fCalibFrontierStatus");
+    if (banner) {
+      banner.hidden = !running && !fr.finished;
+      banner.classList.toggle("is-running", running);
+      if (running) {
+        const job = calFrontierJob() || {};
+        const sweep = Array.isArray(job.thinkings) ? job.thinkings : [];
+        const level = job.thinking_current || job.thinking || sweep[0] || "";
+        const probesRun = Array.isArray(job.probe_ids) && job.probe_ids.length ? job.probe_ids : calFrontierSelectedProbes();
+        const probe = job.probe_current || probesRun[Math.min(job.completed_runs || 0, Math.max(probesRun.length - 1, 0))] || probesRun[0] || "";
+        const total = finite(job.total_runs) ? job.total_runs : Math.max(1, probesRun.length * (sweep.length || (level ? 1 : 0) || 1));
+        const current = (job.completed_runs || 0) + 1;
+        const step = total > 1 ? ` (${Math.min(current, total)}/${total})` : "";
+        const what = [probe, level].filter(Boolean).join(" @ ");
+        const start = calMs(job.started_at) || fr.startedLocal;
+        const elapsed = start ? Math.max(0, Math.round((Date.now() - start) / 1000)) : 0;
+        setHtml(banner, `<span class="cal-spin" aria-hidden="true"></span><span>${esc(tr(`Running ${what}${step}`, `正在运行 ${what}${step}`))}</span><span class="tabular cal-elapsed" aria-hidden="true">${elapsed}s</span>${fr.pollError ? `<span class="cal-stale">${esc(tr("Status check failed, retrying…", "状态查询失败，重试中…"))}</span>` : ""}`);
+      } else {
+        setHtml(banner, fr.finished ? `<span>${esc(tr("Lx run finished. Results are shown below.", "Lx 运行已完成，结果见下方。"))}</span>` : "");
+      }
+    }
+    const job = calFrontierJob();
+    let message = fr.postError, tone = "bad";
+    if (!message && !running && job) {
+      const results = calList(job.arm_results).filter(Boolean);
+      const nonMeas = results.filter(item => item && item.status === "non_measurement");
+      if (job.error) {
+        message = `${tr("Run failed", "运行失败")} — ${job.error}`;
+      } else if (nonMeas.length) {
+        const why = nonMeas.map(item => [item.probe_id, item.thinking, item.reason, item.detail || item.message].filter(Boolean).join(": ")).join("; ");
+        message = `${tr("No measurement recorded", "本次未产生测量结果")} — ${why}`;
+        tone = "warn";
+      } else if (!results.length && fr.pollError) {
+        message = fr.pollError;
+        tone = "warn";
+      }
+    } else if (!message && !running && fr.pollError) {
+      message = fr.pollError;
+      tone = "warn";
+    }
+    calShowMsg("fCalibFrontierError", message, tone);
+    const btn = $("fCalibFrontierRunBtn");
+    if (btn) btn.disabled = !cal.agentId || !calFrontierSelectedProbes().length || running || state.savingAgent || calModelDirty();
+    text("fCalibFrontierRunBtn", running ? tr("Running…", "运行中…") : tr("Run Lx", "运行 Lx"));
+    calSetHtml($("fCalibFrontierResults"), calFrontierResultsHtml());
+  }
+
+  // Expanding the drawer loads Lx data on demand; collapsing stops nothing that is already running.
+  function onCalibFrontierToggle() {
+    const cal = state.cal;
+    if (!cal) return;
+    cal.frontier.finished = false;
+    if ($("fCalibFrontier")?.open && cal.agentId) void calFrontierLoad();
   }
 
   // ---- Leaderboard position ----
@@ -17688,6 +17976,9 @@
     text("fCalibRunHelp", calModelDirty() ? tr("Save model changes before running micro-bench.", "请先保存模型改动再运行轻量测试。")
       : tr("Save agent first to run L0-L4 micro-bench.", "先保存代理后即可运行 L0-L4 轻量测试。"));
     text("fCalibRunBtn", running ? tr("Running…", "运行中…") : tr("Run micro-bench", "运行轻量测试"));
+    const frBtn = $("fCalibFrontierRunBtn");
+    if (frBtn) frBtn.disabled = !cal.agentId || !calFrontierSelectedProbes().length || calFrontierRunning() || state.savingAgent || calModelDirty();
+    text("fCalibFrontierRunBtn", calFrontierRunning() ? tr("Running…", "运行中…") : tr("Run Lx", "运行 Lx"));
     const save = $("fCalibSaveHintBtn");
     if (save) {
       save.hidden = !cal.agentId;
@@ -17723,6 +18014,7 @@
     renderCalResults();
     calRenderRun();
     calSyncControls();
+    renderFrontier();
   }
 
   // Read the hint inputs. `entered` = the user typed something worth saving.
@@ -17856,6 +18148,8 @@
     else if (hit("#fCalibSaveRefBtn")) void calSaveRef();
     else if (hit("#fCalibSaveHintBtn")) void calSaveHint();
     else if (hit("#fCalibRunBtn")) void calRun();
+    else if (hit("#fCalibFrontierRunBtn")) void calFrontierRun();
+    else if (hit("[data-cal-frontier-retry]")) void calFrontierLoad();
   }
 
   function onCalibChange(event) {
@@ -17871,6 +18165,18 @@
       cal.levels = chosen;
       calSyncControls();
     } else if (target.id === "fCalibTimeout") cal.timeout = target.value;
+    else if (target.matches("input[data-cal-fprobe]")) {
+      const selected = cal.frontier.selected;
+      if (target.checked) selected.add(target.dataset.calFprobe);
+      else selected.delete(target.dataset.calFprobe);
+      renderFrontier();
+    } else if (target.matches("input[data-cal-flevel]")) {
+      const chosen = new Set(calFrontierRunLevels());
+      if (target.checked && chosen.size < CAL_MAX_LEVELS) chosen.add(target.dataset.calFlevel);
+      else chosen.delete(target.dataset.calFlevel);
+      cal.frontier.levels = chosen;
+      renderFrontier();
+    } else if (target.id === "fCalibFrontierTimeout") cal.frontier.timeout = target.value;
     else if (target.id === "fCalibPeerThink") {
       cal.peers.thinking = target.value;
       void calPeersLoad();
@@ -19050,6 +19356,7 @@
     on("fCalibSet", "change", onCalibChange);
     on("fCalibSet", "input", onCalibInput);
     on("fCalibSet", "keydown", onCalibKeydown);
+    on("fCalibFrontier", "toggle", onCalibFrontierToggle);
     on("agentRows", "click", event => {
       const button = event.target.closest("button");
       if (!button || button.disabled) return;

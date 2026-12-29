@@ -1,0 +1,9 @@
+{
+  "source": "json-schema-org/JSON-Schema-Test-Suite",
+  "license": "MIT",
+  "url": "https://github.com/json-schema-org/JSON-Schema-Test-Suite",
+  "commit_sha": "5010d028b8ad1ae1cce4ee85e495730cd38f374a",
+  "commit_date": "2026-12-21T22:02:50Z",
+  "fetched_at": "2026-12-29T18:22:00Z",
+  "note": "Pinned offline snapshot for Lx-schema (frontier-v1). Uses new layout: validation/tests/*.json (with 'compatibility' tags such as '=2020' or '9999') and annotations/tests/*.json. Zero runtime network access."
+}
