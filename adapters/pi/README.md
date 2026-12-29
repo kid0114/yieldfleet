@@ -28,9 +28,9 @@ Pi reads the root `package.json` `"pi"` manifest and auto-loads the extension an
 ## Commands, Guardrail Hook & Skill
 
 - `/fleet [subcommand]` — zero-token control via `scripts/fleet-gate.py --mode slash` (bare `/fleet` opens WebUI; `/fleet status`, `budget`, `workers`, `only`, `session-only`, `exclude`, `gate ...`).
-- `/yf <budget|quota [--brief] | plan ... | list | discover [--json|--all|--harness <h>] | benchmark <list|status> [agent] [--json] | inspect <run_id> [--json] | workers | status | workflow status>` — read-only passthrough (`bench` alias supported; `--complexity-tier L0..L4` works on `plan`).
+- `/yf <budget|quota [--brief] | plan ... | list | discover [--json|--all|--harness <h>] | benchmark <list|status|compare|frontier-list|frontier-status> [args] | inspect <run_id> [--json] | workers | status | workflow status>` — read-only passthrough (`bench` alias supported; `--complexity-tier L0..L4` works on `plan`).
 - **`tool_call` guardrail hook** — intercepts Pi `bash` / `powershell` tool calls via `scripts/fleet-gate.py --mode hook` (fail-open, 5s timeout) to enforce focus-pool rules, per-pool/per-model scheduled time windows, and the optional English inter-agent prompt gate (`ask` shows an interactive confirm dialog when UI is available).
-- `/skill:yieldfleet` — guides the agent on dynamic economic routing, `L0–L4` tiers, `yf benchmark`, disjoint `yf run` workers, `yf inspect`, and `yf workflow done`.
+- `/skill:yieldfleet` — guides the agent on dynamic economic routing, `L0–L4` tiers, `yf benchmark` (plus `yf benchmark refresh` for 3 live zero-key feeds with 24h auto-refresh, `compare`, and opt-in `frontier` Lx probes), disjoint `yf run` workers, `yf inspect`, and `yf workflow done`.
 
 ## Session Propagation
 

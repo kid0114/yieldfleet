@@ -14,10 +14,10 @@ interface RunResult {
 const BUDGET_RO_FLAGS = new Set(["--brief", "--json", "--refresh", "--no-refresh", "status"]);
 
 /** Read-only subcommands accepted after `/yf benchmark` / `/yf bench`. */
-const BENCH_RO_SUBS = new Set(["list", "status"]);
+const BENCH_RO_SUBS = new Set(["list", "status", "compare", "frontier-list", "frontier-status"]);
 
 const YF_USAGE =
-	"Usage: /yf <budget|quota [--brief] | plan --role <r> [--specialty <s>] [--complexity-tier L0..L4] | list | discover [--json|--all|--harness <h>] | benchmark <list|status> [agent] [--json] | inspect <run_id> [--json] | workers | status | workflow status>";
+	"Usage: /yf <budget|quota [--brief] | plan --role <r> [--specialty <s>] [--complexity-tier L0..L4] | list | discover [--json|--all|--harness <h>] | benchmark <list|status|compare|frontier-list|frontier-status> [args] | inspect <run_id> [--json] | workers | status | workflow status>";
 
 const IS_WIN = process.platform === "win32";
 const SHELL_META_RE = /[;&|`$()<>\\'"\n\r]/;
@@ -186,7 +186,7 @@ export default function yieldfleet(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("yf", {
-		description: "YieldFleet quick passthrough (budget/quota, plan, list, discover, benchmark list|status, inspect, workers, status, workflow status)",
+		description: "YieldFleet quick passthrough (budget/quota, plan, list, discover, benchmark list|status|compare|frontier-list|frontier-status, inspect, workers, status, workflow status)",
 		handler: async (args, ctx) => {
 			const trimmed = args.trim();
 			if (!trimmed) return show(ctx, YF_USAGE, "warning");
@@ -219,7 +219,7 @@ export default function yieldfleet(pi: ExtensionAPI): void {
 			if (isBench) {
 				const benchSub = tokens[1] ?? "list";
 				if (!BENCH_RO_SUBS.has(benchSub)) {
-					return show(ctx, "Rejected: /yf benchmark is read-only (use `yf benchmark run ...` or `record-hint` in shell). " + YF_USAGE, "warning");
+					return show(ctx, "Rejected: /yf benchmark is read-only (use `run`, `refresh`, `record-hint`, `record-ref`, or `frontier` via `yf benchmark ...` in shell). " + YF_USAGE, "warning");
 				}
 			}
 			const argv = isBudget && tokens.length === 1

@@ -21,7 +21,7 @@ HELP = """Usage: yf <command> [arguments]
   budget     Show quota status, or budget pick|set|record
   panel      Open the dashboard, or panel ensure|serve|pair|revoke|stop
   discover   Discover installed agent CLIs
-  benchmark  Local capability micro-benchmarks (alias: bench; list|status|run|record-hint)
+  benchmark  Local capability micro-benchmarks (alias: bench; list|status|run|compare|refresh|record-hint|record-ref|frontier-list|frontier-status|frontier)
   list       List configured agents
   inspect    Inspect an executor run
   rate       <run_id> <clean|rework|takeover|fail|unrated> [--user]
