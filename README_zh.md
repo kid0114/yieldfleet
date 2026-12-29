@@ -73,7 +73,8 @@ yf budget --brief
 - **订阅池生命周期管理：** 当某池下可用 Agent 为零时自动降级至末尾（显示 `无可用 Agent`、保留原始遥测、取消 `EXPIRING` 优先）；Discover 自动归类 `已停用 / 未续费` 并提供 `禁用池`、`重新检查已禁用` 与 `重新启用`；未激活倒计时的 Antigravity 池显示 `激活倒计时` 按钮；无额度订阅 CLI 触发 6 小时 `allowance_unavailable` 退避。
 - **热 KV-Cache 亲和、写入保护与 500k 上下文硬上限：** 按模块维护粘性会话（`--module` 或从 `--owns` 推断，`--fresh` 可退出），24 小时内复用热缓存，并在 8 轮、**`min(500k, 80% 窗口)` 硬上下文上限**（大窗口模型 120k 软上限）、分支切换、出错或锁竞争时自动轮换。首轮干净配额错误自动故障转移一次；涉及文件改动或第 2 轮起退出 **`75`（`HANDOFF_REQUIRED`）**。
 - **跨家族审查、动态超时与无头会话自动归档：** 代码审查分配给不同模型家族且上限 2 轮；`--dynamic-timeout` 随输出与工具进展续期、遇静默提前终止；无头 `agy` Worker 会话自动打标并归档（完整记录保留在 Archive 中），避免刷屏侧边栏。
-- **可选零 Token 英文门控与定时时间窗：** 支持在控制页按星期/时段/时区限制调度；保持主对话为中文或其他任意语言的同时，可按需将 Agent 间简报切为自然英文（`/fleet gate on|off`，默认关闭）。
+- **按池 / 按模型定时时间窗：** 在控制页按星期、具体时段与时区为指定配额池或单个模型设置**定时屏蔽**或**仅时段内放行**规则（例如错峰避开高峰期或预留主力模型给白天工作），受限期间配额总览自动显示 **`当前屏蔽`** 标识。
+- **可选强制英语智能体间门控（`/fleet gate`）：** 默认关闭；通过 `/fleet gate on` 开启（支持 `ask` / `auto` / `deny` 模式），在本地钩子中以**零模型 Token** 约束 Agent 间任务简报使用自然英文，同时保留你与主编排器之间的中文或任意语言对话。用于降低非 ASCII Token 开销并保持跨英文主导模型指令一致（属人体工学与一致性选项，非厂商策略保证）。
 
 ## 界面预览
 
@@ -106,6 +107,20 @@ yf budget --brief
     <td width="33.3%" align="center" valign="top">
       <a href="docs/images/mobile-budget-zh.png"><img src="docs/images/mobile-budget-zh.png" alt="手机端配额视图" width="100%" /></a>
       <br /><sub><b>手机端配额视图（LAN / TUN）</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/guardrails-zh.png"><img src="docs/images/guardrails-zh.png" alt="定时时间窗与英文门控" width="100%" /></a>
+      <br /><sub><b>定时时间窗与英文门控</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/ec-breakdown-zh.png"><img src="docs/images/ec-breakdown-zh.png" alt="五分量期望成本拆解" width="100%" /></a>
+      <br /><sub><b>期望成本（EC）拆解</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/agents-drawer-zh.png"><img src="docs/images/agents-drawer-zh.png" alt="角色化代理登记抽屉" width="100%" /></a>
+      <br /><sub><b>角色化代理登记抽屉</b></sub>
     </td>
   </tr>
 </table>

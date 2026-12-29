@@ -73,7 +73,8 @@ yf budget --brief
 - **Lifecycle hygiene & pool controls:** Automatic zero-enabled-agent pool demotion (shows `No enabled agents`, preserves raw telemetry, drops `EXPIRING` priority), Discover `Inactive / Unsubscribed` detection with `Disable pool`, `Re-check disabled`, and `Re-enable pool` actions, `awaiting_clock` / `Start clock` trigger for untouched Antigravity pools, and 6-hour `allowance_unavailable` backoff for unsubscribed CLIs.
 - **Warm KV-cache affinity, write safety & 500k context cap:** Per-module sticky sessions (`--module` or inferred from `--owns`, opt out with `--fresh`) reuse warm caches for 24h and auto-rotate on 8 turns, **`min(500k, 80% window)` hard context cap** (120k soft limit on large-window models), branch switches, errors, or lock contention. Safe Turn-1 quota errors fail over once automatically; touched files or Turn 2+ exit **`75` (`HANDOFF_REQUIRED`)**.
 - **Cross-family review, dynamic timeouts & headless auto-archiving:** Reviews route to a different model family with a 2-round cap. Activity-aware `--dynamic-timeout` extends while output/tool steps advance and terminates silent stalls early. Headless `agy` worker conversations auto-label and auto-archive (transcripts preserved in Archive) so your main chat sidebar stays clean.
-- **Optional zero-token English inter-agent gate & scheduled windows:** Restrict pools/agents by weekday, clock time, and timezone from the Control tab. Keep your main chat in any language while optionally routing agent-to-agent briefs in natural English (`/fleet gate on|off`, off by default).
+- **Scheduled time windows per pool or model:** Assign weekday, clock-time, and timezone rules to specific quota pools or individual models directly from the Control tab — either **block during window** or **allow only in window** (live `Blocked now` badges appear on the quota overview when restricted).
+- **Optional enforced-English inter-agent gate (`/fleet gate`):** Off by default; enable with `/fleet gate on` (policies: `ask`, `auto`, or `deny`) to enforce natural English strictly on agent-to-agent briefs at **zero model tokens**, while keeping your own chat in any preferred language. Reduces non-ASCII token overhead and keeps instructions consistent across English-dominant models (an ergonomic and consistency setting, not a vendor-policy guarantee).
 
 ## Screenshots
 
@@ -106,6 +107,20 @@ See the [**full 16-pair EN/ZH gallery & docs index (`docs/README.md`)**](docs/RE
     <td width="33.3%" align="center" valign="top">
       <a href="docs/images/mobile-budget-en.png"><img src="docs/images/mobile-budget-en.png" alt="Mobile Quota View" width="100%" /></a>
       <br /><sub><b>Mobile Quota View (LAN / TUN)</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/guardrails-en.png"><img src="docs/images/guardrails-en.png" alt="Scheduled Time Windows and English Gate" width="100%" /></a>
+      <br /><sub><b>Time Windows &amp; English Gate</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/ec-breakdown-en.png"><img src="docs/images/ec-breakdown-en.png" alt="5-Component Expected Cost Breakdown" width="100%" /></a>
+      <br /><sub><b>Expected Cost (EC) Breakdown</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/agents-drawer-en.png"><img src="docs/images/agents-drawer-en.png" alt="Role-First Agent Registration Drawer" width="100%" /></a>
+      <br /><sub><b>Role-First Agent Drawer</b></sub>
     </td>
   </tr>
 </table>
