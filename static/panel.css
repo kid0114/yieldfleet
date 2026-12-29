@@ -6906,7 +6906,10 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
 .rt-excluded-head > * { min-width: 0; overflow-wrap: anywhere; }
 .rt-excluded-pairs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
 .rt-excluded-pair { max-width: 100%; padding: 1px 6px; border-radius: 4px; background: var(--surface-3); color: var(--text); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
-.rt-diag > .hm-seg { margin-top: 8px; }
+.rt-diag { margin: 10px 0 12px; }
+.rt-diag > .hm-seg { margin-top: 8px; width: 100%; display: flex; }
+.rt-diag > .hm-seg > button { flex: 1 1 0; min-width: 0; }
+.rt-diag > .subline { margin: 6px 0 0; font-size: 11px; line-height: 1.45; }
 .rt-comp-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 10px 0 14px; }
 .rt-wins { color: var(--text-2); font-size: 11px; margin-inline-start: auto; }
 .rt-pillars { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); align-items: end; gap: 8px; }

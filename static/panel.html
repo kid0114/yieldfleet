@@ -628,11 +628,7 @@
               <div id="rtLadderContent"></div>
               <section id="rtLadderDetail" class="rt-ladder-detail" tabindex="-1" hidden></section>
             </section>
-            <div class="rt-insp-banner" id="rtInspBanner"></div>
-            <div class="rt-diff-banner" id="rtDiffBanner"></div>
-            <div class="rt-legend" id="rtLegend"></div>
-            <div class="rt-bars" id="rtBars"></div>
-            <details class="rt-disclosure rt-diag" id="rtDiagBox">
+            <details class="rt-disclosure rt-diag" id="rtDiagBox" open>
               <summary data-i18n="Diagnostics: Expected Loss">Diagnostics: Expected Loss</summary>
               <p class="subline muted" data-i18n="Expected Cost (EC) is the primary, authoritative ranker. Expected Loss is diagnostic telemetry and a secondary tie-breaker: inside the near-tie band (within 5% and $0.03 of the best EC), it decides only after the reset-horizon day bucket.">Expected Cost (EC) is the primary, authoritative ranker. Expected Loss is diagnostic telemetry and a secondary tie-breaker: inside the near-tie band (within 5% and $0.03 of the best EC), it decides only after the reset-horizon day bucket.</p>
               <div class="hm-seg" id="rtPreviewSeg" role="group" aria-label="Breakdown metric" data-i18n-aria="Breakdown metric">
@@ -641,6 +637,10 @@
                 <button type="button" data-val="compare" aria-pressed="false" data-i18n="Compare">Compare</button>
               </div>
             </details>
+            <div class="rt-insp-banner" id="rtInspBanner"></div>
+            <div class="rt-diff-banner" id="rtDiffBanner"></div>
+            <div class="rt-legend" id="rtLegend"></div>
+            <div class="rt-bars" id="rtBars"></div>
             <details class="rt-disclosure" id="rtGatedBox" hidden>
               <summary id="rtGatedSummary" data-i18n="Gated out">Gated out</summary>
               <div class="rt-gated-list" id="rtGatedList"></div>

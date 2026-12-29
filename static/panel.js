@@ -6888,9 +6888,14 @@
 
     const draft = routingPolicyDraft() || data?.policy || {};
     const liveLbl = t("Modeled risk-adjusted EC");
+    const viewTag = rt.preview === "expected_loss"
+      ? tr(" · Diagnostic Loss (L)", " · 诊断 Loss (L)")
+      : rt.preview === "compare"
+        ? tr(" · EC vs Loss", " · EC 与 Loss 对比")
+        : "";
     text("rtVizTitle", tierLbl
-      ? tr(`All roles · Cross-role overview · ${tierLbl}`, `全部职能 · 跨职能对比总览 · ${tierLbl}`)
-      : tr("All roles · Cross-role overview", "全部职能 · 跨职能对比总览"));
+      ? tr(`All roles · Cross-role overview${viewTag} · ${tierLbl}`, `全部职能 · 跨职能对比总览${viewTag} · ${tierLbl}`)
+      : tr(`All roles · Cross-role overview${viewTag}`, `全部职能 · 跨职能对比总览${viewTag}`));
     const skippedN = fullRoleOrder.length - roleOrder.length;
     text("rtVizMeta", tierLbl
       ? tr(
