@@ -631,24 +631,23 @@ def deduplicate_gpt_pools(pools: Dict[str, Dict[str, Any]], now: Optional[float]
 CLAUDE_LINE_RE = re.compile(
     r"(?P<label>Current session|Current week(?:\s*\([^)]*\))?)\s*:\s*"
     r"(?P<used>\d+(?:\.\d+)?)%\s*used"
-    r"(?:[^\n]*?resets\s+(?P<month>[A-Za-z]{3})\s+(?P<day>\d{1,2})\s+at\s+"
+    r"(?:[^\n]*?resets\s+"
+    r"(?:(?P<month>[A-Za-z]{3})\s+(?P<day>\d{1,2})(?:,\s*(?P<year>\d{4}))?\s+at\s+)?"
     r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?(?P<ampm>am|pm)\s*\((?P<tz>[^)]+)\))?",
     re.IGNORECASE,
 )
 
 
 def parse_claude_reset_time(
-    month_abbr: str,
-    day: int,
+    month_abbr: Optional[str],
+    day: Optional[int],
     hour: int,
     minute: int,
     ampm: str,
     tz_name: str,
     ref_epoch: float,
+    year: Optional[int] = None,
 ) -> Optional[float]:
-    m = MONTH_MAP.get(month_abbr.strip().lower()[:3])
-    if not m:
-        return None
     h24 = hour % 12
     if ampm.lower() == "pm":
         h24 += 12
@@ -658,12 +657,22 @@ def parse_claude_reset_time(
         tz = datetime.timezone.utc
     ref_dt = datetime.datetime.fromtimestamp(ref_epoch, tz=tz)
     candidates: List[datetime.datetime] = []
-    for yr in (ref_dt.year - 1, ref_dt.year, ref_dt.year + 1):
-        try:
-            dt = datetime.datetime(yr, m, day, h24, minute, 0, tzinfo=tz)
-            candidates.append(dt)
-        except ValueError:
-            continue
+    if month_abbr is None or day is None:
+        base_date = ref_dt.date()
+        for offset in (0, 1):
+            d = base_date + datetime.timedelta(days=offset)
+            candidates.append(datetime.datetime(d.year, d.month, d.day, h24, minute, 0, tzinfo=tz))
+    else:
+        m = MONTH_MAP.get(month_abbr.strip().lower()[:3])
+        if not m:
+            return None
+        years = (year,) if year is not None else (ref_dt.year - 1, ref_dt.year, ref_dt.year + 1)
+        for yr in years:
+            try:
+                dt = datetime.datetime(yr, m, day, h24, minute, 0, tzinfo=tz)
+                candidates.append(dt)
+            except ValueError:
+                continue
     if not candidates:
         return None
     # Pick closest future timestamp (allowing up to 2h in the past for clock jitter)
@@ -687,15 +696,16 @@ def parse_claude_usage_text(result_text: str, now: Optional[float] = None) -> Op
         used = float(m.group("used"))
         rem = round(_clamp(100.0 - used, 0.0, 100.0), 1)
         res_at: Optional[float] = None
-        if m.group("month") and m.group("day") and m.group("hour") and m.group("ampm") and m.group("tz"):
+        if m.group("hour") and m.group("ampm") and m.group("tz"):
             res_at = parse_claude_reset_time(
                 m.group("month"),
-                int(m.group("day")),
+                int(m.group("day")) if m.group("day") else None,
                 int(m.group("hour")),
                 int(m.group("minute") or 0),
                 m.group("ampm"),
                 m.group("tz"),
                 cur,
+                year=int(m.group("year")) if m.group("year") else None,
             )
         if "session" in lbl:
             h5_rem = rem
@@ -8302,6 +8312,19 @@ def _run_self_tests(real_codex_wham=None) -> int:
         p_cl is not None and p_cl["window_5h_rem_pct"] == 60.0 and p_cl["weekly_rem_pct"] == 95.0
         and abs((p_cl["window_5h_resets_at"] - base_now) - 3.5 * 3600) < 60
         and roll_dt.year == 2027 and roll_dt.month == 1 and roll_dt.day == 2 and roll_dt.hour == 0,
+    ))
+    p_cl_yr = parse_claude_usage_text(
+        "Current session: 25% used · resets 5:30pm (America/Los_Angeles)\n"
+        "Current week (all models): 6% used · day 1 of 7 · resets Jan 4, 2027 at 1pm (America/Los_Angeles)\n",
+        now=dec30,
+    )
+    yr_wk_dt = datetime.datetime.fromtimestamp(p_cl_yr["weekly_resets_at"], tz=ZoneInfo("America/Los_Angeles"))
+    yr_h5_dt = datetime.datetime.fromtimestamp(p_cl_yr["window_5h_resets_at"], tz=ZoneInfo("America/Los_Angeles"))
+    tests.append((
+        "claude /usage parser handles explicit ', YYYY' cross-year date and time-only session reset",
+        p_cl_yr is not None and p_cl_yr["weekly_rem_pct"] == 94.0 and p_cl_yr["window_5h_rem_pct"] == 75.0
+        and yr_wk_dt.year == 2027 and yr_wk_dt.month == 1 and yr_wk_dt.day == 4 and yr_wk_dt.hour == 13
+        and yr_h5_dt.year == 2026 and yr_h5_dt.month == 12 and yr_h5_dt.day == 30 and yr_h5_dt.hour == 17 and yr_h5_dt.minute == 30,
     ))
 
     # 4. Muse & agy cache parsers
