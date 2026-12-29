@@ -1459,11 +1459,11 @@ PY
             ACTIVE_TRANSCRIPT_CURSOR="$cursor_json"
           fi
         fi
-        sid_tmp="$(mktemp "${TMPDIR:-/tmp}/agent-delegate-agy-sid.XXXXXX")"
-        CLEANUP_FILES+=("$sid_tmp")
       fi
+      sid_tmp="$(mktemp "${TMPDIR:-/tmp}/agent-delegate-agy-sid.XXXXXX")"
+      CLEANUP_FILES+=("$sid_tmp")
       local prompt="$PROMPT"
-      [[ -n "$PROMPT_CLAUSE" ]] && prompt="$PROMPT_CLAUSE"$'\n\n'"$prompt"
+      [[ -n "$PROMPT_CLAUSE" ]] && prompt="$prompt"$'\n\n'"$PROMPT_CLAUSE"
       args+=(--print="$prompt")
       local unset_args=() _agy_var=""
       while IFS= read -r _agy_var; do
@@ -1477,6 +1477,39 @@ PY
       refresh_last_session_pointers
       ACTIVE_SID_TMP=""; ACTIVE_SESS_SUB=""; ACTIVE_BEFORE_SFILES=""
       ACTIVE_AGY_RESUME=0; ACTIVE_EXPECTED_SID=""; ACTIVE_TRANSCRIPT_CURSOR=""
+      # Auto-archive and label headless agy worker conversations (transcripts stay preserved in Archive).
+      if [[ -n "$LAST_SID" && "${AGY_DELEGATE_KEEP_UNARCHIVED:-0}" != "1" \
+            && -n "${ANTIGRAVITY_LS_ADDRESS:-}" && -n "${ANTIGRAVITY_CSRF_TOKEN:-}" ]]; then
+        "$PYTHON_BIN" - "$LAST_SID" "${AGENT_ID:-agy}" "${LABEL:-}" "$PROMPT" <<'PY' >/dev/null 2>&1 || true
+import json, os, re, sys, urllib.request
+sid, agent_id, label, prompt = sys.argv[1:5]
+addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+if not (sid and addr and csrf):
+    sys.exit(0)
+title_src = label.strip() if label.strip() else re.sub(r"\s+", " ", prompt).strip()
+title = f"[fleet:{agent_id}] {title_src[:64]}" if title_src else f"[fleet:{agent_id}] delegated worker"
+payload = json.dumps({
+    "conversationId": sid,
+    "annotations": {
+        "title": title,
+        "archived": True,
+        "tags": ["yieldfleet", "delegated"],
+    },
+}).encode("utf-8")
+req = urllib.request.Request(
+    f"http://{addr}/product.v1.ConversationService/UpdateConversation",
+    data=payload,
+    headers={
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": csrf,
+    },
+    method="POST",
+)
+urllib.request.urlopen(req, timeout=2.5).read()
+PY
+      fi
       if [[ $rc -eq 0 && -n "$STATE_DIR" && -z "$LAST_SID" ]]; then
         echo "agent-delegate: agy completed stateful turn without returning a conversation_id" >&2
         return 1
