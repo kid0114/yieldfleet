@@ -4486,7 +4486,7 @@ class FleetHandler(BaseHTTPRequestHandler):
             else:
                 source = qs['source'][0] if 'source' in qs else 'tbench'
                 if source not in self.server.feeds_mod.SOURCES:
-                    raise ValueError('source must be tbench or epoch')
+                    raise ValueError('source must be one of: ' + ', '.join(self.server.feeds_mod.SOURCES))
                 aid = bench.validate_agent_id(qs['agent'][0]) if 'agent' in qs else None
                 payload = self.server.benchmark_position_payload(
                     source, agent_id=aid, model=text('model'), row_key=text('row_key'))
@@ -4534,7 +4534,7 @@ class FleetHandler(BaseHTTPRequestHandler):
                 raise ValueError(f'{key} must be 1..200 printable characters on one line')
             fields[key] = value
         if fields['source'] not in feeds.SOURCES:
-            raise ValueError('source must be tbench or epoch')
+            raise ValueError('source must be one of: ' + ', '.join(feeds.SOURCES))
         if not feeds._valid_snapshot_id(fields['snapshot_id'], fields['source']):
             raise ValueError('snapshot_id is not a valid snapshot of this source')
         for key, optional, upper in (('score', False, 100.0), ('ci95', True, math.inf)):
@@ -4565,8 +4565,9 @@ class FleetHandler(BaseHTTPRequestHandler):
                 raise ValueError('Unknown benchmark fields')
             if kind == 'fetch':
                 source, force = body.get('source', 'all'), body.get('force', False)
-                if source not in ('tbench', 'epoch', 'all'):
-                    raise ValueError('source must be tbench, epoch or all')
+                valid_sources = self.server.feeds_mod.SOURCES + ('all',)
+                if source not in valid_sources:
+                    raise ValueError('source must be one of: ' + ', '.join(valid_sources))
                 if not isinstance(force, bool):
                     raise ValueError('force must be a boolean')
                 # Slow external HTTP: hold no server lock; the feed cache does its own locking.

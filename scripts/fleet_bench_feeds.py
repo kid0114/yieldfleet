@@ -52,11 +52,16 @@ if SCRIPT_DIR not in sys.path:
 
 import fleet_compat  # noqa: E402
 
-SOURCES = ('tbench', 'epoch')
-ALLOWED_HOSTS = ('www.tbench.ai', 'tbench.ai', 'epoch.ai', 'epochai.org')
+SOURCES = ('tbench', 'epoch', 'aa', 'swebench_live')
+ALLOWED_HOSTS = (
+    'www.tbench.ai', 'tbench.ai', 'epoch.ai', 'epochai.org',
+    'artificialanalysis.ai', 'www.artificialanalysis.ai', 'swe-bench-live.github.io',
+)
 SOURCE_URLS = {
     'tbench': 'https://www.tbench.ai/',
     'epoch': 'https://epoch.ai/data/benchmark_data.zip',
+    'aa': 'https://artificialanalysis.ai/agents/coding',
+    'swebench_live': 'https://swe-bench-live.github.io/reports-0605.jsonl',
 }
 
 SCHEMA_VERSION = 1
@@ -74,7 +79,7 @@ KEEP_SNAPSHOTS = 2
 STALE_STAGING_S = 3600
 
 MB = 1024 * 1024
-MAX_BYTES = {'tbench': 10 * MB, 'epoch': 25 * MB}
+MAX_BYTES = {'tbench': 10 * MB, 'epoch': 25 * MB, 'aa': 10 * MB, 'swebench_live': 5 * MB}
 MAX_ZIP_ENTRIES = 2000
 MAX_ZIP_MEMBER = 16 * MB
 MAX_ZIP_TOTAL = 200 * MB
@@ -93,7 +98,7 @@ TIERS = ('L0', 'L1', 'L2', 'L3', 'L4')
 Z95 = 1.96
 SCORE_EPS = 1e-6
 
-_SNAPSHOT_RE = re.compile(r'(tbench|epoch)@([0-9]{4}-[0-9]{2}-[0-9]{2}|undated)#([0-9a-f]{12})')
+_SNAPSHOT_RE = re.compile(r'(tbench|epoch|aa|swebench_live)@([0-9]{4}-[0-9]{2}-[0-9]{2}|undated)#([0-9a-f]{12})')
 _DATE_RE = re.compile(r'([0-9]{4})-([0-9]{2})-([0-9]{2})(?![0-9])')
 _NUMBER_RE = re.compile(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?')
 
@@ -189,7 +194,8 @@ _DASH_VERSION_RE = re.compile(r'(?<![^-])([0-9]{1,2})-([0-9]{1,2})(?![^-])')
 
 def _canonical_model(name: Any) -> str:
     """Spelling-normalized identity; keeps version, date, size, speed and context variants."""
-    text = unicodedata.normalize('NFKC', str(name or '')).strip().lower()
+    text = unicodedata.normalize('NFKC', str(name or '')[:300]).strip().lower()
+    text = _split_trailing_paren(text)[0]
     text = _LABEL_EFFORT_RE.sub('', text)
     while '/' in text:
         head, tail = text.split('/', 1)
@@ -590,7 +596,174 @@ def _parse_epoch(body: bytes) -> Dict[str, Any]:
     raise FeedError('Epoch archive has no usable benchmark CSV with at least {} rows'.format(MIN_ROWS))
 
 
-_PARSERS = {'tbench': _parse_tbench, 'epoch': _parse_epoch}
+def _split_trailing_paren(text: str) -> Tuple[str, str]:
+    """Linear-time split of trailing '(effort)' without regex backtracking."""
+    s = text[:300].strip()
+    if s.endswith(')'):
+        open_idx = s.rfind('(')
+        if open_idx > 0 and '(' not in s[open_idx + 1:-1]:
+            head = s[:open_idx].strip()
+            tail = s[open_idx + 1:-1].strip()
+            if head:
+                return head, tail
+    return s, ''
+
+
+def _aa_latest_date(raw: Mapping[str, Any]) -> str:
+    versions = raw.get('versions')
+    best = ''
+    if isinstance(versions, Mapping):
+        for entry in versions.values():
+            if not isinstance(entry, Mapping):
+                continue
+            for bound in ('max', 'min'):
+                info = entry.get(bound)
+                if isinstance(info, Mapping):
+                    day = _date(info.get('dateReleased'))
+                    if day and day > best:
+                        best = day
+    return best
+
+
+def _parse_aa(body: bytes) -> Dict[str, Any]:
+    """Parse Artificial Analysis Coding Agent Index rows from Next.js Flight payload."""
+    try:
+        html = body.decode('utf-8')
+        text = _flight_text(html) or html
+    except (UnicodeDecodeError, RecursionError):
+        raise FeedError('AA coding agents page could not be decoded') from None
+    decoder = json.JSONDecoder()
+    seen: set = set()
+    rows: List[Dict[str, Any]] = []
+    for marker in ('"benchmarkRows":[', '"rows":['):
+        pos = 0
+        for _ in range(128):
+            pos = text.find(marker, pos)
+            if pos < 0:
+                break
+            arr_start = text.find('[', pos)
+            pos += len(marker)
+            if arr_start < 0:
+                break
+            try:
+                arr, _end = decoder.raw_decode(text, arr_start)
+            except ValueError:
+                continue
+            if not isinstance(arr, list):
+                continue
+            for item in arr:
+                if not isinstance(item, dict):
+                    continue
+                harness = item.get('agentName')
+                model_obj = item.get('model')
+                if not isinstance(harness, str) or not isinstance(model_obj, dict):
+                    continue
+                raw_score = _num(item.get('indexScore'))
+                if raw_score is None:
+                    continue
+                score = raw_score * 100.0 if 0.0 <= raw_score <= 1.0 else raw_score
+                if not 0.0 <= score <= 100.0:
+                    continue
+                release = model_obj.get('release') if isinstance(model_obj.get('release'), dict) else {}
+                display = item.get('display') if isinstance(item.get('display'), dict) else {}
+                model_name = release.get('shortName') or display.get('model') or model_obj.get('name')
+                if not isinstance(model_name, str) or not model_name.strip():
+                    continue
+                # Bound string and strip trailing "(Effort)" in linear time if release.shortName is absent.
+                model_clean = (
+                    _split_trailing_paren(model_name)[0]
+                    if not release.get('shortName')
+                    else model_name[:300].strip()
+                )
+                effort_obj = model_obj.get('effort') if isinstance(model_obj.get('effort'), dict) else {}
+                effort = _normalize_effort(effort_obj.get('slug') or model_obj.get('shortSuffix') or '')
+                rid = item.get('id') if isinstance(item.get('id'), str) and item.get('id') else '{}|{}|{}'.format(harness, model_clean, effort)
+                if rid in seen:
+                    continue
+                seen.add(rid)
+                mean = item.get('mean') if isinstance(item.get('mean'), dict) else {}
+                label = item.get('shortLabel') or item.get('displayLabel') or '{} - {}'.format(harness, model_clean)
+                cost = _num(mean.get('costUsd'))
+                if cost is not None and cost < 0:
+                    cost = None
+                if len(rows) >= MAX_ROWS:
+                    raise FeedError('AA coding agents page has too many rows')
+                rows.append(_make_row(
+                    label=label, model=model_clean, effort=effort, harness=harness,
+                    score=score, ci95=None, stderr=None, cost_usd=cost,
+                    date=_aa_latest_date(item), verified=True))
+    if len(rows) < MIN_ROWS:
+        raise FeedError('AA coding agents page yielded fewer than {} rows (layout changed?)'.format(MIN_ROWS))
+    return {
+        'benchmark': 'AA Coding Agent Index', 'edition': 'Coding Agent Index',
+        'metric': 'index score (0-100)', 'cost_basis': 'mean_per_task_usd',
+        'source_updated_at': '', 'attribution': 'Artificial Analysis (artificialanalysis.ai/agents/coding)',
+        'rows': rows,
+    }
+
+
+def _parse_swebench_live(body: bytes) -> Dict[str, Any]:
+    """Parse SWE-bench-Live reports JSONL (multi-language cohorts tagged in harness)."""
+    try:
+        lines = [line.strip() for line in body.decode('utf-8').splitlines() if line.strip()]
+    except UnicodeDecodeError:
+        raise FeedError('SWE-bench-Live JSONL could not be decoded') from None
+    rows: List[Dict[str, Any]] = []
+    for line in lines:
+        if len(rows) >= MAX_ROWS:
+            raise FeedError('SWE-bench-Live JSONL has too many rows')
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            raise FeedError('SWE-bench-Live JSONL contains malformed JSON') from None
+        if not isinstance(obj, dict):
+            raise FeedError('SWE-bench-Live JSONL row must be an object')
+        name = obj.get('name')
+        subset = obj.get('set')
+        total = obj.get('total')
+        resolved = obj.get('resolved')
+        if not isinstance(name, str) or not name.strip() or not isinstance(subset, str) or not subset.strip():
+            raise FeedError('SWE-bench-Live row missing name or set')
+        if type(total) is not int or total <= 0:
+            raise FeedError('SWE-bench-Live row has invalid total')
+        if isinstance(resolved, list):
+            resolved_n = len(resolved)
+        elif type(resolved) is int:
+            resolved_n = resolved
+        else:
+            raise FeedError('SWE-bench-Live row has invalid resolved count')
+        if not 0 <= resolved_n <= total:
+            raise FeedError('SWE-bench-Live resolved count out of range')
+        if ' + ' in name:
+            agent, rest = name.split(' + ', 1)
+        else:
+            agent, rest = 'unknown', name
+        model_part, effort_part = _split_trailing_paren(rest)
+        effort = _normalize_effort(effort_part) if effort_part else 'unknown'
+        model_name = model_part or rest[:300].strip()
+        harness = '{} [{}]'.format(agent.strip() or 'unknown', subset.strip().lower())
+        rows.append(_make_row(
+            label='{} [{}]'.format(name.strip(), subset.strip().lower()),
+            model=model_name, effort=effort, harness=harness,
+            score=100.0 * resolved_n / total, ci95=None, stderr=None, cost_usd=None,
+            date=_date(obj.get('date')), verified=True))
+    if len(rows) < MIN_ROWS:
+        raise FeedError('SWE-bench-Live JSONL yielded fewer than {} rows'.format(MIN_ROWS))
+    return {
+        'benchmark': 'SWE-bench-Live', 'edition': 'Multi-lang',
+        'metric': 'task resolution rate', 'cost_basis': 'none',
+        'source_updated_at': max(r['date'] for r in rows),
+        'attribution': 'SWE-bench-Live (swe-bench-live.github.io)',
+        'rows': rows,
+    }
+
+
+_PARSERS = {
+    'tbench': _parse_tbench,
+    'epoch': _parse_epoch,
+    'aa': _parse_aa,
+    'swebench_live': _parse_swebench_live,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -717,7 +890,16 @@ def _read_capped(resp: Any, cap: int, deadline: float) -> bytes:
 
 def _default_fetcher(url: str, headers: Dict[str, str]) -> Tuple[int, bytes, Dict[str, str]]:
     """GET with manual redirects: every hop is allowlisted and all hops share one deadline."""
-    cap = MAX_BYTES['epoch' if urllib.parse.urlsplit(url).path.endswith('.zip') else 'tbench']
+    parsed_url = urllib.parse.urlsplit(url)
+    host_l, path_l = (parsed_url.hostname or '').lower(), parsed_url.path.lower()
+    if path_l.endswith('.zip'):
+        cap = MAX_BYTES['epoch']
+    elif path_l.endswith('.jsonl'):
+        cap = MAX_BYTES['swebench_live']
+    elif 'artificialanalysis.ai' in host_l:
+        cap = MAX_BYTES['aa']
+    else:
+        cap = MAX_BYTES['tbench']
     deadline = time.monotonic() + TOTAL_DEADLINE_S
     opener = urllib.request.build_opener(_NoRedirect(), _DeadlineHTTPS(deadline))
     _check_url(url)
@@ -995,8 +1177,8 @@ def refresh_source(source: str, *, force: bool = False, budget_dir: Optional[str
             result.update(_describe(before), ok=True, cached=True, error=None)
             return result
 
-        headers = {'User-Agent': USER_AGENT, 'Accept-Encoding': 'identity',
-                   'Accept': 'application/zip' if source == 'epoch' else 'text/html'}
+        accept = {'epoch': 'application/zip', 'swebench_live': 'text/plain'}.get(source, 'text/html')
+        headers = {'User-Agent': USER_AGENT, 'Accept-Encoding': 'identity', 'Accept': accept}
         if before and pointer.get('parser_version') == PARSER_VERSION:
             for header, key in (('If-None-Match', 'etag'), ('If-Modified-Since', 'last_modified')):
                 if isinstance(pointer.get(key), str) and pointer[key]:
@@ -1580,6 +1762,37 @@ def _test_parsers(check: Any, raises: Any) -> None:
     check('epoch: symlink member rejects the archive', lambda: raises(lambda: _parse_epoch(symlinked()), 'symlink'))
     check('epoch: corrupt archive is reported cleanly', lambda: raises(
         lambda: _parse_epoch(b'not a zip'), 'corrupt'))
+
+    aa_rows = [
+        {'id': 'aa-{}'.format(i), 'agentName': 'Antigravity CLI',
+         'model': {'release': {'shortName': 'Gemini Helium'}, 'effort': {'slug': 'high'}},
+         'shortLabel': 'Antigravity CLI - Gemini Helium (high)',
+         'indexScore': 0.5 + i * 0.01, 'mean': {'costUsd': 0.42},
+         'versions': {'v': {'max': {'dateReleased': '2026-12-20'}}}}
+        for i in range(10)
+    ]
+    aa_html = ('<script>self.__next_f.push([1,' + json.dumps('x:"benchmarkRows":' + json.dumps(aa_rows)) + '])</script>').encode('utf-8')
+    aa_parsed = _parse_aa(aa_html)
+    check('aa: parses Flight benchmarkRows and scales 0..1 score to pct', lambda: (
+        len(aa_parsed['rows']) == 10 and aa_parsed['rows'][0]['score'] == 50.0
+        and aa_parsed['rows'][0]['harness'] == 'Antigravity CLI'
+        and aa_parsed['rows'][0]['effort'] == 'high'
+        and aa_parsed['rows'][0]['date'] == '2026-12-20'))
+    check('aa: deduplicates repeated ids across rows and benchmarkRows', lambda: (
+        len(_parse_aa(('<script>self.__next_f.push([1,' + json.dumps(
+            '"rows":' + json.dumps(aa_rows[:2]) + ',"benchmarkRows":' + json.dumps(aa_rows)) + '])</script>').encode('utf-8'))['rows']) == 10))
+    sbl_lines = [
+        json.dumps({'name': 'AgentX + Model-{} (xhigh)'.format(i), 'set': 'lite' if i < 5 else 'java',
+                    'total': 100, 'resolved': list(range(40 + i)) if i % 2 == 0 else 40 + i, 'date': '2026-12-21'})
+        for i in range(10)
+    ]
+    sbl_parsed = _parse_swebench_live('\n'.join(sbl_lines).encode('utf-8'))
+    check('swebench_live: parses list and int resolved counts with cohort-scoped harness', lambda: (
+        len(sbl_parsed['rows']) == 10 and sbl_parsed['rows'][0]['score'] == 40.0
+        and sbl_parsed['rows'][0]['harness'] == 'AgentX [lite]'
+        and sbl_parsed['rows'][9]['harness'] == 'AgentX [java]'
+        and sbl_parsed['rows'][0]['effort'] == 'xhigh'
+        and sbl_parsed['source_updated_at'] == '2026-12-21'))
 
 
 def _test_cache(check: Any, raises: Any, serve: Any, td: str) -> None:

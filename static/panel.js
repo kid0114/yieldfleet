@@ -17095,7 +17095,7 @@
   const calNewer = (a, b) => !a ? b || null : !b ? a : calMs(b.ts) >= calMs(a.ts) ? b : a;
   function calMergeStatus(prev, next) {
     const refs = {};
-    ["tbench", "epoch"].forEach(source => {
+    ["tbench", "epoch", "aa", "swebench_live"].forEach(source => {
       const ref = calNewer(prev?.external_refs?.[source], calObj(next?.external_refs?.[source]));
       if (ref) refs[source] = ref;
     });
@@ -17584,7 +17584,8 @@
     const badge = row.match_kind === "exact" ? [tr("Exact", "精确匹配"), " is-ok"]
       : row.match_kind === "alias" ? [tr("Alias", "别名匹配"), " is-ok"]
         : [tr("Suggested — confirm", "疑似匹配·请确认"), " is-warn"];
-    const meta = [calScore(row), row.effort, row.harness, row.date].filter(Boolean).join(" · ");
+    const effort = row.effort && row.effort !== "unknown" ? row.effort : "";
+    const meta = [calScore(row), effort, row.harness, row.date].filter(Boolean).join(" · ");
     return `<li><button type="button" class="cal-cand" data-cal-row="${esc(row.row_key)}" data-cal-key="row:${esc(row.row_key)}" aria-pressed="${chosen?.row_key === row.row_key}">
       <span class="cal-cand-head"><b>${esc(row.model_label)}</b><span class="cal-tag${badge[1]}">${esc(badge[0])}</span></span>
       <span class="cal-meta tabular">${esc(meta)}</span></button></li>`;

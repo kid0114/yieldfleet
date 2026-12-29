@@ -1971,7 +1971,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hint.add_argument("--json", action="store_true")
 
     p_refresh = sub.add_parser("refresh", help="Refresh external benchmark reference feeds (lazy fleet_bench_feeds)")
-    p_refresh.add_argument("--source", choices=("tbench", "epoch", "all"), default="all")
+    p_refresh.add_argument("--source", choices=("tbench", "epoch", "aa", "swebench_live", "all"), default="all")
     p_refresh.add_argument("--force", action="store_true")
     p_refresh.add_argument("--json", action="store_true")
 
