@@ -2,6 +2,14 @@
   "version": 1,
   "mode": "guided",
   "live_engine": "expected_cost",
+  "decision_policy": {
+    "policy_version": "1.0.0",
+    "quality_delta": {"L1": null, "L2": 0.08, "L3": 0.08, "L4": 0.05},
+    "burn_min": {"L1": 0.58, "L2": 0.68, "L3": 0.75, "L4": 0.80},
+    "bad_outcome_multiplier": {"L1": 1.0, "L2": 1.0, "L3": 1.5, "L4": 2.0},
+    "near_tie": {"relative_band": 0.05, "absolute_band_cap_usd": 0.03},
+    "trial_credit": 0.0
+  },
   "blind_spot_review": false,
   "deny_agents": [],
   "prefer_agents": [],
@@ -23,11 +31,11 @@
   },
   "specialty_policy": {"selection": "prefer_authority", "fallback": "general"},
   "auto_trial": {
-    "enabled": true,
+    "enabled": false,
     "roles": ["scout", "fast-task"],
     "max_n": 5,
-    "bonus_usd": 0.12,
-    "bonus_loss": 8.0,
+    "bonus_usd": 0.0,
+    "bonus_loss": 0.0,
     "exclude_agents": ["grok", "sol2", "codex"]
   },
   "role_overrides": {

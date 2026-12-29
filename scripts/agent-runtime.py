@@ -1230,6 +1230,7 @@ def cmd_run(
 
     degraded_skipped: List[str] = []
     recovery_probe = False
+    admission_decision = plan.get("decision") or {}
 
     def admission_health(aid, model):
         deg, hrs = is_auto_degraded(
@@ -1255,9 +1256,11 @@ def cmd_run(
             **({"complexity_tier": eval_tier} if eval_tier else {}),
         )
         r_obj = ev["roles"][role]
-        ranked = r_obj["ec"]["ranked"] if ev["live_engine"] == "expected_cost" else r_obj["loss"]["ranked"]
-        by_pid = {c["pair_id"]: c for c in r_obj["candidates"]}
-        return [by_pid[pid] for pid in ranked if by_pid.get(pid)]
+        nonlocal admission_decision
+        admission_decision = r_obj["decision"]
+        # Fresh locked-admission replanning consumes decide() verbatim. There is no
+        # runtime economic sort and no expected_loss fallback branch.
+        return list(admission_decision["ordered_candidates"])
 
     pinned_meta = _read_session_pin(args.session)
     chosen_agent = args.agent or (pinned_meta.get("agent_id") if pinned_meta else None) or plan.get("agent_id")
@@ -1525,6 +1528,9 @@ def cmd_run(
         "inspect_cmd": f"{_cli_name()} inspect {run_id}" if (rc == 0 and plan.get("inspection_required")) else None,
         "session_policy": sticky.get("policy") or "stateless",
         "module_key": sticky.get("module_key") or "",
+        "policy_version": plan.get("policy_version") or admission_decision.get("policy_version"),
+        "decision_snapshot_id": admission_decision.get("snapshot_id") or plan.get("snapshot_id"),
+        "planned_decision_snapshot_id": plan.get("snapshot_id"),
     }
     if rerouted_from:
         summary["admission_rerouted_from"] = rerouted_from
@@ -2438,6 +2444,25 @@ def run_self_tests() -> int:
                 launch_failed = True
             check("a delegate that never starts releases its reservation instead of settling usage",
                   launch_failed and [r["release_reason"] for r in bmod.load_reservations().values()] == ["not_dispatched"])
+
+            reset_store()
+            # R11: locked automatic admission consumes the same decide() snapshot as
+            # the read-only plan and full routing evaluation; no runtime re-sorting.
+            with patch('time.time', return_value=now):
+                expected_plan = rtmod.plan_for_role(bmod, rmod, 'project-coding', now=now)
+                expected_eval = rtmod.evaluate_routing(
+                    bmod, rmod, now=now, only_roles=['project-coding'])
+                expected_decision = expected_eval['roles']['project-coding']['decision']
+                with patch.object(rtmod, 'decide', wraps=rtmod.decide) as decide_spy:
+                    locked_decision = admitted_run()
+            locked_summary = json.loads(locked_decision[3])
+            check('R11: aw run locked admission matches plan/evaluate decide snapshot and ordered winner',
+                  locked_decision[0] == 0 and decide_spy.called
+                  and expected_plan['snapshot_id'] == expected_decision['snapshot_id']
+                  == locked_summary['decision_snapshot_id']
+                  == locked_summary['planned_decision_snapshot_id']
+                  and locked_summary['executor'] == expected_decision['ordered_candidates'][0]['pair_id']
+                  and locked_decision[1]['agent'] == expected_plan['agent_id'])
 
             reset_store()
             auto_first = admitted_run()
