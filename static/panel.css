@@ -7043,11 +7043,18 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
   .rt-delta-factors .rt-delta-net { grid-column: 1 / -1; flex-direction: row; justify-content: space-between; }
 }
 @media (max-width: 760px) {
-  .rt-pillars { grid-template-columns: repeat(3, minmax(0, 1fr)); grid-auto-rows: 1fr; gap: 7px; align-items: stretch; }
-  .rt-pillar { height: 100%; }
-  .rt-pillar-label { min-height: 2.6em; }
-  .rt-pillars .rt-pillar-chart { height: 30px; flex: 0 0 30px; }
-  .rt-pillar-bottom { min-height: 27px; }
+  .rt-pillars { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; align-items: end; }
+  .rt-pillar { padding: 7px 4px 6px; gap: 4px; border-radius: 7px; }
+  .rt-pillar-label { font-size: 10px; line-height: 1.25; text-align: center; white-space: normal; word-break: keep-all; overflow-wrap: break-word; }
+  .rt-pillars .rt-pillar-chart { height: 22px; flex: 0 0 auto; }
+  .rt-pillars .rt-pillar-code_l2 .rt-pillar-chart { height: 30px; }
+  .rt-pillars .rt-pillar-code_l3 .rt-pillar-chart { height: 38px; }
+  .rt-pillars .rt-pillar-review .rt-pillar-chart { height: 46px; }
+  .rt-pillars .rt-pillar-frontier_l4 .rt-pillar-chart { height: 54px; }
+  .rt-pillar-bottom { justify-content: center; min-height: 0; }
+  .rt-pillar-bottom > strong { font-size: 14px; line-height: 1.2; }
+  .rt-pillar-signal { justify-content: center; min-height: 16px; }
+  .rt-pillar-signal .rt-evidence.is-compact { width: 15px; height: 15px; font-size: 8.5px; }
 }
 @media (max-width: 640px) {
   #routingCard { background: transparent; border: 0; border-radius: 0; box-shadow: none; }
@@ -7069,16 +7076,22 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
   .rt-ladder-controls { gap: 8px; }
   .rt-ladder-controls .hm-seg { display: flex; flex: 1 1 100%; width: 100%; }
   .rt-ladder-controls .hm-seg > button { flex: 1 1 0; min-width: 0; font-size: 11px; }
-  .rt-comp-card { padding: 12px; }
+  .rt-comp-card { padding: 10px; }
   .rt-comp-head { flex-wrap: wrap; gap: 7px; }
   .rt-comp-rank { font-size: 12px; }
   .rt-comp-head .rt-agent-link { font-size: 13px; flex-basis: 100px; }
   .rt-comp-score { font-size: 25px; }
-  .rt-comp-badges { margin-bottom: 12px; }
+  .rt-comp-badges { margin-bottom: 10px; }
   .rt-wins { margin-inline-start: 0; flex: 1 1 100%; }
-  .rt-pillar { padding: 7px; }
-  .rt-pillar-label { font-size: 10px; }
-  .rt-pillar-bottom > strong { font-size: 18px; }
+  .rt-pillars { gap: 4px; }
+  .rt-pillar { padding: 5px 3px 5px; gap: 3px; }
+  .rt-pillar-label { font-size: 9.5px; }
+  .rt-pillar-bottom > strong { font-size: 13px; }
+  .rt-pillars .rt-pillar-chart { height: 20px; }
+  .rt-pillars .rt-pillar-code_l2 .rt-pillar-chart { height: 27px; }
+  .rt-pillars .rt-pillar-code_l3 .rt-pillar-chart { height: 34px; }
+  .rt-pillars .rt-pillar-review .rt-pillar-chart { height: 41px; }
+  .rt-pillars .rt-pillar-frontier_l4 .rt-pillar-chart { height: 48px; }
   .rt-spotlight-label { width: 100%; }
   .rt-spotlight-label select { flex: 1 1 120px; width: 0; min-width: 0; max-width: 100%; }
   .rt-ladder-detail { padding: 10px; }
