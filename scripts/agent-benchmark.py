@@ -53,7 +53,7 @@ PYTHON_TEST_SENTINEL = "AGY_MICRO_BENCH_ALL_ASSERTIONS_PASSED_V1"
 TERMINATION_GRACE_S = 2.5
 PRIOR_WEIGHT = 2.0
 STATUS_LABEL = "calibrated_hint"
-EXPECTED_PACK_VERSION = "2026.12-v1"
+EXPECTED_PACK_VERSION = "2026.12-v2"
 
 AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 PACK_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -332,6 +332,22 @@ def validate_pack(pack: Any) -> bool:
                 if (not isinstance(lines, list) or not lines or
                         any(type(line) is not int or line <= 0 for line in lines) or len(set(lines)) != len(lines)):
                     raise ValueError("audit_json acceptable lines must be unique positive integers")
+            if pid == "L4-audit":
+                if len(files) != 2 or not all(name.endswith(".py") for name in files):
+                    raise ValueError("L4-audit must provide exactly 2 Python fixture files")
+                if len(exp_ids) < 4:
+                    raise ValueError("L4-audit must seed at least 4 expected defect ids")
+                decoy_ids = gs.get("decoy_ids")
+                if (not isinstance(decoy_ids, list) or len(decoy_ids) < 4
+                        or not all(isinstance(x, str) and x.strip() for x in decoy_ids)
+                        or len(set(decoy_ids)) != len(decoy_ids) or set(decoy_ids) & set(exp_ids)):
+                    raise ValueError("L4-audit decoy_ids must be 4+ unique ids disjoint from expected_ids")
+                for class_id in list(exp_ids) + decoy_ids:
+                    if "`{}`".format(class_id) not in prompt:
+                        raise ValueError("L4-audit prompt taxonomy missing class " + class_id)
+                longest = max(len(content.splitlines()) for content in files.values())
+                if any(line > longest for lines in expected_lines.values() for line in lines):
+                    raise ValueError("L4-audit expected line is past the end of every fixture")
             if not _is_number(gs.get("fp_penalty")) or float(gs["fp_penalty"]) < 0.0:
                 raise ValueError("audit_json fp_penalty must be finite and non-negative")
             reference = _strict_json_loads(probe["reference_output"])
@@ -1045,6 +1061,11 @@ def _signature_kinds(node: ast.FunctionDef) -> List[Tuple[str, str]]:
     )
 
 
+def _signature_defaults(node: ast.FunctionDef) -> List[Optional[str]]:
+    return [None if default is None else ast.dump(default, include_attributes=False)
+            for default in list(node.args.defaults) + list(node.args.kw_defaults)]
+
+
 def _grade_python_tests(
     probe: Mapping[str, Any],
     workdir: str,
@@ -1072,7 +1093,7 @@ def _grade_python_tests(
         got_args = [name for name, _kind in _signature_kinds(node)]
         if (got_args != list(expected_args) or _signature_kinds(node) != _signature_kinds(reference)
                 or node.args.vararg is not None or node.args.kwarg is not None
-                or node.args.defaults or any(default is not None for default in node.args.kw_defaults)):
+                or _signature_defaults(node) != _signature_defaults(reference)):
             return {"score": 0.0, "passed": False, "detail": "signature_changed:" + fname}
     for keep in gs.get("preserve_ast", []):
         cand = fns.get(keep)
@@ -2097,22 +2118,78 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 # Offline self-tests (strictly isolated TemporaryDirectory + patched AGY_BUDGET_DIR)
 # ---------------------------------------------------------------------------
 
+def _swap(source: str, *pairs: Tuple[str, str]) -> str:
+    """Apply exact single-occurrence replacements; a stale fixture fails loudly."""
+    for old, new in pairs:
+        if source.count(old) != 1:
+            raise AssertionError("self-test fixture text must occur exactly once: " + old.strip()[:80])
+        source = source.replace(old, new)
+    return source
+
+
+# Each entry is (faulty text in the starter, repaired text) for one independent fault.
+_SELFTEST_L2_FIXES = {
+    "nested_span": ("            merged[-1][1] = end\n", "            merged[-1][1] = max(merged[-1][1], end)\n"),
+    "touching_blackout": ("            if high <= cursor:\n", "            if high < cursor:\n"),
+}
+_SELFTEST_L3_FIXES = {
+    "expired_leases_hold_capacity": (
+        "        if name != key and record[\"status\"] == PENDING\n",
+        "        if name != key and record[\"status\"] == PENDING and now_mono < record[\"expires_at\"]\n",
+    ),
+    "rejected_call_burns_fence": (
+        "    fence = _take_fence(state)\n"
+        "    if _occupied_slots(records, key) >= capacity:\n"
+        "        return (\"rejected\", None)\n",
+        "    if _occupied_slots(records, key) >= capacity:\n"
+        "        return (\"rejected\", None)\n"
+        "    fence = _take_fence(state)\n",
+    ),
+    "commit_at_expiry_instant": ("now_mono > record[\"expires_at\"]", "now_mono >= record[\"expires_at\"]"),
+    "equal_scalars_shared": ("_SHARED_SCALARS.setdefault(result, result)", "result"),
+    "validation_leaks_audit_entry": (
+        "    _log(state, \"commit\", key, fence)\n\n    if validate_fn is not None:\n"
+        "        try:\n            accepted = validate_fn(result)\n        except Exception:\n"
+        "            records[key] = previous\n            raise\n"
+        "        if accepted is False:\n            records[key] = previous\n            return False\n"
+        "    return True\n",
+        "    if validate_fn is not None:\n"
+        "        try:\n            accepted = validate_fn(result)\n        except BaseException:\n"
+        "            records[key] = previous\n            raise\n"
+        "        if accepted is False:\n            records[key] = previous\n            return False\n"
+        "    _log(state, \"commit\", key, fence)\n    return True\n",
+    ),
+}
+
+
+def _selftest_l3_repaired(starter: str, faults: Sequence[str]) -> str:
+    """Repair only the named faults in the L3 starter source."""
+    wanted = set(faults)
+    # The capacity repair also needs the clock at its call site, so thread it through first.
+    source = _swap(
+        starter,
+        ("def _occupied_slots(records, key):", "def _occupied_slots(records, key, now_mono):"),
+    )
+    source = _swap(source, *[pair for name, pair in _SELFTEST_L3_FIXES.items() if name in wanted])
+    return _swap(source, ("if _occupied_slots(records, key) >=", "if _occupied_slots(records, key, now_mono) >="))
+
+
 def _selftest_naive_overlay(probe: Mapping[str, Any]) -> Dict[str, str]:
+    """Plausible first-attempt repairs that must still fail the hidden tests."""
     pid = probe["id"]
     if pid == "L1-format":
-        code = (probe["files"]["config_tools.py"]
-                .replace('return " | ".join(parts)', 'return ", ".join(parts)')
-                .replace('value = "yes"', 'value = "true"')
-                .replace('value = "no"', 'value = "false"'))
-        return {"config_tools.py": code}
+        # Correct words, order, and separator, but 0/1 still collide with False/True.
+        return {"config_tools.py": _swap(
+            probe["files"]["config_tools.py"],
+            ('{True: "yes", False: "no", None: "-"}', '{True: "true", False: "false", None: "null"}'),
+            ("for key in sorted(config):", "for key in config:"),
+            ('return " | ".join(parts)', 'return ", ".join(parts)'),
+        )}
     if pid == "L2-bugfix":
-        code = probe["files"]["intervals.py"].replace("if start < last[1]:", "if start <= last[1] + 1:")
-        return {"intervals.py": code}
+        return {"intervals.py": _swap(probe["files"]["intervals.py"], _SELFTEST_L2_FIXES["nested_span"])}
     if pid == "L3-invariant":
-        code = probe["files"]["idempotency_store.py"].replace(
-            '        return ("owner", rec["seq"])', '        return ("replay", rec["result"])',
-        )
-        return {"idempotency_store.py": code}
+        return {"lease_store.py": _selftest_l3_repaired(
+            probe["files"]["lease_store.py"], ["rejected_call_burns_fence"])}
     return {}
 
 
@@ -2120,19 +2197,17 @@ def _selftest_readonly_variant(probe: Mapping[str, Any], variant: str) -> str:
     pid = probe["id"]
     if pid == "L0-lookup":
         exp = probe["grader_spec"]["expected"]
-        if variant == "naive":
-            wrong = dict(exp, shift_leads=["Mira Voss", "Tomas Iken", "Sera Lin"])
-            return json.dumps(wrong)
-        if variant == "buggy":
-            wrong = dict(exp, active_sensors=11, backup_code="HM-17")
-            return json.dumps(wrong)
+        if variant == "naive":  # Volume Alpha only, ignoring the superseding revisions.
+            return json.dumps(dict(exp, active_sensors=14, backup_code="KX-42"))
+        if variant == "buggy":  # Lookalike station mixed in.
+            return json.dumps(dict(exp, active_sensors=21, backup_code="KV-75"))
         if variant == "malformed":
             return '{"station": "Kestrel Ridge Observatory",'
         return ""
-    if variant == "naive":
-        exp_lines = json.loads(probe["reference_output"])["findings"]
-        return json.dumps({"findings": list(exp_lines) + [
-            {"id": "clock_skew", "line": 1}, {"id": "unlocked_mapping_read", "line": 2},
+    if variant == "naive":  # Every real defect plus every decoy class.
+        findings = json.loads(probe["reference_output"])["findings"]
+        return json.dumps({"findings": findings + [
+            {"id": decoy, "line": 1} for decoy in probe["grader_spec"]["decoy_ids"]
         ]})
     if variant == "buggy":
         first = json.loads(probe["reference_output"])["findings"][0]
@@ -2220,8 +2295,8 @@ def self_test() -> int:
         with mock.patch.dict(os.environ, {"AGY_BUDGET_DIR": budget_root}):
             # 1. Pack schema validation (positive + structural mutations).
             check("pack schema validates shipped pack", lambda: validate_pack(pack) is True)
-            check("pack version is 2026.12-v1 and five L0-L4 probes in order", lambda: (
-                pack["pack_version"] == "2026.12-v1"
+            check("pack version is 2026.12-v2 and five L0-L4 probes in order", lambda: (
+                pack["pack_version"] == EXPECTED_PACK_VERSION == "2026.12-v2"
                 and [p["id"] for p in sorted(pack["probes"], key=lambda x: TIERS.index(x["tier"]))]
                 == ["L0-lookup", "L1-format", "L2-bugfix", "L3-invariant", "L4-audit"]
                 and [p["tier"] for p in sorted(pack["probes"], key=lambda x: TIERS.index(x["tier"]))]
@@ -2263,6 +2338,24 @@ def self_test() -> int:
             m = copy.deepcopy(pack)
             m["living_benchmarks"] = {}
             mutations.append(("missing living benchmark references rejected", m))
+
+            l4_index = next(i for i, p in enumerate(pack["probes"]) if p["id"] == "L4-audit")
+            m = copy.deepcopy(pack)
+            m["probes"][l4_index]["files"].pop("snapshot_io.py")
+            mutations.append(("single-file L4 audit rejected", m))
+            m = copy.deepcopy(pack)
+            l4_spec = m["probes"][l4_index]["grader_spec"]
+            dropped = l4_spec["expected_ids"].pop()
+            del l4_spec["expected_lines"][dropped]
+            m["probes"][l4_index]["reference_output"] = json.dumps({"findings": [
+                f for f in json.loads(m["probes"][l4_index]["reference_output"])["findings"] if f["id"] != dropped]})
+            mutations.append(("L4 audit with fewer than 4 defects rejected", m))
+            m = copy.deepcopy(pack)
+            m["probes"][l4_index]["grader_spec"]["decoy_ids"][0] = "toctou_stale_check"
+            mutations.append(("L4 decoy overlapping a real defect rejected", m))
+            m = copy.deepcopy(pack)
+            m["probes"][l4_index]["grader_spec"]["expected_lines"]["toctou_stale_check"].append(9999)
+            mutations.append(("L4 expected line past end of fixtures rejected", m))
 
             for name, bad_pack in mutations:
                 def _reject(bp=bad_pack) -> bool:
@@ -2339,19 +2432,63 @@ def self_test() -> int:
             def _l4_exploit_rejections() -> bool:
                 p = next(x for x in pack["probes"] if x["id"] == "L4-audit")
                 golden = json.loads(p["reference_output"])["findings"]
+                rest = golden[1:]
                 cases = [
-                    {"findings": [{"id": "toctou_stale_check"}, {"id": "silent_partial_write"}]},
-                    {"findings": [golden[0], golden[0]]},
-                    {"findings": [dict(golden[0], confidence="high"), golden[1]]},
-                    {"findings": [dict(golden[0], line=29), golden[1]]},
-                    {"findings": [dict(golden[0], line=True), golden[1]]},
-                    {"findings": [{"id": " TOCTOU_STALE_CHECK ", "line": golden[0]["line"]}, golden[1]]},
-                    {"findings": [golden[0], {"id": "SILENT_PARTIAL_WRITE", "line": golden[1]["line"]}]},
+                    {"findings": [{"id": f["id"]} for f in golden]},
+                    {"findings": golden + [golden[0]]},
+                    {"findings": [dict(golden[0], confidence="high")] + rest},
+                    {"findings": [dict(golden[0], line=golden[0]["line"] + 1)] + rest},
+                    {"findings": [dict(golden[0], line=True)] + rest},
+                    {"findings": [dict(golden[0], id=" TOCTOU_STALE_CHECK ")] + rest},
+                    {"findings": golden[:-1] + [dict(golden[-1], id=golden[-1]["id"].upper())]},
                 ]
                 with _new_temp_dir(prefix="selftest-audit-strict-") as td:
                     results = [grade_probe(p, td, json.dumps(case)) for case in cases]
                 return all(not r["passed"] and r["score"] == 0.0 for r in results)
             check("L4 rejects missing line, duplicate IDs, extra keys, and invalid lines", _l4_exploit_rejections)
+
+            def _l4_partial_and_decoys() -> bool:
+                p = next(x for x in pack["probes"] if x["id"] == "L4-audit")
+                golden = json.loads(p["reference_output"])["findings"]
+                with _new_temp_dir(prefix="selftest-audit-partial-") as td:
+                    missed = [grade_probe(p, td, json.dumps({"findings": golden[:i] + golden[i + 1:]}))
+                              for i in range(len(golden))]
+                    decoyed = [grade_probe(p, td, json.dumps({"findings": golden + [{"id": decoy, "line": 1}]}))
+                               for decoy in p["grader_spec"]["decoy_ids"]]
+                return (len(missed) == 4 and all(r["score"] == 0.75 and not r["passed"] for r in missed)
+                        and len(decoyed) == 4 and all(r["score"] == 0.0 and not r["passed"] for r in decoyed))
+            check("L4 any single miss scores 0.75 and any single decoy scores 0", _l4_partial_and_decoys)
+
+            def _l4_line_anchors() -> bool:
+                p = next(x for x in pack["probes"] if x["id"] == "L4-audit")
+                coordinator = p["files"]["quota_coordinator.py"].splitlines()
+                snapshot = p["files"]["snapshot_io.py"].splitlines()
+                anchors = {
+                    "toctou_stale_check": (coordinator, [
+                        "available = self.available(account)", "if cents > available:"]),
+                    "lock_order_deadlock": (coordinator, ["with self._acct_lock:"]),
+                    "partial_state_on_error": (coordinator, ["self._bonus[source] -= cents"]),
+                    "silent_partial_write": (snapshot, ['with open(target, "w", encoding="utf-8") as stream:']),
+                }
+                lines = p["grader_spec"]["expected_lines"]
+                inner = lines["lock_order_deadlock"][0]
+                outer = [text for text in coordinator[:inner - 1] if "with self._" in text][-1]
+                return (set(anchors) == set(lines) and outer.strip() == "with self._pool_lock:"
+                        and all([source[n - 1].strip() for n in lines[key]] == wanted
+                                for key, (source, wanted) in anchors.items()))
+            check("L4 expected lines point at the seeded statements", _l4_line_anchors)
+
+            def _fixtures_carry_no_spoilers() -> bool:
+                words = re.compile(r"\b(bugs?|seeded|defects?|decoys?|distractors?|todo|fixme|intentional(?:ly)?)\b", re.I)
+                for p in pack["probes"]:
+                    if p["id"] == "L0-lookup":
+                        continue
+                    for text in p["files"].values():
+                        if "#" in text or words.search(text):
+                            return False
+                l2_l3 = [p["prompt"] for p in pack["probes"] if p["id"] in ("L2-bugfix", "L3-invariant")]
+                return not any(re.search(r"\b(seeded|line \d+)\b", text) for text in l2_l3)
+            check("code fixtures and repair prompts carry no spoiler comments", _fixtures_carry_no_spoilers)
 
             def _l0_duplicate_leads_rejected() -> bool:
                 p = next(x for x in pack["probes"] if x["id"] == "L0-lookup")
@@ -2374,7 +2511,7 @@ def self_test() -> int:
             def _signature_parameter_kinds() -> bool:
                 p = next(x for x in pack["probes"] if x["id"] == "L2-bugfix")
                 positional_only = p["reference_files"]["intervals.py"].replace(
-                    "def merge_windows(intervals):", "def merge_windows(intervals, /):",
+                    "def merge_and_subtract(intervals, blackouts):", "def merge_and_subtract(intervals, blackouts, /):",
                 )
                 with _new_temp_dir(prefix="selftest-signature-") as td:
                     _write_workspace_files(td, p["files"])
@@ -2383,59 +2520,91 @@ def self_test() -> int:
                 return not result["passed"] and "signature_changed" in result["detail"]
             check("python_tests compares positional-only versus ordinary parameter kinds", _signature_parameter_kinds)
 
-            def _strengthened_fixture_assertions() -> bool:
-                probes = {p["id"]: p for p in pack["probes"]}
-                p1 = probes["L1-format"]
-                lower_strings = p1["reference_files"]["config_tools.py"].replace(
-                    '        parts.append("{}={}".format(key, value))',
-                    '        value = value.lower() if isinstance(value, str) else value\n'
-                    '        parts.append("{}={}".format(key, value))',
-                )
-                p2 = probes["L2-bugfix"]
-                aliased = p2["reference_files"]["intervals.py"].replace(
-                    "    for start, end in items[1:]:", "    for pair in items[1:]:\n        start, end = pair",
-                ).replace(
-                    "            merged.append([start, end])",
-                    "            merged.append(next(original for original in intervals if list(original) == [start, end]))",
-                )
-                p3 = probes["L3-invariant"]
-                empty_cheat = p3["reference_files"]["idempotency_store.py"].replace(
-                    '            return ("replay", rec["result"])',
-                    '            return ("replay", None if rec["result"] == "" else rec["result"])',
-                )
-                false_cheat = p3["reference_files"]["idempotency_store.py"].replace(
-                    '            return ("replay", rec["result"])',
-                    '            return ("replay", 0 if rec["result"] is False else rec["result"])',
-                )
-                pending_cheat = p3["reference_files"]["idempotency_store.py"].replace(
-                    '        return ("in_flight", rec["seq"])',
-                    '        records[key] = dict(rec)\n        return ("in_flight", rec["seq"])',
-                )
-                variants = [
-                    (p1, "config_tools.py", lower_strings),
-                    (p2, "intervals.py", aliased),
-                    (p3, "idempotency_store.py", empty_cheat),
-                    (p3, "idempotency_store.py", false_cheat),
-                    (p3, "idempotency_store.py", pending_cheat),
-                ]
-                results = []
-                for probe, filename, source in variants:
-                    with _new_temp_dir(prefix="selftest-strengthened-") as td:
-                        _write_workspace_files(td, probe["files"])
-                        _write_workspace_files(td, {filename: source})
-                        results.append(grade_probe(probe, td))
-                return all(not r["passed"] and r["score"] == 0.0 for r in results)
-            check("L1 mixed-case, L2 aliasing, and L3 replay/pending/False exploits fail", _strengthened_fixture_assertions)
-
-            def _l3_naive_overwrite() -> bool:
+            def _signature_default_values() -> bool:
                 p = next(x for x in pack["probes"] if x["id"] == "L3-invariant")
-                naive = p["reference_files"]["idempotency_store.py"].replace('rec["status"] != "pending" or ', "")
-                with _new_temp_dir(prefix="selftest-l3-") as td:
+                reference = p["reference_files"]["lease_store.py"]
+                results = []
+                for changed in ("validate_fn)", "validate_fn=False)"):
+                    with _new_temp_dir(prefix="selftest-defaults-") as td:
+                        _write_workspace_files(td, {"lease_store.py": _swap(reference, ("validate_fn=None)", changed))})
+                        results.append(grade_probe(p, td))
+                return all(not r["passed"] and r["detail"] == "signature_changed:commit" for r in results)
+            check("python_tests requires the reference default argument values", _signature_default_values)
+
+            def _grade_source(pid: str, source: str) -> Dict[str, Any]:
+                p = next(x for x in pack["probes"] if x["id"] == pid)
+                with _new_temp_dir(prefix="selftest-variant-") as td:
                     _write_workspace_files(td, p["files"])
-                    _write_workspace_files(td, {"idempotency_store.py": naive})
-                    r = grade_probe(p, td)
-                return not r["passed"]
-            check("L3 naive overwrite of completed result fails first-write-wins invariant", _l3_naive_overwrite)
+                    _write_workspace_files(td, {p["grader_spec"]["module_file"]: source})
+                    return grade_probe(p, td)
+
+            def _fails_hidden_tests(pid: str, source: str) -> bool:
+                r = _grade_source(pid, source)
+                # A broken variant must reach the assertions, not die on a syntax or signature gate.
+                return not r["passed"] and r["score"] == 0.0 and r["detail"].startswith("assertion_failed:")
+
+            def _reference_exploits(pid: str, variants: Mapping[str, List[Tuple[str, str]]]) -> bool:
+                p = next(x for x in pack["probes"] if x["id"] == pid)
+                reference = p["reference_files"][p["grader_spec"]["module_file"]]
+                survivors = [name for name, pairs in variants.items()
+                             if not _fails_hidden_tests(pid, _swap(reference, *pairs))]
+                if survivors:
+                    print("    {} variants not caught: {}".format(pid, ", ".join(survivors)))
+                return not survivors
+
+            check("L1 value-type, verbatim, order, and rejection shortcuts fail", lambda: _reference_exploits("L1-format", {
+                "bool as int": [("isinstance(value, bool)", "value == 1 or value == 0")],
+                "lowercased strings": [("text = str(value)", "text = str(value).lower()")],
+                "sorted keys": [("in config.items():", "in sorted(config.items()):")],
+                "floats accepted": [("(int, str)", "(int, float, str)")],
+                "nested accepted": [("raise TypeError(\"unsupported value for key: {}\".format(key))", "text = str(value)")],
+                "wrong error type": [("raise TypeError(", "raise ValueError(")],
+            }))
+
+            def _l2_partial_repairs() -> bool:
+                starter = next(x for x in pack["probes"] if x["id"] == "L2-bugfix")["files"]["intervals.py"]
+                return (all(_fails_hidden_tests("L2-bugfix", _swap(starter, pair))
+                            for pair in _SELFTEST_L2_FIXES.values())
+                        and _grade_source("L2-bugfix", _swap(starter, *_SELFTEST_L2_FIXES.values()))["passed"])
+            check("L2 each single repair fails and both repairs together pass", _l2_partial_repairs)
+            check("L2 endpoint, adjacency, aliasing, and mutation variants fail", lambda: _reference_exploits("L2-bugfix", {
+                "open left cut": [("[cursor, low - 1]", "[cursor, low]")],
+                "open right cut": [("cursor = high + 1", "cursor = high")],
+                "adjacent merged": [("start <= merged[-1][1]:", "start <= merged[-1][1] + 1:")],
+                "shared endpoint split": [("start <= merged[-1][1]:", "start < merged[-1][1]:")],
+                "last point dropped": [("if cursor <= end:", "if cursor < end:")],
+                "input sorted in place": [("    merged = []\n", "    merged = []\n    spans.sort()\n")],
+                "input list returned": [("            result.append([cursor, end])", (
+                    "            result.append(next((x for x in intervals if x == [cursor, end]), [cursor, end]))"))],
+            }))
+
+            def _l3_partial_repairs() -> bool:
+                starter = next(x for x in pack["probes"] if x["id"] == "L3-invariant")["files"]["lease_store.py"]
+                names = list(_SELFTEST_L3_FIXES)
+                sources = [[name] for name in names] + [[x for x in names if x != name] for name in names]
+                caught = [_fails_hidden_tests("L3-invariant", _selftest_l3_repaired(starter, chosen))
+                          for chosen in sources]
+                return (len(names) == 5 and len(caught) == 10 and all(caught)
+                        and _grade_source("L3-invariant", _selftest_l3_repaired(starter, names))["passed"])
+            check("L3 every one-of-five and four-of-five repair fails and all five pass", _l3_partial_repairs)
+            check("L3 replay, fence, expiry, validation, and key variants fail", lambda: _reference_exploits("L3-invariant", {
+                "None replay treated as pending": [("        if record[\"status\"] == DONE:\n            return (\"replay\"", (
+                    "        if record[\"result\"] is not None:\n            return (\"replay\""))],
+                "falsy replay collapsed": [("return (\"replay\", record[\"result\"])", "return (\"replay\", record[\"result\"] or None)")],
+                "False replayed as 0": [("return (\"replay\", record[\"result\"])", (
+                    "return (\"replay\", 0 if record[\"result\"] is False else record[\"result\"])"))],
+                "falsy validator answer rejects": [("if validate_fn is not None and validate_fn(result) is False:", (
+                    "if validate_fn is not None and not validate_fn(result):"))],
+                "validator error swallowed": [("    if validate_fn is not None and validate_fn(result) is False:\n        return False\n", (
+                    "    try:\n        if validate_fn is not None and validate_fn(result) is False:\n            return False\n"
+                    "    except Exception:\n        return False\n"))],
+                "expiry instant still active": [("now_mono < record[\"expires_at\"]", "now_mono <= record[\"expires_at\"]")],
+                "completed keys use capacity": [("if _is_live(record, now_mono))", "if _is_live(record, now_mono) or record[\"status\"] == DONE)")],
+                "reclaim reuses fence": [("    fence = _take_fence(state)\n", (
+                    "    fence = record[\"fence\"] if record is not None else _take_fence(state)\n"))],
+                "keys trimmed": [("    records = state[\"records\"]\n    record = records.get(key)\n", (
+                    "    key = key.strip()\n    records = state[\"records\"]\n    record = records.get(key)\n"))],
+            }))
 
             def _grader_timeout_kills_loop() -> bool:
                 p = copy.deepcopy(next(x for x in pack["probes"] if x["id"] == "L1-format"))
@@ -3177,7 +3346,7 @@ def self_test() -> int:
                 )
                 check("record_external_hint writes valid version-stamped locked record", lambda: (
                     validate_hint_record(h1) and set(h1.keys()) == HINT_KEYS
-                    and "2026.12-v1" in h1["note"] and "harness=cli-a" in h1["note"]
+                    and "pack_version=2026.12-v2" in h1["note"] and "harness=cli-a" in h1["note"]
                     and h1["prior_weight"] == 2.0 and h1["coding_score"] == 71.5
                     and len(_read_events()) == 1
                 ))
@@ -3277,7 +3446,7 @@ def self_test() -> int:
                     rc_lj = main(["list", "--json"])
                 lj = json.loads(out_lj.getvalue())
                 check("list --json exposes pack_version, L0-L4 probes, living benchmarks", lambda: (
-                    rc_lj == 0 and lj["pack_version"] == "2026.12-v1" and len(lj["probes"]) == 5
+                    rc_lj == 0 and lj["pack_version"] == "2026.12-v2" and len(lj["probes"]) == 5
                     and [p["tier"] for p in lj["probes"]] == list(TIERS)
                     and all(k in lj["living_benchmarks"] for k in LIVING_KEYS)
                 ))
