@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 HELP = """Usage: yf <command> [arguments]
   run        Route and execute a task (--role ROLE -- "prompt")
   plan       Preview routing (--role ROLE [--json])
-  budget     Show quota status, or budget pick|set|record
+  budget     Show quota status, or budget pick|set|record|wake (--no-5h-window | --has-5h-window)
   panel      Open the dashboard, or panel ensure|serve|pair|revoke|stop
   discover   Discover installed agent CLIs
   benchmark  Local capability micro-benchmarks (alias: bench; list|status|run|compare|refresh|record-hint|record-ref|frontier-list|frontier-status|frontier)

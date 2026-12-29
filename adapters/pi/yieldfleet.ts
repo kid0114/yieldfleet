@@ -11,7 +11,7 @@ interface RunResult {
 }
 
 /** Read-only extra tokens accepted after `/yf budget`; anything else (set, record, ...) is rejected. */
-const BUDGET_RO_FLAGS = new Set(["--brief", "--json", "--refresh", "--no-refresh", "status"]);
+const BUDGET_RO_FLAGS = new Set(["--brief", "--json", "--refresh", "--cached", "--markdown", "status"]);
 
 /** Read-only subcommands accepted after `/yf benchmark` / `/yf bench`. */
 const BENCH_RO_SUBS = new Set(["list", "status", "compare", "frontier-list", "frontier-status"]);
