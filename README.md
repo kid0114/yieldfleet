@@ -1,12 +1,12 @@
 <div align="center">
 
-# YieldFleet
+# YieldFleet — Plugin-Level Dynamic Economic Multi-Agent Router
 
-**Dynamic multi-agent router for flat-rate coding subscriptions.**
+**Drop-in plugin for flat-rate coding subscriptions — zero client fork, zero API proxy**
 
-Route Claude Code, OpenAI Codex CLI, Kimi, OMP, Muse, Pi, and Google Antigravity around rolling 5-hour and weekly/biweekly/monthly subscription limits — with online outcome tracking, warm KV-cache sticky sessions, cross-family code review, `L0–L4` capability-boundary probing, and a live desktop/mobile WebUI. Pure Python 3.9+ standard library, zero external dependencies, zero API proxy.
+A **plugin-level** coding agent orchestrator and **dynamic economic** router for Claude Code, OpenAI Codex CLI, Kimi, OMP, Muse, Pi, and Google Antigravity. Instead of static model tables or metered proxy servers, it plugs directly into the official CLIs you already use — dynamically balancing rolling 5-hour and weekly/biweekly/monthly quota limits, live Bayesian quality (`p_rank`), warm KV-cache sticky sessions, cross-family code review, `L0–L4` capability-boundary probing, and a desktop/mobile WebUI. Pure Python 3.9+ standard library, zero external dependencies.
 
-<sub>macOS · Linux · Windows 11 &nbsp;|&nbsp; Zero External Deps &nbsp;|&nbsp; Antigravity Plugin · Pi Package · Standalone CLI &nbsp;|&nbsp; Live WebUI</sub>
+<sub>Plugin-Level &amp; Non-Invasive &nbsp;|&nbsp; Dynamic Economic Routing &nbsp;|&nbsp; Antigravity Plugin · Pi Package · Standalone CLI &nbsp;|&nbsp; macOS · Linux · Windows 11</sub>
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="MIT License" /></a>
@@ -53,10 +53,15 @@ yf budget --brief
 
 `run` selects and executes; `plan` previews the exact same decision policy without spawning a worker. Explicit pins such as `yf sol -- "Implement feature X."` are overrides: they keep the requested agent or return an admission error — never silently substitute another model.
 
-## Why "YieldFleet"?
+## What "Plugin-Level Dynamic Economics" Means
 
-- **Yield management, not financial yield:** Unused subscription quota expires at reset with zero carryover. YieldFleet turns perishable flat-rate capacity into completed engineering work before reset rather than optimizing per-token API bills.
-- **Fleet coordination without static tables:** Track which models and `orchestrator → executor → reviewer` workflows actually finish cleanly on your workload across multiple CLIs, keeping top-tier subscriptions reserved for high-leverage work.
+- **Plugin-level (non-invasive drop-in):** Not an Electron desktop app, not an IDE fork, and not an HTTP proxy. YieldFleet installs directly as a lightweight **plugin** inside Google Antigravity (`agy-fleet`), a native Pi Package (`yieldfleet`), or a standalone CLI (`yf` / `aw`) invoking the official CLIs already authenticated on your machine — zero runtime bloat, zero traffic forwarding.
+- **What "Dynamic" means (four live axes, zero static tables):**
+  1. **Dynamic capability (`p_rank`):** Starts from calibrated priors and updates online via Bayesian posteriors from real outcomes (`clean` / `rework` / `takeover` / `fail`), latency, and timeout rates — stronger arms earn more work; degrading ones step back automatically.
+  2. **Dynamic economics (rolling window `λ`):** Each pool's effective cost continuously adjusts with live headroom — tightening as 5h burst drops (`50% → 20%`) and relaxing as expiring weekly/biweekly/monthly surplus nears reset (`h_equiv`), rather than chasing static per-token API list prices.
+  3. **Dynamic latency & timeout calibration:** Estimated duration and wait-time cost update from observed completion times, while workload-level calibration (`g_role ∈ [1.0, 2.5]`) raises expected latency automatically when real tasks consistently run longer than prior estimates; at runtime, `--dynamic-timeout` extends while steps progress and cuts silent stalls early.
+  4. **Dynamic workflow combos:** Cross-family review and `orchestrator → executor → reviewer` combinations adapt online from your actual ledger instead of hard-coding one model pair forever.
+- **Why "YieldFleet" (yield management, not DeFi):** Unused subscription quota expires at reset with zero carryover. *Yield* means airline/hotel-style perishable-capacity management — turning paid subscription time windows into finished engineering work before reset — and *Fleet* is the mix of local coding-agent CLIs coordinated together.
 
 ## Highlights
 

@@ -1,12 +1,12 @@
 <div align="center">
 
-# YieldFleet
+# YieldFleet：插件级动态经济性多 Agent 编排路由
 
-**面向包月编程订阅的动态多 Agent 路由器。**
+**插件级轻量接入，无需魔改客户端、无需代理中转**
 
-围绕滚动 5 小时及周 / 双周 / 月订阅限额，统一调度 Claude Code、OpenAI Codex CLI、Kimi、OMP、Muse、Pi 与 Google Antigravity——内置在线结果反馈、热 KV-Cache 粘性会话、跨模型家族审查、`L0–L4` 能力边界微基准与电脑 / 手机双端实时 WebUI。纯 Python 3.9+ 标准库，零外部依赖，零 API 代理。
+专为包月编程订阅打造的**插件级**多 Agent 编排与**动态经济性**路由工具，直接挂载到本机已安装的 Claude Code、OpenAI Codex CLI、Kimi、OMP、Muse、Pi 与 Google Antigravity 上运行。不维护静态模型分配表、不经 HTTP 代理转发——围绕滚动 5 小时与周 / 双周 / 月额度动态计算各池真实边际成本，结合在线贝叶斯质量反馈（`p_rank`）、热 KV-Cache 粘性会话、跨模型家族审查、`L0–L4` 能力边界微基准与电脑 / 手机双端实时 WebUI。纯 Python 3.9+ 标准库，零外部依赖。
 
-<sub>macOS · Linux · Windows 11 &nbsp;|&nbsp; 零外部依赖 &nbsp;|&nbsp; Antigravity 插件 · Pi Package · 独立 CLI &nbsp;|&nbsp; 实时 WebUI</sub>
+<sub>插件级零入侵 &nbsp;|&nbsp; 动态经济性调度 &nbsp;|&nbsp; Antigravity 插件 · Pi Package · 独立 CLI &nbsp;|&nbsp; macOS · Linux · Windows 11</sub>
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="MIT License" /></a>
@@ -53,10 +53,15 @@ yf budget --brief
 
 `run` 自动选择并执行；`plan` 预览同一决策策略而不启动 Worker。显式指定如 `yf sol -- "Implement feature X."` 属于覆盖选项：保持指定 Agent 或返回准入错误，绝不悄悄替换模型。
 
-## 为什么叫 YieldFleet？
+## 什么是「插件级 · 动态经济性」？
 
-- **Yield 是收益管理，不是金融理财：** 未用完的订阅配额在重置时直接归零、无法结转。YieldFleet 将易逝的包月容量转化为重置前实际完成的工程产出，而非优化按 Token 计费的 API 账单。
-- **Fleet 免静态分配表协同：** 跨多个 CLI 在线记录各类模型与「主编排 → 执行器 → 审查器」组合在你真实工作负载上的表现，把高阶订阅留给边际收益最高的任务。
+- **插件级（零入侵挂载）：** 不是 Electron 桌面壳、不是魔改 IDE 分支、也不是 API 代理中转。YieldFleet 直接作为轻量**插件**装进 Google Antigravity（`agy-fleet`）、原生 Pi Package（`yieldfleet`）或独立 CLI（`yf` / `aw`），零外部依赖地调用你本机已登录的官方 CLI——装上即用，卸下不留痕迹。
+- **什么叫「动态」（四维在线自适应，告别静态分配表）：**
+  1. **能力与质量动态更新（`p_rank`）：** 从合理先验出发，随每次真实运行评级（`clean` / `rework` / `takeover` / `fail`）、耗时与超时率做在线贝叶斯后验修正——表现超预期就自动提权，退化就自动降权。
+  2. **经济性与配额成本动态波动（滚动窗口 `λ`）：** 每个订阅池的有效成本不是固定的 API 单价，而是随实时余量连续变化——5h 短时余量从 `50%` 降到 `20%` 时自动收紧护栏，周 / 双周 / 月度盈余临近重置时（`h_equiv` 曲线）自动降价优先消化。
+  3. **延迟与超时时间动态校准：** 模型预估耗时与等待成本随真实完成时间持续更新；当某类任务普遍跑得比先验预期更慢时，自动触发只升不降的负载校准（`g_role ∈ [1.0, 2.5]`）修正延迟估计；运行期 `--dynamic-timeout` 随输出和工具进展动态续期、遇静默提前终止。
+  4. **多 Agent 组合动态演进：** 跨模型家族审查与「主编排 → 执行器 → 审查器」组合同样随本地账本持续更新，不再写死单一固定搭档。
+- **为什么叫 YieldFleet（收益管理，非金融理财）：** **Yield** 取自航空/酒店业的易逝容量收益管理——未用完的包月额度重置归零、无法结转，目标是在重置前把已付费容量转化为实打实的工程产出；**Fleet** 指本机协同调度的多套编程 CLI。
 
 ## 核心特性
 
