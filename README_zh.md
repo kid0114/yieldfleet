@@ -3,6 +3,7 @@
 # YieldFleet：插件级动态经济性多 Agent 编排路由
 
 **不换你的终端，把每份订阅用到刀刃上。**
+装好不用天天折腾，派活自己会进化。
 
 你的编程订阅受限于 5 小时 / 每周 / 双周 / 每月滚动额度，到期没用完就清零，难活还常被派给弱模型。YieldFleet 直接挂进 Google Antigravity（`agy`）、Pi（原生 `pi-package`）以及本机已登录的 Claude Code、OpenAI Codex CLI、Kimi、OMP、Muse，原生支持 macOS、Linux、Windows 11，采用纯 Python 3.9+ 标准库，零客户端魔改、零 API 代理中转。它以动态经济性路由（`p_rank`、`EC`）、热 KV-Cache 粘性会话、跨模型家族审查、`L0–L4` 与可选 `Lx` 能力探测、免 Key 实时榜单（`Terminal-Bench`、`AA Coding`、`LiveBench 2.0`）以及局域网 / TUN 手机 WebUI，在额度重置前把每一份订阅都用在刀刃上。
 
@@ -171,18 +172,18 @@ yf budget --brief
 
 ## 与相关工具对比
 
-YieldFleet、Kettu 这类工作台、以及 API 网关解决的是技术栈里互补的三层问题，实际使用中完全可以组合搭配：
+YieldFleet、多 CLI 工作台与 API 网关解决的是技术栈里互补的三层问题，YieldFleet 可以无缝搭配其中**任何一种**使用：
 
-| 维度 | YieldFleet | 多 CLI 工作台（Kettu） | API 网关（magpie / LiteLLM / OpenRouter） |
+| 维度 | YieldFleet | 多 CLI 工作台 | API 网关 |
 |---|---|---|---|
-| 层级与形态 | 插件级动态经济性调度器 + Python 3.9+ 标准库 CLI 与本地 WebUI（无 Electron、无 pip 依赖） | 桌面与手机多端多 CLI 工作台应用（覆盖 macOS、Windows、Linux 及移动端 / Web） | 本地或托管 HTTP 代理服务（如 magpie 多账号订阅代理，或 LiteLLM / OpenRouter 网关） |
+| 层级与形态 | 插件级动态经济性调度器 + Python 3.9+ 标准库 CLI 与本地 WebUI（无 Electron、无 pip 依赖） | 桌面与手机多端工作台应用（覆盖 macOS、Windows、Linux 及移动端 / Web） | 本地或托管 HTTP 代理服务（多账号订阅代理或按量计费网关） |
 | 回答的核心问题 | *这份任务此刻该派给哪个订阅池、哪个模型？* | *我在哪里并排启动、查看和接管所有 Agent 会话？* | *这个 HTTP 请求该发往哪个账号、Key 或上游服务商？* |
 | 模型与配额池分配 | 跨 5h/7d/14d/30d 订阅池在线自动选择（`p_rank` + 实时滚动节奏 `λ` + 质量底线） | 通常由用户按会话 / 工作区指定，可与 Agent CLI 及路由插件搭配使用 | 调用方指定模型，或按网关侧账号池、价格与回退规则路由 |
 | 调用路径 | 本机直接调用官方已登录 CLI——零客户端魔改、零 API 中转 | 管理本地 CLI 进程、终端与工作区 / 会话 | 通过代理 Base URL 拦截并转发 HTTP API 流量 |
 | 上下文与缓存复用 | 24h 热粘性会话（`min(500k, 80%)` 上限）+ KV-Cache 亲和 | 按 CLI 会话维护历史与工作区连续性 | 依赖上游提示词缓存与网关会话亲和策略 |
 | 安全与审查 | 首轮故障转移、`--owns` 路径约束、退出 `75`（`HANDOFF_REQUIRED`）、2 轮跨家族审查 | 交互式审批、终端 / diff 视图与人在回路接管 | 请求重试、超时、限流与 Key / 账号额度管理 |
 
-三者配合很自然：用 Kettu 这样的工作台做顺手的多 Agent 日常窗口，用 YieldFleet 在 Antigravity 或 Pi 内做不碰流量的订阅派活调度，在需要按量计费或多账号 HTTP 转发时再接 API 网关。
+三者配合很自然：你可以继续用任何顺手的工作台或终端做日常窗口，把 YieldFleet 挂在下面做不碰流量的订阅派活调度，在需要按量计费或 HTTP 转发时再配 API 网关。
 
 ## 深度工程参考
 

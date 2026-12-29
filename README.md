@@ -3,6 +3,7 @@
 # YieldFleet — Plugin-Level Dynamic Economic Multi-Agent Router
 
 **Keep your CLIs. Route every task smarter.**
+Set it once — routing adapts itself, with no static tables or constant retuning.
 
 Your coding subscriptions run on rolling 5-hour/weekly/biweekly/monthly quota limits — unused headroom vanishes at reset, and hard tasks too often land on weak models. YieldFleet drops into Google Antigravity (`agy`), Pi (`pi-package`), Claude Code, OpenAI Codex CLI, Kimi, OMP, and Muse on macOS, Linux, and Windows 11 with pure Python 3.9+ stdlib, zero client fork, and zero API proxy. It combines dynamic economic routing (`p_rank`, `EC`), warm KV-cache sticky sessions, cross-family review, `L0–L4` + opt-in `Lx` capability probing, live zero-key leaderboards (`Terminal-Bench`, `AA Coding`, `LiveBench 2.0`), and a LAN/TUN mobile WebUI so every task goes to the right model before quota expires.
 
@@ -171,18 +172,18 @@ See the [**full 16-pair EN/ZH gallery & docs index (`docs/README.md`)**](docs/RE
 
 ## How It Compares
 
-YieldFleet, workbenches like Kettu, and API gateways solve complementary layers of the stack — many setups use them together:
+YieldFleet, desktop multi-CLI workbenches, and API gateways solve complementary layers of the stack — YieldFleet plugs in cleanly alongside any of them:
 
-| Aspect | YieldFleet | Workbenches (Kettu) | API Gateways (magpie / LiteLLM / OpenRouter) |
+| Aspect | YieldFleet | Multi-CLI Workbenches | API Gateways |
 |---|---|---|---|
-| Layer & footprint | Plugin-level dynamic economic scheduler + Python 3.9+ stdlib CLI and local WebUI (no Electron, no pip deps) | Desktop and mobile multi-CLI workspace apps (macOS, Windows, Linux, mobile & web clients) | Local or hosted HTTP proxy service (multi-account subscription proxies like magpie; API gateways like LiteLLM / OpenRouter) |
+| Layer & footprint | Plugin-level dynamic economic scheduler + Python 3.9+ stdlib CLI and local WebUI (no Electron, no pip deps) | Desktop and mobile workspace apps (macOS, Windows, Linux, mobile & web clients) | Local or hosted HTTP proxy services (multi-account subscription proxies or metered gateways) |
 | Core question answered | *Which subscription pool and model should run this task right now?* | *Where do I launch, watch, and steer all my agent sessions side by side?* | *Which account, key, or upstream provider should this HTTP request go to?* |
 | Model & pool assignment | Automatic online selection (`p_rank` + live rolling-window pacing `λ` + burn floors) across 5h/7d/14d/30d subscription pools | Primarily chosen by you per session or workspace; works alongside agent CLIs and routing plugins | Caller-specified model, or gateway-side account pooling, price, and fallback routing rules |
 | Invocation path | Invokes official authenticated CLIs locally — zero client fork, zero API proxy | Manages local CLI processes, terminals, and workspaces/sessions | Intercepts and forwards HTTP API traffic through a proxy base URL |
 | Context & cache reuse | 24h sticky warm sessions (`min(500k, 80%)` cap) + KV-cache affinity | Session and workspace continuity per CLI session | Provider prompt caching and session affinity depend on the upstream/gateway |
 | Safety & review | Turn-1 failover, `--owns` scope, exit `75` (`HANDOFF_REQUIRED`), 2-round cross-family review | Interactive approvals, diff/terminal views, human-in-the-loop steering | Request retries, timeouts, rate limits, and key/account quotas |
 
-They compose naturally: a workbench like Kettu is a polished daily multi-agent window, YieldFleet schedules subscription-backed delegation inside Antigravity or Pi without touching API traffic, and an API gateway fits when you want metered or multi-account HTTP routing.
+They compose naturally: use any workbench or terminal you like as your daily window, let YieldFleet schedule subscription-backed delegation underneath without touching API traffic, and pair an API gateway whenever you need metered or multi-account HTTP routing.
 
 ## Deep Engineering Reference
 
