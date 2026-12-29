@@ -276,7 +276,31 @@ The backend emits, on every Composition row (`compositions.rows` and `insufficie
 | `K0` (quality prior weight) | `6` | `agent-routing.py` |
 | `DEFAULT_TTL_SEC` | `300` | `agent-budget.py` |
 | `STALE_WARN_SEC` | `900` | `agent-budget.py` |
-| `EXPIRING_WINDOW_HOURS` | `65` | `agent-budget.py` |
+| `EXPIRING_WINDOW_HOURS` | Adaptive `72–96h` eq. (`84h` midpoint, scaled by `window_hours / 168`) | `agent-budget.py` |
 | `CREDIT_EXPIRING_WINDOW_HOURS` | `72` | `agent-budget.py` |
 | `CANONICAL_ROLES` | `scout, fast-task, project-coding, review, advisor` | `fleet_metrics.py` |
 | `OUTCOME_LABELS` | `clean, rework, takeover, fail, unrated` | `fleet_metrics.py` |
+
+---
+
+## 5. v1.0 Additions (Scale-Invariant Pacing, `p_rank` vs `p_safe`, `g_role`, `L0` & `yf benchmark`)
+
+- **Scale-invariant pacing (`h_equiv`) & divide-and-conquer reset buckets (`agent-budget.py`):**
+  - Weekly (`168h`), biweekly (`336h`), and monthly (`720h`) windows normalize via `h_equiv = h_rem / (window_hours / 168.0)`.
+  - Reset buckets stay daily inside 7 days (`0..6`, `>= 160h -> 6.5`) and collapse to coarse 7-day parent tiers beyond 7 days (`6.6` `<=336h`, `6.7` `<=504h`, `6.8` `>504h`).
+  - Continuous 5h blend moves weekly lambda smoothly toward conservation across `50% -> 20%` remaining (`5h guard` / `5h throttle` badges).
+- **Zero-cold-start ranking (`p_rank`) vs conservative reliability (`p_safe`) (`agent-routing.py`):**
+  - EC ranking and burn eligibility floors (`L1 0.58`, `L2 0.68`, `L3 0.75`, `L4 0.80`, `L0 0.50`) use `p_rank = F * p_mean`, preventing newly registered unrated models from being locked out as zero.
+  - The WebUI **Reliability** view (model cards with the 5-pillar rising staircase and the Reliability mode of the **Dispatch Ladder**) displays conservative `100 * p_safe = 100 * F * p_lower`.
+  - Evidence groups: `● Established` (`>= 8` local ratings), `◐ Provisional` (`1–7`), and `○ Est.` (`0`).
+- **Exact-arm cross-account pooling & upward latency calibration (`g_role`) (`agent-routing.py`):**
+  - Linked accounts running the exact same normalized `(model, thinking)` arm share empirical quality evidence while preserving harness-local health and duration adaptation.
+  - `_duration_calibration()` computes upward-only `g_role ∈ [1.0, 2.5]` once `>= 2` canonical model arms and `>= 10` completed samples exist.
+- **Additive `L0` Lookup tier & opt-in `yf benchmark` (`fleet_metrics.py`, `agent-benchmark.py`, `defaults/benchmark_probes.json`):**
+  - `L0` is allowed exclusively on `scout` and custom `min_tier == 1` roles (`resolve_complexity`, `timeout-policy`, `agent-delegate.sh`), leaving `L1–L4` and the `4×5` Dispatch Ladder untouched.
+  - `yf benchmark` writes `ev: "micro_bench"` and `"external_hint"` rows to `$AGY_BUDGET_DIR/benchmarks.jsonl`, nudging only unrated starter priors (`local_rated_count == 0`, clamped `k_bench ∈ [0.5, 3.0]`, exact `pack_version` + normalized `model` + arm matching). Benchmark runs carry `--run-kind micro_bench` so ordinary routing evidence, pricing, duration, and health stay uncontaminated.
+- **Lifecycle states & sticky-session context cap (`agent-budget.py`, `agent-runtime.py`):**
+  - Pools with zero enabled agents keep telemetry but display `No enabled agents` and demote last without `EXPIRING`.
+  - Untouched Antigravity pools with missing reset timestamps display `awaiting_clock` (`Start clock`).
+  - Unsubscribed CLIs reporting `no_allowance` / `server_sent_no_usage` set `allowance_unavailable` with 6h collector backoff.
+  - Per-module sticky sessions rotate at 8 turns or `min(500000, int(0.80 * window))` tokens (120k soft cap on large-window models).

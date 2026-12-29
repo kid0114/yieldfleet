@@ -43,7 +43,7 @@
 #   --workflow-round N  Workflow round number (positive integer >= 1)
 #   --depends-on IDS    Upstream run_id(s) (comma-separated or repeated)
 #   --retry-of RUN_ID   Prior run_id that this run retries
-#   --complexity-tier T Task complexity tier: L1|L2|L3|L4 (explicit intent; validated against role floor)
+#   --complexity-tier T Task complexity tier: L0|L1|L2|L3|L4 (L0 for scout/min_tier=1; validated against role floor)
 #   --owns-count N    Non-negative integer count of concrete owned targets (for v1 complexity derivation)
 #   --owns PATH       Repeatable owned path; concrete non-glob paths increment derived owns count
 #   --orchestrator-model M    Orchestrator model override (Env: AGY_ORCHESTRATOR_MODEL)
@@ -192,7 +192,7 @@ while [[ $# -gt 0 ]]; do
     --depends-on=*) add_depends_on "${1#*=}"; shift;;
     --retry-of) [[ $# -ge 2 ]] || { echo "agent-delegate: --retry-of requires a run_id" >&2; exit 2; }; RETRY_OF="$2"; shift 2;;
     --retry-of=*) RETRY_OF="${1#*=}"; shift;;
-    --complexity-tier) [[ $# -ge 2 ]] || { echo "agent-delegate: --complexity-tier requires L1|L2|L3|L4" >&2; exit 2; }; COMPLEXITY_TIER="$2"; USER_COMPLEXITY_TIER="$2"; shift 2;;
+    --complexity-tier) [[ $# -ge 2 ]] || { echo "agent-delegate: --complexity-tier requires L0|L1|L2|L3|L4" >&2; exit 2; }; COMPLEXITY_TIER="$2"; USER_COMPLEXITY_TIER="$2"; shift 2;;
     --complexity-tier=*) COMPLEXITY_TIER="${1#*=}"; USER_COMPLEXITY_TIER="${1#*=}"; shift;;
     --owns-count) [[ $# -ge 2 ]] || { echo "agent-delegate: --owns-count requires a non-negative integer" >&2; exit 2; }; OWNS_COUNT="$2"; OWNS_COUNT_EXPLICIT=1; shift 2;;
     --owns-count=*) OWNS_COUNT="${1#*=}"; OWNS_COUNT_EXPLICIT=1; shift;;
