@@ -1911,14 +1911,21 @@ def build_overview(
             routing_mod = _load_sibling('agent-routing.py', 'fleet_panel_routing')
         except (ImportError, OSError, RuntimeError):
             pass
-    available_pools = {"agy", "agy-3p", "claude", "kimi", "muse", "omp", "pi"}
+    available_pools = set()
     for agent in agents.values():
-        if not isinstance(agent, dict):
+        if not isinstance(agent, dict) or agent.get("enabled") is False:
             continue
         pool = str(agent.get("pool") or "").strip().lower()
         if pool:
             available_pools.add(gate_mod.pool_to_gate_backend(pool))
     gate = _gate_payload(gate_mod, gate_cfg, now=now)
+    # Keep currently focused/excluded pools visible so the user can always clear them.
+    active_focus = gate.get("active_focus") or {}
+    for item in active_focus.get("agents") or []:
+        if isinstance(item, str) and item.strip():
+            available_pools.add(gate_mod.pool_to_gate_backend(item.strip().lower()))
+    if not available_pools:
+        available_pools = {"agy", "agy-3p", "claude", "kimi", "muse", "omp", "pi"}
     gate["available_pools"] = sorted(available_pools)
     main_sessions, main_score_summary = (
         _read_main_sessions(budget_mod, history_mod, agy_sessions_dir, now=now)
@@ -3663,7 +3670,7 @@ class FleetHandler(BaseHTTPRequestHandler):
                                "/api/agents/discover", "/api/discover", "/api/benchmarks",
                                "/api/benchmarks/position", "/api/benchmarks/compare",
                                "/api/benchmarks/frontier"),
-                       "POST": ("/api/pair", "/api/budget/refresh", "/api/budget/wake", "/api/budget/extra-reset", "/api/fx/refresh", "/api/gate", "/api/workers/kill", "/api/outcomes",
+                       "POST": ("/api/pair", "/api/budget/refresh", "/api/budget/wake", "/api/budget/extra-reset", "/api/budget/window-mode", "/api/fx/refresh", "/api/gate", "/api/workers/kill", "/api/outcomes",
                                 "/api/main-outcomes", "/api/workflows/verdict", "/api/workflows/close",
                                 "/api/routing/config", "/api/routing/preview", "/api/routing",
                                 "/api/routing/ladder", "/api/agents/discover", "/api/discover", "/api/agents/disable-pool", "/api/agents/enable-pool", "/api/agents",
@@ -4443,6 +4450,30 @@ class FleetHandler(BaseHTTPRequestHandler):
                         self.server.budget_mod.clear_extra_reset(pool)
                     self._send_json(200, {"ok": True, "pool": pool, "extra_reset_at": reset_at,
                                           "extra_reset_note": note, "budget": self.server.overview()["budget"]})
+                except PermissionError as exc:
+                    self._send_json(403, {"ok": False, "error": str(exc)})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+            return
+
+        if path == "/api/budget/window-mode":
+            pool = body.get("pool") if isinstance(body, dict) else None
+            if (not isinstance(body, dict) or set(body) != {"pool", "no_5h_window"}
+                    or not isinstance(pool, str)
+                    or re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", pool) is None
+                    or not isinstance(body.get("no_5h_window"), bool)):
+                self._send_json(400, {"ok": False, "error": "Expected pool and boolean no_5h_window"})
+                return
+            with self.server.write_lock:
+                if not self._recheck_paired_session():
+                    return
+                try:
+                    self.server.budget_mod.set_override(pool, no_5h_window=body["no_5h_window"])
+                    self._send_json(200, {"ok": True, "pool": pool,
+                                          "no_5h_window": body["no_5h_window"],
+                                          "budget": self.server.overview()["budget"]})
                 except PermissionError as exc:
                     self._send_json(403, {"ok": False, "error": str(exc)})
                 except ValueError as exc:
@@ -8455,10 +8486,19 @@ def run_self_tests() -> int:
             available_pools = d_ov["gate"]["available_pools"]
             registry = d_ov["agents"]["registry"]
             default_picks = d_ov["agents"]["default_pick_agents"]
+            expected_pools = sorted({
+                srv.gate_mod.pool_to_gate_backend(str(a.get("pool") or "").strip().lower())
+                for a in registry["agents"].values()
+                if isinstance(a, dict) and a.get("enabled") is not False and str(a.get("pool") or "").strip()
+            } | {
+                srv.gate_mod.pool_to_gate_backend(str(p).strip().lower())
+                for p in ((d_ov["gate"].get("active_focus") or {}).get("agents") or [])
+                if isinstance(p, str) and p.strip()
+            })
             tests.append((
                 "overview exposes canonical available pools and registry-backed default picks",
                 available_pools == sorted(set(available_pools))
-                and {"agy", "agy-3p", "claude", "kimi", "muse", "omp", "pi"}.issubset(available_pools)
+                and available_pools == expected_pools
                 and not {"gpt-pi", "gpt-omp"}.intersection(available_pools)
                 and bool(default_picks)
                 and default_picks == [aid for aid in registry["roster_order"] if aid in registry["agents"] and aid not in ("codex", "grok", "omp-sol")][:8],
@@ -11960,6 +12000,94 @@ def run_self_tests() -> int:
             with lan_srv.lan_lock:
                 lan_srv.devices = list(saved_devices)
                 lan_srv._save_devices()
+
+            window_mode_path = "/api/budget/window-mode"
+            window_mode_body = {"pool": "pi-ultra", "no_5h_window": True}
+            with patch.object(lan_srv.budget_mod, "set_override", create=True) as set_wm, \
+                    patch.object(lan_srv, "overview", return_value={"budget": {"window_mode_updated": True}}):
+                expected_wm = {"ok": True, "pool": "pi-ultra", "no_5h_window": True,
+                               "budget": {"window_mode_updated": True}}
+                tests.append(("window-mode unpaired LAN caller gets 401 before touching overrides",
+                              phone(window_mode_path, "POST", window_mode_body)[0] == 401 and not set_wm.called))
+                tests.append(("window-mode rejects foreign local Origin and missing/foreign phone Origins",
+                              host_request(window_mode_path, headers={"Origin": "http://evil.example"},
+                                           body=window_mode_body)[0] == 403
+                              and phone(window_mode_path, "POST", window_mode_body, cookie=cookie, origin=False)[0] == 403
+                              and phone(window_mode_path, "POST", window_mode_body, cookie=cookie,
+                                        headers={"Origin": "http://evil.example"})[0] == 403
+                              and not set_wm.called))
+                local_wm = host_request(window_mode_path, body=window_mode_body)
+                tests.append(("local window-mode POST returns 200 with exact response shape",
+                              local_wm == (200, expected_wm) and set_wm.call_count == 1
+                              and set_wm.call_args.args == ("pi-ultra",)
+                              and set_wm.call_args.kwargs == {"no_5h_window": True}))
+                set_wm.reset_mock()
+                invalid_wm = [
+                    {},
+                    {"pool": "pi-ultra"},
+                    {"no_5h_window": True},
+                    dict(window_mode_body, note="extra"),
+                    dict(window_mode_body, pool="../pi-ultra"),
+                    dict(window_mode_body, pool=""),
+                    dict(window_mode_body, pool=True),
+                    dict(window_mode_body, pool="PI-ULTRA"),
+                    dict(window_mode_body, pool="x" * 33),
+                    dict(window_mode_body, no_5h_window=1),
+                    dict(window_mode_body, no_5h_window="true"),
+                    dict(window_mode_body, no_5h_window=None),
+                ]
+                wm_bad_results = [host_request(window_mode_path, body=b) for b in invalid_wm]
+                tests.append(("window-mode rejects malformed bodies with 400 and no write",
+                              all(code == 400 and payload.get("ok") is False for code, payload in wm_bad_results)
+                              and not set_wm.called))
+                for exc_cls, expected_status in ((PermissionError, 403), (ValueError, 400), (RuntimeError, 500)):
+                    set_wm.side_effect = exc_cls("synthetic failure")
+                    wm_err = host_request(window_mode_path, body=window_mode_body)
+                    tests.append((f"window-mode maps {exc_cls.__name__} to {expected_status}",
+                                  wm_err[0] == expected_status and wm_err[1]["ok"] is False))
+                set_wm.side_effect = None
+                set_wm.reset_mock()
+                phone_wm_set = phone(window_mode_path, "POST", window_mode_body, cookie=cookie)
+                phone_wm_clear = phone(window_mode_path, "POST", {"pool": "pi-ultra", "no_5h_window": False}, cookie=cookie)
+                tests.append(("paired phone can set and clear window-mode through LAN POST allowlist",
+                              phone_wm_set == (200, expected_wm)
+                              and phone_wm_clear[0] == 200
+                              and phone_wm_clear[1]["no_5h_window"] is False
+                              and set_wm.call_count == 2
+                              and set_wm.call_args_list[0].kwargs == {"no_5h_window": True}
+                              and set_wm.call_args_list[1].kwargs == {"no_5h_window": False}))
+
+            with patch.object(lan_srv, "write_lock", RevokingWriteLock()), \
+                    patch.object(lan_srv.budget_mod, "set_override", create=True) as set_wm_revoked:
+                revoked_wm = phone(window_mode_path, "POST", window_mode_body, cookie=cookie)
+            tests.append(("window-mode rechecks paired sessions inside the write lock before saving",
+                          revoked_wm[0] == 401 and not set_wm_revoked.called))
+            with lan_srv.lan_lock:
+                lan_srv.devices = list(saved_devices)
+                lan_srv._save_devices()
+
+            try:
+                lan_srv.budget_mod.set_override("pi-ultra", weekly_rem=88.0, reset_hours=72.0)
+                wm_rt_set = phone(window_mode_path, "POST", {"pool": "pi-ultra", "no_5h_window": True}, cookie=cookie)
+                wm_set_row = next((r for r in (wm_rt_set[1].get("budget", {}).get("rows") or [])
+                                   if r.get("pool") == "pi-ultra"), {})
+                saved_wm_on = _load_json_safe(os.path.join(bdir, "overrides.json"), {}).get("pi-ultra") or {}
+                wm_rt_clear = host_request(window_mode_path, body={"pool": "pi-ultra", "no_5h_window": False})
+                wm_clear_row = next((r for r in (wm_rt_clear[1].get("budget", {}).get("rows") or [])
+                                     if r.get("pool") == "pi-ultra"), {})
+                saved_wm_off = _load_json_safe(os.path.join(bdir, "overrides.json"), {}).get("pi-ultra") or {}
+                tests.append(("window-mode real override round-trip preserves weekly fields and updates budget rows",
+                              wm_rt_set[0] == wm_rt_clear[0] == 200
+                              and set(wm_rt_set[1]) == {"ok", "pool", "no_5h_window", "budget"}
+                              and saved_wm_on.get("no_5h_window") is True
+                              and saved_wm_on.get("weekly_rem_pct") == 88.0
+                              and wm_set_row.get("no_5h_window") is True
+                              and wm_set_row.get("no_5h_manual") is True
+                              and "no_5h_window" not in saved_wm_off
+                              and saved_wm_off.get("weekly_rem_pct") == 88.0
+                              and wm_clear_row.get("no_5h_window") is False))
+            finally:
+                lan_srv.budget_mod.set_override("pi-ultra", clear=True)
             with patch.object(lan_srv, 'write_lock', RevokingWriteLock()), \
                     patch.object(lan_srv.routing_mod, 'save_policy') as save:
                 c_revoked, revoked_routing = phone('/api/routing/config', 'POST', {'mode': 'manual'}, cookie=cookie)

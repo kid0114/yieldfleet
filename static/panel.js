@@ -2278,23 +2278,26 @@
   function quotaCell(pct, hours, row, isWeekly, extraNote = "") {
     const explicitExpired = isWeekly ? row.weekly_expired : row.window_5h_expired;
     const expired = typeof explicitExpired === "boolean" ? explicitExpired : finite(hours) && hours <= 0;
+    const no5hClearBtn = !isWeekly && row?.no_5h_manual
+      ? `<button type="button" class="er-clear" data-no5h-clear="${esc(row.pool)}" aria-label="${esc(tr(`Clear weekly-only mark for ${row.pool}`, `清除 ${row.pool} 的无 5h 窗口标记`))}" title="${esc(tr("Clear", "清除"))}">×</button>`
+      : "";
     const awaitingFirstUse = Boolean(row?.awaiting_first_use) && (expired || !finite(pct));
     if (awaitingFirstUse) {
       const awaitingLabel = tr("New window · awaiting first use", "新窗口 · 首次调用后更新");
       const awaitingTip = tr("Upstream reports no usage data until the first model call in this new window.", "上游在当前新窗口首次调用前不上报余额，发一次调用后自动更新。");
-      return `<div class="meter-wrap tabular" title="${esc(awaitingTip)}"><div class="meter sm is-awaiting" role="meter" aria-label="${esc(tr("Quota remaining", "剩余配额"))}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="${esc(awaitingLabel)}"><div class="meter-fill" style="width:0%"></div></div><span class="muted">—</span></div><div class="subline muted tabular" title="${esc(awaitingTip)}">${esc(awaitingLabel)}</div>`;
+      return `<div class="meter-wrap tabular" title="${esc(awaitingTip)}"><div class="meter sm is-awaiting" role="meter" aria-label="${esc(tr("Quota remaining", "剩余配额"))}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="${esc(awaitingLabel)}"><div class="meter-fill" style="width:0%"></div></div><span class="muted">—</span></div><div class="subline muted tabular" title="${esc(awaitingTip)}">${esc(awaitingLabel)}${no5hClearBtn}</div>`;
     }
     const allowanceUnavailable = Boolean(row?.allowance_unavailable);
     const noAllowanceTip = tr("Upstream reported no subscription allowance (no_allowance). Check CLI login or subscription plan.", "上游返回无订阅配额（no_allowance），请检查本地 CLI 登录状态或套餐订阅。");
     if (allowanceUnavailable && (expired || !finite(pct))) {
       const noAllowanceLabel = tr("No subscription allowance · check account", "无订阅配额 · 检查账号/套餐");
-      return `<div class="meter-wrap tabular" title="${esc(noAllowanceTip)}"><div class="meter sm is-awaiting" role="meter" aria-label="${esc(tr("Quota remaining", "剩余配额"))}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="${esc(noAllowanceLabel)}"><div class="meter-fill" style="width:0%"></div></div><span class="muted">—</span></div><div class="subline muted tabular" title="${esc(noAllowanceTip)}">${esc(noAllowanceLabel)}</div>`;
+      return `<div class="meter-wrap tabular" title="${esc(noAllowanceTip)}"><div class="meter sm is-awaiting" role="meter" aria-label="${esc(tr("Quota remaining", "剩余配额"))}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="${esc(noAllowanceLabel)}"><div class="meter-fill" style="width:0%"></div></div><span class="muted">—</span></div><div class="subline muted tabular" title="${esc(noAllowanceTip)}">${esc(noAllowanceLabel)}${no5hClearBtn}</div>`;
     }
     const awaiting5hUpdate = !isWeekly && !finite(pct) && row?.window_5h_status === "awaiting_update";
     if (awaiting5hUpdate) {
       const awaiting5hLabel = tr("5h reset · awaiting update", "5h 窗口已重置 · 等待上游更新");
       const awaiting5hTip = tr("The previous 5h window expired and reset. Upstream reports the new 5h balance after the next model call or refresh.", "上一轮 5h 窗口已到期重置，下一次模型调用或刷新后上游将返回新窗口余量。");
-      return `<div class="meter-wrap tabular" title="${esc(awaiting5hTip)}"><div class="meter sm is-awaiting" role="meter" aria-label="${esc(tr("Quota remaining", "剩余配额"))}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="${esc(awaiting5hLabel)}"><div class="meter-fill" style="width:0%"></div></div><span class="muted">—</span></div><div class="subline muted tabular" title="${esc(awaiting5hTip)}">${esc(awaiting5hLabel)}</div>`;
+      return `<div class="meter-wrap tabular" title="${esc(awaiting5hTip)}"><div class="meter sm is-awaiting" role="meter" aria-label="${esc(tr("Quota remaining", "剩余配额"))}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="${esc(awaiting5hLabel)}"><div class="meter-fill" style="width:0%"></div></div><span class="muted">—</span></div><div class="subline muted tabular" title="${esc(awaiting5hTip)}">${esc(awaiting5hLabel)}${no5hClearBtn}</div>`;
     }
     const value = finite(pct) ? Math.max(0, Math.min(100, pct)) : 0;
     if (expired && Boolean(row?.cache_stale)) {
@@ -2302,7 +2305,7 @@
         ? tr("Refreshing upstream cache…", "刷新上游缓存中…")
         : tr("Upstream cache stale", "上游缓存已过期");
       const staleTip = tr("Upstream AGY quota cache is stale. Run agy-check ls --refresh or check the agy-check session.", "上游 AGY 配额缓存已过期，可运行 agy-check ls --refresh 或检查 agy-check 会话连接。");
-      return `<div class="meter-wrap tabular" title="${esc(staleTip)}"><div class="meter sm dim" role="meter" aria-label="${esc(tr("Quota remaining", "剩余配额"))}" aria-valuemin="0" aria-valuemax="100" aria-valuetext="${esc(staleLabel)}"><div class="meter-fill" style="width:${value}%"></div></div><span class="muted">${finite(pct) ? `${Math.round(pct)}%` : "—"}</span></div><div class="subline muted tabular" title="${esc(staleTip)}">${esc(staleLabel)}</div>`;
+      return `<div class="meter-wrap tabular" title="${esc(staleTip)}"><div class="meter sm dim" role="meter" aria-label="${esc(tr("Quota remaining", "剩余配额"))}" aria-valuemin="0" aria-valuemax="100" aria-valuetext="${esc(staleLabel)}"><div class="meter-fill" style="width:${value}%"></div></div><span class="muted">${finite(pct) ? `${Math.round(pct)}%` : "—"}</span></div><div class="subline muted tabular" title="${esc(staleTip)}">${esc(staleLabel)}${no5hClearBtn}</div>`;
     }
     const baseReset = !finite(pct)
       ? "—"
@@ -2317,14 +2320,28 @@
       // Unexpired finite reading carried from before no_allowance (incl. 0% exhaustion evidence): keep it visible, dimmed and annotated.
       const cachedNote = tr("No allowance (cached)", "无订阅配额（缓存）");
       const cachedLabel = baseReset === "—" ? cachedNote : `${baseReset} · ${cachedNote}`;
-      return `<div class="meter-wrap tabular" title="${esc(noAllowanceTip)}"><div class="meter sm dim" role="meter" aria-label="${esc(tr("Quota remaining", "剩余配额"))}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${value}"><div class="meter-fill ${quotaTone(pct, row, isWeekly)}" style="width:${value}%"></div></div><span class="muted">${Math.round(pct)}%</span></div><div class="subline muted tabular" title="${esc(noAllowanceTip)}">${esc(cachedLabel)}</div>`;
+      return `<div class="meter-wrap tabular" title="${esc(noAllowanceTip)}"><div class="meter sm dim" role="meter" aria-label="${esc(tr("Quota remaining", "剩余配额"))}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${value}"><div class="meter-fill ${quotaTone(pct, row, isWeekly)}" style="width:${value}%"></div></div><span class="muted">${Math.round(pct)}%</span></div><div class="subline muted tabular" title="${esc(noAllowanceTip)}">${esc(cachedLabel)}${no5hClearBtn}</div>`;
     }
     // extraNote is built internally from escaped copy/numbers and may wrap a nowrap token.
     const subHtml = extraNote && !expired ? `${esc(baseReset)} · ${extraNote}` : esc(baseReset);
-    if (!isWeekly && !finite(pct) && (row?.pool === "grok" || row?.no_5h_window)) {
-      return `<div class="meter-wrap tabular"><div class="meter sm" role="meter" aria-label="${esc(tr("No 5h limit", "无 5h 限制"))}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100" aria-valuetext="${esc(tr("No 5h window", "无 5h 窗口"))}"><div class="meter-fill ok" style="width:100%"></div></div><span class="ok">${esc(tr("No 5h", "无限制"))}</span></div><div class="subline muted tabular">${esc(tr("Weekly limit only", "仅限周额度"))}</div>`;
+    const hasAuthoritative5h = finite(row?.window_5h_eff_rem_pct) || finite(row?.window_5h_rem_pct) || finite(row?.window_5h_hours_left) || (Boolean(row?.five_hour_guard) && row.five_hour_guard !== "NONE");
+    if (!isWeekly && !finite(pct) && !hasAuthoritative5h && (row?.pool === "grok" || row?.no_5h_window)) {
+      const weeklyOnlyText = esc(tr("Weekly limit only", "仅限周额度"));
+      const weeklyOnlySub = row?.no_5h_manual
+        ? `<div class="subline muted tabular er-badge"><span class="er-badge-txt">${weeklyOnlyText}</span>${no5hClearBtn}</div>`
+        : `<div class="subline muted tabular">${weeklyOnlyText}</div>`;
+      return `<div class="meter-wrap tabular"><div class="meter sm" role="meter" aria-label="${esc(tr("No 5h limit", "无 5h 限制"))}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100" aria-valuetext="${esc(tr("No 5h window", "无 5h 窗口"))}"><div class="meter-fill ok" style="width:100%"></div></div><span class="ok">${esc(tr("No 5h", "无限制"))}</span></div>${weeklyOnlySub}`;
     }
-    return `<div class="meter-wrap tabular"><div class="meter sm${expired ? " dim" : ""}" role="meter" aria-label="${esc(tr("Quota remaining", "剩余配额"))}" aria-valuemin="0" aria-valuemax="100"${finite(pct) ? ` aria-valuenow="${value}"` : ` aria-valuetext="${esc(tr("Unknown", "未知"))}"`}><div class="meter-fill ${quotaTone(pct, row, isWeekly)}" style="width:${value}%"></div></div><span>${finite(pct) ? `${Math.round(pct)}%` : "—"}</span></div><div class="subline muted tabular">${subHtml}</div>`;
+    const awaitingClock = Boolean(row?.awaiting_clock);
+    const canMarkNo5h = !isWeekly && !finite(pct) && !hasAuthoritative5h
+      && Boolean(row?.pool) && row.pool !== "grok" && !row?.no_5h_window
+      && !awaitingFirstUse && !awaitingClock && !allowanceUnavailable && !awaiting5hUpdate
+      && !expired && !row?.cache_stale && !row?.is_hub;
+    const markNo5hBtn = canMarkNo5h
+      ? ` <button type="button" class="btn ghost sm" data-no5h-set="${esc(row.pool)}" style="min-height:32px;padding:0 8px;font-size:11.5px;vertical-align:middle" title="${esc(tr("Mark as weekly-only (no 5h window)", "标记为仅限周额度（无 5h 窗口）"))}">${esc(tr("Mark no 5h", "标记无 5h 窗口"))}</button>`
+      : "";
+    const subWithAction = `${subHtml}${markNo5hBtn}${no5hClearBtn}`;
+    return `<div class="meter-wrap tabular"><div class="meter sm${expired ? " dim" : ""}" role="meter" aria-label="${esc(tr("Quota remaining", "剩余配额"))}" aria-valuemin="0" aria-valuemax="100"${finite(pct) ? ` aria-valuenow="${value}"` : ` aria-valuetext="${esc(tr("Unknown", "未知"))}"`}><div class="meter-fill ${quotaTone(pct, row, isWeekly)}" style="width:${value}%"></div></div><span>${finite(pct) ? `${Math.round(pct)}%` : "—"}</span></div><div class="subline muted tabular">${subWithAction}</div>`;
   }
 
   function updateFreshness() {
@@ -3915,6 +3932,40 @@
     if (await submitExtraReset(payload)) {
       if ($("erNote")) $("erNote").value = "";
       setExtraResetPop(false, true);
+    }
+  }
+
+  let windowModeBusy = false;
+  async function submitWindowMode(payload, trigger) {
+    if (windowModeBusy) return false;
+    windowModeBusy = true;
+    if (trigger) trigger.disabled = true;
+    try {
+      const res = await api("/api/budget/window-mode", { method: "POST", body: JSON.stringify(payload) });
+      ++state.reqSeq; // invalidate any overview fetch that started before this write
+      if (res?.budget && state.overview) {
+        state.overview = { ...state.overview, budget: res.budget };
+        state.receivedAt = Date.now();
+        renderAll(state.overview);
+      }
+      const label = fmtGatePool(payload.pool);
+      showToast(payload.no_5h_window
+        ? tr(`Weekly-only mark set · ${label}`, `已标记无 5h 窗口 · ${label}`)
+        : tr(`Weekly-only mark cleared · ${label}`, `已清除无 5h 窗口标记 · ${label}`), "ok");
+      void loadOverview({ force: true });
+      return true;
+    } catch (error) {
+      if (error.status === 401 && !state.reloadingAuth) {
+        state.reloadingAuth = true;
+        location.reload();
+        return false;
+      }
+      const msg = error.message || "failed";
+      showToast(tr(`Failed: ${msg}`, `失败：${msg}`), "bad");
+      return false;
+    } finally {
+      windowModeBusy = false;
+      if (trigger) trigger.disabled = false;
     }
   }
 
@@ -19317,6 +19368,16 @@
       const clr = event.target.closest("[data-extra-reset-clear]");
       if (clr) {
         if (!clr.disabled) void submitExtraReset({ pool: clr.dataset.extraResetClear, action: "clear" }, clr);
+        return;
+      }
+      const no5hSet = event.target.closest("[data-no5h-set]");
+      if (no5hSet) {
+        if (!no5hSet.disabled) void submitWindowMode({ pool: no5hSet.dataset.no5hSet, no_5h_window: true }, no5hSet);
+        return;
+      }
+      const no5hClear = event.target.closest("[data-no5h-clear]");
+      if (no5hClear) {
+        if (!no5hClear.disabled) void submitWindowMode({ pool: no5hClear.dataset.no5hClear, no_5h_window: false }, no5hClear);
         return;
       }
       if (event.target.closest("[data-jump-schedule]")) {

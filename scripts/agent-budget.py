@@ -443,6 +443,7 @@ def parse_omp_usage_payload(payload: Dict[str, Any], now: Optional[float] = None
                 "weekly_resets_at": wk_reset,
                 "window_5h_rem_pct": None,
                 "window_5h_resets_at": None,
+                "no_5h_window": True,
                 "exhausted": exhausted,
             }
 
@@ -2535,6 +2536,9 @@ def apply_overrides(
             rec["weekly_resets_at"] = float(ov["weekly_resets_at"])
         if ov.get("cooldown_until") is not None:
             rec["cooldown_until"] = float(ov["cooldown_until"])
+        if isinstance(ov.get("no_5h_window"), bool):
+            rec["no_5h_window"] = ov["no_5h_window"]
+            rec["no_5h_manual"] = bool(ov["no_5h_window"])
         merged[pk] = rec
     return merged
 
@@ -2988,7 +2992,7 @@ def acquire_pool_admission(
         for key, eff_key in (("wk_pct", "weekly_eff_rem_pct"), ("h5_pct", "window_5h_eff_rem_pct")):
             known = [float(rec[eff_key]) for rec in members if _finite_num(rec.get(eff_key))]
             balances[key] = min(known) if known else None
-        has_h5 = any(rec.get("five_hour_guard") not in (None, "NONE") for rec in members)
+        has_h5 = any(rec.get("five_hour_guard") not in (None, "", "NONE") for rec in members)
         binding = [key for key in ("wk_pct", "h5_pct") if key == "wk_pct" or has_h5]
         usage_known = all(balances[key] is not None and usage[key] is not None for key in binding)
 
@@ -3180,9 +3184,19 @@ def classify_pool(
                            window_hours=win_h)
     lambda_wk = pacing["lambda_wk"]
     # A rolled-over window is replenished; a live window without a reading stays unverified.
-    has_h5 = (_finite_num(h5_rem) or _finite_num(h5_reset) or shared_h5_rem is not None
-              or rec.get("window_5h_status") == "awaiting_update")
+    suppress_h5 = (
+        rec.get("no_5h_window") is True
+        and not _finite_num(h5_rem)
+        and not _finite_num(h5_reset)
+        and shared_h5_rem is None
+    )
+    has_h5 = not suppress_h5 and (
+        _finite_num(h5_rem) or _finite_num(h5_reset) or shared_h5_rem is not None
+        or rec.get("window_5h_status") == "awaiting_update"
+    )
     h5_blend, h5_guard = five_hour_blend(has_h5, 100.0 if h5_expired and eff_h5_rem is None else eff_h5_rem)
+    if suppress_h5:
+        h5_guard = ""
     pool_lambda = blend_pool_lambda(lambda_wk, h5_blend, h5_guard)
     low_h5 = h5_blend >= 1.0
     h5_partial = 0.0 < h5_blend < 1.0
@@ -3317,9 +3331,11 @@ def classify_pool(
     enriched["window_5h_expired"] = h5_expired
     enriched["window_5h_status"] = (
         "awaiting_update"
-        if enriched.get("window_5h_rem_pct") is None and rec.get("window_5h_status") == "awaiting_update"
+        if not suppress_h5 and enriched.get("window_5h_rem_pct") is None and rec.get("window_5h_status") == "awaiting_update"
         else ""
     )
+    enriched["no_5h_window"] = bool(rec.get("no_5h_window"))
+    enriched["no_5h_manual"] = bool(rec.get("no_5h_manual"))
     enriched["state"] = state
     enriched["reason"] = reason
     enriched["burst_guarded"] = burst_guarded
@@ -4473,6 +4489,8 @@ def _display_rows(ev: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int, int]:
             "allowance_unavailable": bool(info.get("allowance_unavailable")),
             "cache_stale": bool(info.get("cache_stale")),
             "window_5h_rem_pct": info.get("window_5h_rem_pct"),
+            "no_5h_window": bool(info.get("no_5h_window")),
+            "no_5h_manual": bool(info.get("no_5h_manual")),
             "window_5h_status": (
                 "awaiting_update"
                 if info.get("window_5h_rem_pct") is None and info.get("window_5h_status") == "awaiting_update"
@@ -7448,10 +7466,13 @@ def set_override(
     reset_hours: Optional[float] = None,
     cooldown_min: Optional[float] = None,
     clear: bool = False,
+    no_5h_window: Optional[bool] = None,
     now: Optional[float] = None,
 ) -> Dict[str, Any]:
     cur = time.time() if now is None else now
     pk = pool.strip().lower()
+    if clear and no_5h_window is not None:
+        raise ValueError("cannot combine clear with no_5h_window")
     for value in (weekly_rem, h5_rem, reset_hours, cooldown_min):
         if value is not None and (isinstance(value, bool) or not math.isfinite(float(value))):
             raise ValueError('override values must be finite numbers')
@@ -7470,7 +7491,14 @@ def set_override(
             entry["weekly_resets_at"] = cur + max(0.0, float(reset_hours)) * 3600.0
         if cooldown_min is not None:
             entry["cooldown_until"] = cur + max(0.0, float(cooldown_min)) * 60.0
-        ovs[pk] = entry
+        if no_5h_window is True:
+            entry["no_5h_window"] = True
+        elif no_5h_window is False:
+            entry.pop("no_5h_window", None)
+        if entry:
+            ovs[pk] = entry
+        else:
+            ovs.pop(pk, None)
         _atomic_write_json(_overrides_path(), ovs)
         return entry
 
@@ -8487,6 +8515,10 @@ def _run_self_tests(real_codex_wham=None) -> int:
         and p_omp["gpt-omp"]["plan_type"] == "plus" and p_omp["gpt-omp"]["weekly_rem_pct"] == 79.0
         and p_omp["gpt-omp"]["reset_credits_count"] == 1
         and p_omp["grok"]["exhausted"] is True,
+    ))
+    tests.append((
+        "omp parser emits no_5h_window=True for grok without manual flag",
+        p_omp["grok"].get("no_5h_window") is True and "no_5h_manual" not in p_omp["grok"],
     ))
 
     def kimi_plan_payload(*, wk_pct=100.0, mo_entries=(), h5_pct=95.0, wk_hrs=48.0):
@@ -10952,6 +10984,84 @@ def _run_self_tests(real_codex_wham=None) -> int:
             rejected = True
         tests.append(("audit oversized timestamp setter rejects with ValueError and preserves overrides",
                       rejected and _load_raw_overrides(audit_td) == dict(valid_overrides, other={"weekly_rem_pct": 42.0})))
+
+    with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH")) as no5h_td, \
+            patch.dict(os.environ, {"AGY_BUDGET_DIR": no5h_td}):
+        set_override("pi-ultra", weekly_rem=76.0, reset_hours=96.0, no_5h_window=True, now=base_now)
+        saved_no5h = _load_raw_overrides().get("pi-ultra") or {}
+        loaded_no5h = load_overrides(now=base_now)
+        applied_no5h = apply_overrides({"pi-ultra": {
+            "pool": "pi-ultra", "conf": "high", "window_5h_rem_pct": None,
+            "window_5h_resets_at": None, "window_5h_status": "awaiting_update",
+        }}, loaded_no5h, now=base_now)["pi-ultra"]
+        classified_no5h = classify_pool(applied_no5h, now=base_now)
+        row_no5h = _display_rows({"pools": {"pi-ultra": classified_no5h}, "reg_data": {}})[0][0]
+        tests.append(("no_5h_window=True persists with weekly fields and flows to classify/display",
+                      saved_no5h.get("no_5h_window") is True
+                      and saved_no5h.get("weekly_rem_pct") == 76.0
+                      and _finite_num(saved_no5h.get("weekly_resets_at"))
+                      and applied_no5h.get("no_5h_manual") is True
+                      and classified_no5h.get("no_5h_window") is True
+                      and classified_no5h.get("no_5h_manual") is True
+                      and classified_no5h.get("five_hour_blend") == 0.0
+                      and classified_no5h.get("five_hour_guard") == ""
+                      and classified_no5h.get("window_5h_status") == ""
+                      and row_no5h.get("no_5h_window") is True
+                      and row_no5h.get("no_5h_manual") is True
+                      and row_no5h.get("window_5h_status") == ""))
+        set_override("pi-ultra", no_5h_window=False, now=base_now)
+        cleared_no5h = _load_raw_overrides().get("pi-ultra") or {}
+        set_override("solo-no5h", no_5h_window=True, now=base_now)
+        set_override("solo-no5h", no_5h_window=False, now=base_now)
+        raw_after_solo = _load_raw_overrides()
+        tests.append(("no_5h_window=False removes only the flag and drops empty override entries",
+                      "no_5h_window" not in cleared_no5h and cleared_no5h.get("weekly_rem_pct") == 76.0
+                      and "solo-no5h" not in raw_after_solo))
+        live_h5_rec = {"pool": "pi-ultra", "conf": "high", "weekly_rem_pct": 76.0,
+                       "window_5h_rem_pct": 63.0, "window_5h_resets_at": base_now + 7200}
+        applied_live_h5 = apply_overrides({"pi-ultra": live_h5_rec}, {"pi-ultra": {"no_5h_window": True}}, now=base_now)["pi-ultra"]
+        classified_live_h5 = classify_pool(applied_live_h5, now=base_now)
+        tests.append(("live finite 5h telemetry is not clobbered by no_5h_window=True",
+                      applied_live_h5.get("window_5h_rem_pct") == 63.0
+                      and applied_live_h5.get("window_5h_resets_at") == base_now + 7200
+                      and classified_live_h5.get("window_5h_rem_pct") == 63.0
+                      and classified_live_h5.get("five_hour_guard") not in ("", "NONE")))
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            rc_set = main(["set", "pi-ultra", "--no-5h-window"])
+        cli_set_entry = _load_raw_overrides().get("pi-ultra") or {}
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            rc_clear = main(["set", "pi-ultra", "--has-5h-window"])
+        cli_clear_entry = _load_raw_overrides().get("pi-ultra") or {}
+        cli_mutex_rejected = False
+        try:
+            with redirect_stderr(io.StringIO()):
+                main(["set", "pi-ultra", "--no-5h-window", "--has-5h-window"])
+        except SystemExit as exc:
+            cli_mutex_rejected = exc.code == 2
+        tests.append(("CLI --no-5h-window and --has-5h-window set/clear without numeric flags and are exclusive",
+                      rc_set == 0 and cli_set_entry.get("no_5h_window") is True
+                      and cli_set_entry.get("weekly_rem_pct") == 76.0
+                      and rc_clear == 0 and "no_5h_window" not in cli_clear_entry
+                      and cli_clear_entry.get("weekly_rem_pct") == 76.0
+                      and cli_mutex_rejected))
+        ov_bytes_before_conflict = open(_overrides_path(), "rb").read()
+        api_conflict_rejected = False
+        try:
+            set_override("pi-ultra", clear=True, no_5h_window=True, now=base_now)
+        except ValueError:
+            api_conflict_rejected = True
+        api_conflict_untouched = open(_overrides_path(), "rb").read() == ov_bytes_before_conflict
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as cli_clear_err:
+            rc_clear_no5h = main(["set", "pi-ultra", "--clear", "--no-5h-window"])
+        cli_no5h_untouched = open(_overrides_path(), "rb").read() == ov_bytes_before_conflict
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            rc_clear_has5h = main(["set", "pi-ultra", "--clear", "--has-5h-window"])
+        tests.append(("clear cannot combine with no_5h_window in API or CLI and leaves overrides untouched",
+                      api_conflict_rejected and api_conflict_untouched
+                      and rc_clear_no5h != 0 and cli_no5h_untouched
+                      and "set error:" in cli_clear_err.getvalue()
+                      and rc_clear_has5h != 0
+                      and open(_overrides_path(), "rb").read() == ov_bytes_before_conflict))
 
     scope_snap = {"collected_at": base_now, "pools": {
         "gpt-pi": _pacing_rec("gpt-pi", 20.0, wk_hrs=100.0, h5=15.0),
@@ -16156,6 +16266,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_set.add_argument("--5h-rem", dest="h5_rem", type=float, default=None)
     p_set.add_argument("--reset-hours", type=float, default=None)
     p_set.add_argument("--cooldown-min", type=float, default=None)
+    no5h_action = p_set.add_mutually_exclusive_group()
+    no5h_action.add_argument("--no-5h-window", action="store_true")
+    no5h_action.add_argument("--has-5h-window", action="store_true")
     reset_action = p_set.add_mutually_exclusive_group()
     reset_action.add_argument("--clear", action="store_true")
     reset_action.add_argument("--extra-reset-hours", type=float, default=None)
@@ -16352,6 +16465,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         try:
             if args.extra_reset_note and args.extra_reset_hours is None:
                 raise ValueError("--extra-reset-note requires --extra-reset-hours")
+            if args.clear and (args.no_5h_window or args.has_5h_window):
+                raise ValueError("cannot combine --clear with --no-5h-window or --has-5h-window")
             cur = time.time()
             with _overrides_lock():
                 if args.extra_reset_hours is not None:
@@ -16361,7 +16476,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     res = clear_extra_reset(args.pool, now=cur)
                 if (args.extra_reset_hours is None and not args.clear_extra_reset) or any(
                     v is not None for v in (args.weekly_rem, args.h5_rem, args.reset_hours, args.cooldown_min)
-                ):
+                ) or args.no_5h_window or args.has_5h_window:
                     res = set_override(
                         args.pool,
                         weekly_rem=args.weekly_rem,
@@ -16369,6 +16484,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         reset_hours=args.reset_hours,
                         cooldown_min=args.cooldown_min,
                         clear=args.clear,
+                        no_5h_window=(True if args.no_5h_window else (False if args.has_5h_window else None)),
                         now=cur,
                     )
         except (OSError, ValueError) as exc:
