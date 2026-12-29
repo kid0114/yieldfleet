@@ -109,6 +109,7 @@ yf budget --brief
 
 ## Why YieldFleet
 
+- **Set it once — routing adapts itself** — No static model tables, no hand-tuned YAML workflows, and no constant manual switching. As quotas, speeds, real outcomes, and new models move, routing adjusts automatically.
 - **See what’s expiring before it vanishes** — Rolling `5h/7d/14d/30d` headroom drives a continuous pacing curve (`λ`, `h_equiv`) that blends 5h scarcity (`50% → 20%`) into a `5h guard` separate from weekly `EXPIRING` surplus, so expiring quota gets used without burning burst limits.
 - **Never burns weak models on hard work. Never silently swaps what you pinned.** — A healthy-anchor quality gate enforces absolute `p_rank` burn floors (`L1 0.58`, `L2 0.68`, `L3 0.75`, `L4 0.80`); explicit pins run the agent you named or return an admission error, with a one-line facts-only notice on guarded pins.
 - **Learns from your runs, not benchmark tweets** — Bayesian `p_rank` updates online from real outcomes, latency, and timeouts, with `Established · Provisional · Est.` evidence labels and sample counts shown separately; workload latency calibration (`g_role ∈ [1.0, 2.5]`) and `--dynamic-timeout` adapt to how long your tasks actually take.
