@@ -2,9 +2,9 @@
 
 # YieldFleet：插件级动态经济性多 Agent 编排路由
 
-**插件级轻量接入，无需魔改客户端、无需代理中转**
+**不换你的终端，把每份订阅用到刀刃上。**
 
-专为包月编程订阅打造的**插件级**多 Agent 编排与**动态经济性**路由工具，直接挂载到本机已安装的 Claude Code、OpenAI Codex CLI、Kimi、OMP、Muse、Pi 与 Google Antigravity 上运行。不维护静态模型分配表、不经 HTTP 代理转发——围绕滚动 5 小时与周 / 双周 / 月额度动态计算各池真实边际成本，结合在线贝叶斯质量反馈（`p_rank`）、热 KV-Cache 粘性会话、跨模型家族审查、`L0–L4` 能力边界微基准与电脑 / 手机双端实时 WebUI。纯 Python 3.9+ 标准库，零外部依赖。
+你的编程订阅每隔 5 小时、每周都在清零，没用完就作废。YieldFleet 不魔改客户端、不做 HTTP 代理中转，直接作为**插件级**工具挂进 **Google Antigravity**、**Pi** 与你本机已登录的官方 CLI（Claude Code、OpenAI Codex CLI、Kimi、OMP、Muse），围绕滚动额度余量、在线贝叶斯质量反馈（`p_rank`）、热 KV-Cache 粘性会话、跨模型家族审查、`L0–L4` 能力边界微基准与电脑 / 手机双端 WebUI 动态派活。纯 Python 3.9+ 标准库，零外部依赖。
 
 <sub>插件级零入侵 &nbsp;|&nbsp; 动态经济性调度 &nbsp;|&nbsp; Antigravity 插件 · Pi Package · 独立 CLI &nbsp;|&nbsp; macOS · Linux · Windows 11</sub>
 

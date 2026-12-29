@@ -2,9 +2,9 @@
 
 # YieldFleet — Plugin-Level Dynamic Economic Multi-Agent Router
 
-**Drop-in plugin for flat-rate coding subscriptions — zero client fork, zero API proxy**
+**Keep your CLIs. Route every task smarter.**
 
-A **plugin-level** coding agent orchestrator and **dynamic economic** router for Claude Code, OpenAI Codex CLI, Kimi, OMP, Muse, Pi, and Google Antigravity. Instead of static model tables or metered proxy servers, it plugs directly into the official CLIs you already use — dynamically balancing rolling 5-hour and weekly/biweekly/monthly quota limits, live Bayesian quality (`p_rank`), warm KV-cache sticky sessions, cross-family code review, `L0–L4` capability-boundary probing, and a desktop/mobile WebUI. Pure Python 3.9+ standard library, zero external dependencies.
+Your coding subscriptions reset every 5 hours and every week — unused quota vanishes. YieldFleet drops directly into **Google Antigravity**, **Pi**, and the official CLIs you already use (Claude Code, OpenAI Codex CLI, Kimi, OMP, Muse) with **zero client fork and zero API proxy**, dynamically routing every task using rolling quota headroom, live Bayesian quality (`p_rank`), warm KV-cache sticky sessions, cross-family code review, `L0–L4` capability-boundary probing, and a desktop/mobile WebUI. Pure Python 3.9+ standard library, zero external dependencies.
 
 <sub>Plugin-Level &amp; Non-Invasive &nbsp;|&nbsp; Dynamic Economic Routing &nbsp;|&nbsp; Antigravity Plugin · Pi Package · Standalone CLI &nbsp;|&nbsp; macOS · Linux · Windows 11</sub>
 
