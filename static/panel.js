@@ -17095,7 +17095,7 @@
   const calNewer = (a, b) => !a ? b || null : !b ? a : calMs(b.ts) >= calMs(a.ts) ? b : a;
   function calMergeStatus(prev, next) {
     const refs = {};
-    ["tbench", "aa", "swebench_live"].forEach(source => {
+    ["tbench", "aa", "livebench"].forEach(source => {
       const ref = calNewer(prev?.external_refs?.[source], calObj(next?.external_refs?.[source]));
       if (ref) refs[source] = ref;
     });
@@ -17630,8 +17630,9 @@
     const save = !cal.agentId
       ? `<p class="cal-disclaimer">${esc(tr("Save the agent first to keep this reference.", "先保存代理后即可保存该参考。"))}</p>`
       : `<div class="cal-actions"><button type="button" class="btn sm" id="fCalibSaveRefBtn" data-cal-key="save-ref"${saved || cal.savingRef || !snapshotId ? " disabled" : ""}>${esc(saved ? tr("Reference saved ✓", "参考已保存 ✓") : cal.savingRef ? tr("Saving…", "保存中…") : tr("Confirm & save reference", "确认保存参考"))}</button></div>`;
+    const effortText = effort && effort !== "unknown" ? `${tr("effort", "档位")} ${effort}` : "";
     return `<div class="cal-pos">
-      <div class="cal-pos-score tabular"><b>${esc(calScore({ score: pos.target_score ?? row.score, ci95: pos.target_ci95 ?? row.ci95 }))}</b><span>${esc([`${tr("effort", "档位")} ${effort || "unknown"}`, harness].filter(Boolean).join(" · "))}</span>${rank ? `<span>${esc(rank)}</span>` : ""}</div>
+      <div class="cal-pos-score tabular"><b>${esc(calScore({ score: pos.target_score ?? row.score, ci95: pos.target_ci95 ?? row.ci95 }))}</b><span>${esc([effortText, harness].filter(Boolean).join(" · "))}</span>${rank ? `<span>${esc(rank)}</span>` : ""}</div>
       ${anchors ? `<div class="cal-anchors">${anchors}</div>` : ""}
       <div class="cal-pos-status${pos.status === "discordant" ? " is-warn" : ""}">${esc(calPositionStatus(pos))}</div>
       ${pos.cohort_note ? `<p class="cal-disclaimer">${esc(pos.cohort_note)}</p>` : ""}
@@ -17647,7 +17648,8 @@
     if (cal.fetching === cal.source) return `<span class="cal-spin" aria-hidden="true"></span><span>${esc(tr("Fetching leaderboard…", "正在获取榜单…"))}</span>`;
     if (!available) return `<span>${esc(tr("Not fetched yet. Click Auto-fetch to pull the leaderboard.", "尚未获取，点击「自动获取」拉取榜单。"))}</span>`;
     const edition = String(feed.edition || "");
-    const badge = [/^\d/.test(edition) ? `v${edition}` : edition, feed.as_of,
+    const showAsOf = feed.as_of && !edition.includes(String(feed.as_of)) ? feed.as_of : "";
+    const badge = [/^\d/.test(edition) ? `v${edition}` : edition, showAsOf,
       finite(feed.row_count) ? tr(`${feed.row_count} rows`, `${feed.row_count} 条`) : ""].filter(Boolean).join(" · ");
     const changed = data?.edition_changed || feed.edition_changed;
     const prev = data?.prev_edition || feed.prev_edition;

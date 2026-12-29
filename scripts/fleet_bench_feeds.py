@@ -4,7 +4,7 @@
 Sources
   tbench        Terminal-Bench leaderboard embedded in the www.tbench.ai page (primary).
   aa            Artificial Analysis Coding Agent Index (artificialanalysis.ai/agents/coding).
-  swebench_live SWE-bench-Live reports JSONL (swe-bench-live.github.io).
+  livebench     LiveBench 2.0 coding leaderboard CSV (livebench.ai, auto-discovers latest release).
 
 Nothing here runs on import and only `refresh_source()` touches the network. Parsed rows
 are cached as immutable snapshots:
@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import csv
+import datetime
 import difflib
 import hashlib
 import http.client
@@ -51,15 +53,15 @@ if SCRIPT_DIR not in sys.path:
 
 import fleet_compat  # noqa: E402
 
-SOURCES = ('tbench', 'aa', 'swebench_live')
+SOURCES = ('tbench', 'aa', 'livebench')
 ALLOWED_HOSTS = (
     'www.tbench.ai', 'tbench.ai',
-    'artificialanalysis.ai', 'www.artificialanalysis.ai', 'swe-bench-live.github.io',
+    'artificialanalysis.ai', 'www.artificialanalysis.ai', 'livebench.ai',
 )
 SOURCE_URLS = {
     'tbench': 'https://www.tbench.ai/',
     'aa': 'https://artificialanalysis.ai/agents/coding',
-    'swebench_live': 'https://swe-bench-live.github.io/reports-0605.jsonl',
+    'livebench': 'https://livebench.ai/',
 }
 
 SCHEMA_VERSION = 1
@@ -75,7 +77,7 @@ KEEP_SNAPSHOTS = 2
 STALE_STAGING_S = 3600
 
 MB = 1024 * 1024
-MAX_BYTES = {'tbench': 10 * MB, 'aa': 10 * MB, 'swebench_live': 5 * MB}
+MAX_BYTES = {'tbench': 10 * MB, 'aa': 10 * MB, 'livebench': 5 * MB}
 MAX_CACHE_JSON = 1 * MB
 MAX_CACHE_ROWS = 32 * MB
 MATCH_CACHE_NAME = 'new_model_matches.json'
@@ -92,7 +94,7 @@ TIERS = ('L0', 'L1', 'L2', 'L3', 'L4')
 Z95 = 1.96
 SCORE_EPS = 1e-6
 
-_SNAPSHOT_RE = re.compile(r'(tbench|aa|swebench_live)@([0-9]{4}-[0-9]{2}-[0-9]{2}|undated)#([0-9a-f]{12})')
+_SNAPSHOT_RE = re.compile(r'(tbench|aa|livebench)@([0-9]{4}-[0-9]{2}-[0-9]{2}|undated)#([0-9a-f]{12})')
 _DATE_RE = re.compile(r'([0-9]{4})-([0-9]{2})-([0-9]{2})(?![0-9])')
 _NUMBER_RE = re.compile(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?')
 
@@ -516,66 +518,107 @@ def _parse_aa(body: bytes) -> Dict[str, Any]:
     }
 
 
-def _parse_swebench_live(body: bytes) -> Dict[str, Any]:
-    """Parse SWE-bench-Live reports JSONL (multi-language cohorts tagged in harness)."""
+def _parse_livebench(body: bytes, *, release: str = '') -> Dict[str, Any]:
+    """Parse LiveBench 2.0 table.csv rows (model, coding score 0..100)."""
     try:
-        lines = [line.strip() for line in body.decode('utf-8').splitlines() if line.strip()]
+        text = body.decode('utf-8-sig')
     except UnicodeDecodeError:
-        raise FeedError('SWE-bench-Live JSONL could not be decoded') from None
+        raise FeedError('LiveBench CSV could not be decoded') from None
+    reader = csv.reader(io.StringIO(text, newline=''), strict=True)
+    date = '{}-{}-{}'.format(release[:4], release[4:6], release[6:8]) if re.fullmatch(r'20[0-9]{6}', release) else ''
     rows: List[Dict[str, Any]] = []
-    for line in lines:
-        if len(rows) >= MAX_ROWS:
-            raise FeedError('SWE-bench-Live JSONL has too many rows')
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            raise FeedError('SWE-bench-Live JSONL contains malformed JSON') from None
-        if not isinstance(obj, dict):
-            raise FeedError('SWE-bench-Live JSONL row must be an object')
-        name = obj.get('name')
-        subset = obj.get('set')
-        total = obj.get('total')
-        resolved = obj.get('resolved')
-        if not isinstance(name, str) or not name.strip() or not isinstance(subset, str) or not subset.strip():
-            raise FeedError('SWE-bench-Live row missing name or set')
-        if type(total) is not int or total <= 0:
-            raise FeedError('SWE-bench-Live row has invalid total')
-        if isinstance(resolved, list):
-            resolved_n = len(resolved)
-        elif type(resolved) is int:
-            resolved_n = resolved
-        else:
-            raise FeedError('SWE-bench-Live row has invalid resolved count')
-        if not 0 <= resolved_n <= total:
-            raise FeedError('SWE-bench-Live resolved count out of range')
-        if ' + ' in name:
-            agent, rest = name.split(' + ', 1)
-        else:
-            agent, rest = 'unknown', name
-        model_part, effort_part = _split_trailing_paren(rest)
-        effort = _normalize_effort(effort_part) if effort_part else 'unknown'
-        model_name = model_part or rest[:300].strip()
-        harness = '{} [{}]'.format(agent.strip() or 'unknown', subset.strip().lower())
-        rows.append(_make_row(
-            label='{} [{}]'.format(name.strip(), subset.strip().lower()),
-            model=model_name, effort=effort, harness=harness,
-            score=100.0 * resolved_n / total, ci95=None, stderr=None, cost_usd=None,
-            date=_date(obj.get('date')), verified=True))
+    try:
+        header = next(reader, None)
+        if not header or 'model' not in header or 'coding' not in header:
+            raise FeedError('LiveBench CSV is missing model or coding column')
+        if header.count('model') != 1 or header.count('coding') != 1:
+            raise FeedError('LiveBench CSV has duplicate model or coding columns')
+        if len(header) > 256:
+            raise FeedError('LiveBench CSV header has too many columns')
+        model_idx, coding_idx = header.index('model'), header.index('coding')
+        for index, row in enumerate(reader, 1):
+            if index > MAX_ROWS:
+                raise FeedError('LiveBench CSV has too many rows')
+            if not row or not any(cell.strip() for cell in row):
+                continue
+            if len(row) != len(header):
+                raise FeedError('LiveBench CSV row width does not match the header')
+            coding_cell = row[coding_idx].strip()
+            if not coding_cell:
+                continue
+            model = row[model_idx].strip()
+            score = _num(coding_cell)
+            if score is None:
+                raise FeedError('LiveBench CSV has a non-numeric coding score')
+            if not 0.0 <= score <= 100.0:
+                raise FeedError('LiveBench CSV coding score is outside 0..100')
+            rows.append(_make_row(
+                label=model, model=model, effort='unknown', harness='LiveBench 2.0',
+                score=score, ci95=None, stderr=None, cost_usd=None,
+                date=date, verified=None))
+    except csv.Error:
+        raise FeedError('LiveBench CSV is malformed') from None
     if len(rows) < MIN_ROWS:
-        raise FeedError('SWE-bench-Live JSONL yielded fewer than {} rows'.format(MIN_ROWS))
+        raise FeedError('LiveBench CSV yielded fewer than {} rows'.format(MIN_ROWS))
+    edition = '2.0 coding ({})'.format(date) if date else '2.0 coding'
     return {
-        'benchmark': 'SWE-bench-Live', 'edition': 'Multi-lang',
-        'metric': 'task resolution rate', 'cost_basis': 'none',
-        'source_updated_at': max(r['date'] for r in rows),
-        'attribution': 'SWE-bench-Live (swe-bench-live.github.io)',
+        'benchmark': 'LiveBench 2.0', 'metric': 'coding', 'edition': _clean_text(edition),
+        'cost_basis': None,
+        'source_member': 'data/{}/table.csv'.format(release) if release else 'table.csv',
+        'source_updated_at': date, 'attribution': 'LiveBench 2.0 (livebench.ai)',
         'rows': rows,
     }
+
+
+def _livebench_js_url(home_html: bytes) -> str:
+    match = re.search(r'src="(?:\./|/)?(static/js/main\.[A-Za-z0-9_-]+\.js)"',
+                      home_html.decode('utf-8', 'replace'))
+    if not match:
+        raise FeedError('LiveBench homepage has no main JS bundle URL')
+    return _check_url('https://livebench.ai/' + match.group(1))
+
+
+def _valid_release_date(token: str) -> bool:
+    if not re.fullmatch(r'20[0-9]{6}', token):
+        return False
+    try:
+        datetime.date(int(token[:4]), int(token[4:6]), int(token[6:8]))
+    except ValueError:
+        return False
+    return True
+
+
+def _livebench_latest_release(js_body: bytes) -> str:
+    text = js_body.decode('utf-8', 'replace')
+    dates: List[str] = []
+    pos = 0
+    while True:
+        start = text.find('Yt=[', pos)
+        if start == -1:
+            break
+        end = text.find(']', start + 4)
+        if end == -1:
+            break  # No closing bracket remains after this point either.
+        if end - start <= 65536:
+            dates.extend(re.findall(r'20[0-9]{6}', text[start + 4:end]))
+        pos = end + 1
+    if not dates:
+        idx = text.find('RELEASE_IDS')
+        if idx != -1:
+            seg_start = text.find('[', idx, idx + 128)
+            seg_end = text.find(']', seg_start + 1) if seg_start != -1 else -1
+            if seg_start != -1 and seg_end != -1 and seg_end - seg_start <= 65536:
+                dates = re.findall(r'20[0-9]{6}', text[seg_start + 1:seg_end])
+    valid_dates = [d for d in dates if _valid_release_date(d)]
+    if not valid_dates:
+        raise FeedError('LiveBench JS bundle has no release dates')
+    return max(valid_dates)
 
 
 _PARSERS = {
     'tbench': _parse_tbench,
     'aa': _parse_aa,
-    'swebench_live': _parse_swebench_live,
+    'livebench': _parse_livebench,
 }
 
 
@@ -705,8 +748,8 @@ def _default_fetcher(url: str, headers: Dict[str, str]) -> Tuple[int, bytes, Dic
     """GET with manual redirects: every hop is allowlisted and all hops share one deadline."""
     parsed_url = urllib.parse.urlsplit(url)
     host_l, path_l = (parsed_url.hostname or '').lower(), parsed_url.path.lower()
-    if path_l.endswith('.jsonl'):
-        cap = MAX_BYTES['swebench_live']
+    if host_l == 'livebench.ai':
+        cap = MAX_BYTES['livebench']
     elif 'artificialanalysis.ai' in host_l:
         cap = MAX_BYTES['aa']
     else:
@@ -941,6 +984,9 @@ def _commit(source: str, parsed: Optional[Dict[str, Any]], validators: Dict[str,
                 'fetched_at': now, 'etag': validators.get('etag', ''),
                 'last_modified': validators.get('last-modified', ''),
             }
+            if source == 'livebench':
+                current['csv_etag'] = _clean_text(validators.get('csv_etag', ''), 256)
+                current['csv_last_modified'] = _clean_text(validators.get('csv_last_modified', ''), 256)
             _write_file(os.path.join(staging, 'current.json'), _dump(current) + '\n')
             fleet_compat.atomic_replace(os.path.join(staging, 'current.json'),
                                         os.path.join(source_dir, 'current.json'))
@@ -988,7 +1034,7 @@ def refresh_source(source: str, *, force: bool = False, budget_dir: Optional[str
             result.update(_describe(before), ok=True, cached=True, error=None)
             return result
 
-        accept = 'text/plain' if source == 'swebench_live' else 'text/html'
+        accept = 'text/html'
         headers = {'User-Agent': USER_AGENT, 'Accept-Encoding': 'identity', 'Accept': accept}
         if before and pointer.get('parser_version') == PARSER_VERSION:
             for header, key in (('If-None-Match', 'etag'), ('If-Modified-Since', 'last_modified')):
@@ -1000,14 +1046,77 @@ def refresh_source(source: str, *, force: bool = False, budget_dir: Optional[str
         if status == 304 and before:
             validators = {'etag': response.get('etag') or str(pointer.get('etag') or ''),
                           'last-modified': str(pointer.get('last_modified') or '')}
-            _commit(source, None, validators, moment, budget_dir, before['manifest']['snapshot_id'])
-            result.update(cached=True, not_modified=True)
+            if source == 'livebench':
+                member = before['manifest'].get('source_member')
+                match = re.fullmatch(r'data/(20[0-9]{6})/table\.csv', member) if isinstance(member, str) else None
+                if not match:
+                    raise FeedError('LiveBench snapshot has no revalidatable CSV source')
+                release = match.group(1)
+                fetch = fetcher or _default_fetcher
+                csv_req_headers = {'User-Agent': USER_AGENT, 'Accept-Encoding': 'identity', 'Accept': 'text/csv'}
+                for header, key in (('If-None-Match', 'csv_etag'), ('If-Modified-Since', 'csv_last_modified')):
+                    if isinstance(pointer.get(key), str) and pointer[key]:
+                        csv_req_headers[header] = pointer[key]
+                csv_url = _check_url('https://livebench.ai/' + str(member))
+                csv_status, csv_body, csv_raw = fetch(csv_url, _safe_headers(csv_req_headers))
+                csv_resp = {str(k).lower(): _clean_text(v, 256) for k, v in dict(csv_raw or {}).items()}
+                if csv_status == 304:
+                    validators['csv_etag'] = csv_resp.get('etag') or str(pointer.get('csv_etag') or '')
+                    validators['csv_last_modified'] = str(pointer.get('csv_last_modified') or '')
+                    _commit(source, None, validators, moment, budget_dir, before['manifest']['snapshot_id'])
+                    result.update(cached=True, not_modified=True)
+                elif csv_status == 200:
+                    if not isinstance(csv_body, bytes) or len(csv_body) > MAX_BYTES['livebench']:
+                        raise FeedError('response exceeds the size limit')
+                    if csv_resp.get('content-encoding', 'identity').lower() not in ('', 'identity'):
+                        raise FeedError('unexpected content encoding')
+                    validators['csv_etag'] = csv_resp.get('etag', '')
+                    validators['csv_last_modified'] = csv_resp.get('last-modified', '')
+                    _commit(source, _parse_livebench(csv_body, release=release), validators, moment, budget_dir)
+                else:
+                    raise FeedError('unexpected HTTP status {} for LiveBench CSV'.format(int(csv_status)))
+            else:
+                _commit(source, None, validators, moment, budget_dir, before['manifest']['snapshot_id'])
+                result.update(cached=True, not_modified=True)
         elif status == 200:
             if not isinstance(body, bytes) or len(body) > MAX_BYTES[source]:
                 raise FeedError('response exceeds the size limit')
             if response.get('content-encoding', 'identity').lower() not in ('', 'identity'):
                 raise FeedError('unexpected content encoding')
-            _commit(source, _PARSERS[source](body), response, moment, budget_dir)
+            if source == 'livebench':
+                head = body.lstrip()[:64].lower()
+                if b'static/js/main.' in body or head.startswith((b'<!', b'<html')):
+                    fetch = fetcher or _default_fetcher
+                    js_url = _livebench_js_url(body)
+                    js_status, js_body, js_raw = fetch(js_url, _safe_headers({
+                        'User-Agent': USER_AGENT, 'Accept-Encoding': 'identity',
+                        'Accept': 'application/javascript'}))
+                    js_headers = {str(k).lower(): _clean_text(v, 256) for k, v in dict(js_raw or {}).items()}
+                    if js_status != 200:
+                        raise FeedError('unexpected HTTP status {} for LiveBench JS'.format(int(js_status)))
+                    if not isinstance(js_body, bytes) or len(js_body) > MAX_BYTES['livebench']:
+                        raise FeedError('response exceeds the size limit')
+                    if js_headers.get('content-encoding', 'identity').lower() not in ('', 'identity'):
+                        raise FeedError('unexpected content encoding')
+                    release = _livebench_latest_release(js_body)
+                    csv_url = _check_url('https://livebench.ai/data/{}/table.csv'.format(release))
+                    csv_status, csv_body, csv_raw = fetch(csv_url, _safe_headers({
+                        'User-Agent': USER_AGENT, 'Accept-Encoding': 'identity', 'Accept': 'text/csv'}))
+                    csv_headers = {str(k).lower(): _clean_text(v, 256) for k, v in dict(csv_raw or {}).items()}
+                    if csv_status != 200:
+                        raise FeedError('unexpected HTTP status {} for LiveBench CSV'.format(int(csv_status)))
+                    if not isinstance(csv_body, bytes) or len(csv_body) > MAX_BYTES['livebench']:
+                        raise FeedError('response exceeds the size limit')
+                    if csv_headers.get('content-encoding', 'identity').lower() not in ('', 'identity'):
+                        raise FeedError('unexpected content encoding')
+                    csv_validators = dict(
+                        response, csv_etag=csv_headers.get('etag', ''),
+                        csv_last_modified=csv_headers.get('last-modified', ''))
+                    _commit(source, _parse_livebench(csv_body, release=release), csv_validators, moment, budget_dir)
+                else:
+                    _commit(source, _parse_livebench(body), response, moment, budget_dir)
+            else:
+                _commit(source, _PARSERS[source](body), response, moment, budget_dir)
         else:
             raise FeedError('unexpected HTTP status {}'.format(int(status)))
         after = load_current_snapshot(source, budget_dir=budget_dir)
@@ -1698,18 +1807,57 @@ def _test_parsers(check: Any, raises: Any) -> None:
     check('aa: deduplicates repeated ids across rows and benchmarkRows', lambda: (
         len(_parse_aa(('<script>self.__next_f.push([1,' + json.dumps(
             '"rows":' + json.dumps(aa_rows[:2]) + ',"benchmarkRows":' + json.dumps(aa_rows)) + '])</script>').encode('utf-8'))['rows']) == 10))
-    sbl_lines = [
-        json.dumps({'name': 'AgentX + Model-{} (xhigh)'.format(i), 'set': 'lite' if i < 5 else 'java',
-                    'total': 100, 'resolved': list(range(40 + i)) if i % 2 == 0 else 40 + i, 'date': '2026-12-21'})
-        for i in range(10)
-    ]
-    sbl_parsed = _parse_swebench_live('\n'.join(sbl_lines).encode('utf-8'))
-    check('swebench_live: parses list and int resolved counts with cohort-scoped harness', lambda: (
-        len(sbl_parsed['rows']) == 10 and sbl_parsed['rows'][0]['score'] == 40.0
-        and sbl_parsed['rows'][0]['harness'] == 'AgentX [lite]'
-        and sbl_parsed['rows'][9]['harness'] == 'AgentX [java]'
-        and sbl_parsed['rows'][0]['effort'] == 'xhigh'
-        and sbl_parsed['source_updated_at'] == '2026-12-21'))
+    lb_csv = ('model,coding,math\n' + '\n'.join(
+        'GPT-5.2-{},{}.5,90'.format(i, 60 + i) for i in range(11)) + '\nModelBlank,,90\n\n').encode('utf-8')
+    check('livebench: blank coding cells and blank lines are skipped and a model is required', lambda: (
+        len(_parse_livebench(lb_csv, release='20261216')['rows']) == 11
+        and raises(lambda: _parse_livebench(('model,coding\n' + '\n'.join(
+            'm{},50'.format(i) for i in range(10)) + '\n,55\n').encode('utf-8'), release='20261216'))))
+    lb_parsed = _parse_livebench(lb_csv, release='20261216')
+    check('livebench: parses CSV coding scores with release metadata', lambda: (
+        len(lb_parsed['rows']) == 11 and lb_parsed['edition'] == '2.0 coding (2026-12-16)'
+        and lb_parsed['rows'][0]['date'] == '2026-12-16'
+        and lb_parsed['rows'][0]['harness'] == 'LiveBench 2.0'
+        and lb_parsed['rows'][0]['effort'] == 'unknown'
+        and lb_parsed['rows'][0]['model_label'] == 'GPT-5.2-0'
+        and lb_parsed['rows'][0]['canonical_model'] == 'gpt-5.2-0'
+        and lb_parsed['rows'][0]['verified'] is None
+        and lb_parsed['source_member'] == 'data/20261216/table.csv'
+        and _parse_livebench(lb_csv)['edition'] == '2.0 coding'
+        and _parse_livebench(lb_csv)['rows'][0]['date'] == ''))
+    lb_good_rows = '\n'.join('m{},50'.format(i) for i in range(10))
+    check('livebench: rejects non-numeric and out-of-range coding scores', lambda: all(
+        raises(lambda bad=bad: _parse_livebench(('model,coding\n' + lb_good_rows + '\n' + bad + '\n').encode('utf-8')))
+        for bad in ('bad,abc', 'bad,nan', 'bad,inf', 'bad,-1', 'bad,100.5')))
+    check('livebench: rejects missing coding column and too few rows', lambda: (
+        raises(lambda: _parse_livebench(('model,score\n' + lb_good_rows + '\n').encode('utf-8')), 'coding')
+        and raises(lambda: _parse_livebench(('model,coding\n' + '\n'.join(
+            'm{},50'.format(i) for i in range(9)) + '\n').encode('utf-8')), 'fewer than 10')))
+    check('livebench: rejects duplicate required headers and wide headers', lambda: (
+        raises(lambda: _parse_livebench(('model,model,coding\n' + lb_good_rows + '\n').encode('utf-8')), 'duplicate')
+        and raises(lambda: _parse_livebench(('model,coding,coding\n' + lb_good_rows + '\n').encode('utf-8')), 'duplicate')
+        and raises(lambda: _parse_livebench((
+            'model,coding,' + ','.join('c{}'.format(i) for i in range(255)) + '\n'
+            + '\n'.join('m{},50,{}'.format(i, ','.join(['1'] * 255)) for i in range(10)) + '\n').encode('utf-8')),
+            'too many columns')))
+    check('livebench: rejects short or wide mismatched data rows', lambda: (
+        raises(lambda: _parse_livebench(('model,coding,extra\n' + lb_good_rows.replace(',50', ',50,x') + '\nshort,50\n').encode('utf-8')), 'width')
+        and raises(lambda: _parse_livebench(('model,coding\n' + lb_good_rows + '\nwide,50,extra\n').encode('utf-8')), 'width')))
+    lb_html = b'<html><body><script type="module" src="./static/js/main.Abc_123-x.js"></script></body></html>'
+    lb_js = b'const x=1;Yt=["20260601","20261216","20260101"];function f(){}'
+    check('livebench: discovers main JS bundle URL and latest release', lambda: (
+        _livebench_js_url(lb_html) == 'https://livebench.ai/static/js/main.Abc_123-x.js'
+        and _livebench_js_url(b'<script src="/static/js/main.Z9.js"></script>') == 'https://livebench.ai/static/js/main.Z9.js'
+        and _livebench_latest_release(lb_js) == '20261216'
+        and _livebench_latest_release(b'const RELEASE_IDS=["20260101","20260202"];') == '20260202'))
+    check('livebench: rejects missing JS bundle URL or release list', lambda: (
+        raises(lambda: _livebench_js_url(b'<html>no script</html>'), 'JS bundle')
+        and raises(lambda: _livebench_latest_release(b'const other=[1,2,3];'), 'release')))
+    check('livebench: unclosed repeated Yt=[ rejects in linear time and skips invalid dates', lambda: (
+        raises(lambda: _livebench_latest_release(('Yt=[' * 50000).encode('ascii')), 'release')
+        and _livebench_latest_release(
+            b'x Yt=["20261216" junk Yt=["20269999","20261220","20271345","20260229","20240101"]') == '20261220'
+        and _livebench_latest_release(b'Yt=["20261216","20269999"]') == '20261216'))
 
 
 def _test_cache(check: Any, raises: Any, serve: Any, td: str) -> None:
@@ -1851,24 +1999,95 @@ def _test_cache(check: Any, raises: Any, serve: Any, td: str) -> None:
         stream.write(_dump({'schema_version': SCHEMA_VERSION, 'fetched_at': 1.0, 'snapshot_id': '../../x'}))
     check('load: pointer to an unsafe id fails closed', lambda: load_current_snapshot('tbench') is None)
 
-    sbl_lines = [
-        json.dumps({'name': 'AgentX + Model-{} (high)'.format(i), 'set': 'lite',
-                    'total': 100, 'resolved': 40 + i, 'date': '2026-12-21'})
-        for i in range(12)
-    ]
-    jsonl_a = ('\n'.join(sbl_lines) + '\n').encode('utf-8')
-    jsonl_b = ('\n'.join(reversed(sbl_lines)) + '\n').encode('utf-8')
-    sbl_dir = os.path.join(td, 'sbl')
-    first = refresh_source('swebench_live', budget_dir=sbl_dir, fetcher=serve(jsonl_a), now=1000.0)
-    second = refresh_source('swebench_live', force=True, budget_dir=sbl_dir, fetcher=serve(jsonl_b), now=2000.0)
-    check('swebench_live: reversed JSONL with identical rows keeps the snapshot id', lambda: (
+    lb_header = 'model,coding\n'
+    lb_rows = ['GPT-5.2-{} (high),{}.25'.format(i, 50 + i) for i in range(12)]
+    csv_a = (lb_header + '\n'.join(lb_rows) + '\n').encode('utf-8')
+    csv_b = (lb_header + '\n'.join(reversed(lb_rows)) + '\n').encode('utf-8')
+    lb_home = b'<!DOCTYPE html><script src="./static/js/main.hash99.js"></script>'
+    lb_js_body = b'var Yt=["20251001","20261216","20260301"];'
+
+    def lb_hop_fetch(csv_body: bytes, calls: List[Tuple[str, Dict[str, str]]]) -> Fetcher:
+        def fetch(url: str, hdrs: Dict[str, str]) -> Tuple[int, bytes, Dict[str, str]]:
+            calls.append((url, hdrs))
+            if url == 'https://livebench.ai/':
+                return 200, lb_home, {'ETag': '"lb-1"'}
+            if url == 'https://livebench.ai/static/js/main.hash99.js':
+                return 200, lb_js_body, {}
+            if url == 'https://livebench.ai/data/20261216/table.csv':
+                return 200, csv_body, {'ETag': '"csv-1"', 'Last-Modified': 'Wed, 16 Dec 2026 00:00:00 GMT'}
+            return 404, b'', {}
+        return fetch
+
+    lb_dir = os.path.join(td, 'lb')
+    calls_a: List[Tuple[str, Dict[str, str]]] = []
+    first = refresh_source('livebench', budget_dir=lb_dir, fetcher=lb_hop_fetch(csv_a, calls_a), now=1000.0)
+    calls_b: List[Tuple[str, Dict[str, str]]] = []
+    second = refresh_source('livebench', force=True, budget_dir=lb_dir,
+                            fetcher=lb_hop_fetch(csv_b, calls_b), now=2000.0)
+    check('livebench: 3-hop HTML -> JS -> CSV discovery fetches expected URLs and headers', lambda: (
+        len(calls_a) == 3
+        and calls_a[0][1].get('Accept') == 'text/html'
+        and calls_a[1][1].get('Accept') == 'application/javascript'
+        and calls_a[2][1].get('Accept') == 'text/csv'
+        and all('If-None-Match' not in h for _u, h in calls_a[1:])
+        and first['edition'] == '2.0 coding (2026-12-16)' and first['as_of'] == '2026-12-16'))
+    check('livebench: reversed CSV with identical rows keeps the snapshot id', lambda: (
         first['ok'] and second['ok'] and not second['changed']
         and first['snapshot_id'] == second['snapshot_id'] and second['fetched_at'] == 2000.0))
+    check('livebench: 3-hop discovery persists CSV validators alongside homepage validators', lambda: (
+        _read_pointer('livebench', lb_dir).get('etag') == '"lb-1"'
+        and _read_pointer('livebench', lb_dir).get('csv_etag') == '"csv-1"'))
+
+    csv_304_calls: List[Tuple[str, Dict[str, str]]] = []
+
+    def both_304(url: str, hdrs: Dict[str, str]) -> Tuple[int, bytes, Dict[str, str]]:
+        csv_304_calls.append((url, hdrs))
+        return (304, b'', {'ETag': '"csv-1"'}) if url.endswith('table.csv') else (304, b'', {'ETag': '"lb-1"'})
+
+    not_mod = refresh_source('livebench', force=True, budget_dir=lb_dir, fetcher=both_304, now=3000.0)
+    check('livebench: homepage 304 + CSV 304 revalidates CSV and renews freshness cleanly', lambda: (
+        not_mod['ok'] and not_mod['not_modified'] and not not_mod['changed']
+        and len(csv_304_calls) == 2 and not_mod['fetched_at'] == 3000.0
+        and csv_304_calls[0][1].get('If-None-Match') == '"lb-1"'
+        and csv_304_calls[1][1].get('If-None-Match') == '"csv-1"'
+        and csv_304_calls[1][1].get('Accept') == 'text/csv'
+        and _read_pointer('livebench', lb_dir).get('csv_etag') == '"csv-1"'))
+
+    csv_c = (lb_header + '\n'.join(
+        'GPT-5.2-{} (high),{}.75'.format(i, 80 + i) for i in range(12)) + '\n').encode('utf-8')
+    csv_200_calls: List[Tuple[str, Dict[str, str]]] = []
+
+    def csv_200_fetch(url: str, hdrs: Dict[str, str]) -> Tuple[int, bytes, Dict[str, str]]:
+        csv_200_calls.append((url, hdrs))
+        return ((200, csv_c, {'ETag': '"csv-2"'}) if url.endswith('table.csv')
+                else (304, b'', {'ETag': '"lb-1"'}))
+
+    csv_changed = refresh_source('livebench', force=True, budget_dir=lb_dir, fetcher=csv_200_fetch, now=4000.0)
+    saved_after = load_current_snapshot('livebench', budget_dir=lb_dir)
+    check('livebench: homepage 304 + CSV 200 publishes updated snapshot and CSV validators', lambda: (
+        csv_changed['ok'] and not csv_changed['not_modified'] and csv_changed['changed']
+        and csv_changed['snapshot_id'] != not_mod['snapshot_id']
+        and len(csv_200_calls) == 2 and csv_200_calls[1][1].get('If-None-Match') == '"csv-1"'
+        and saved_after is not None and saved_after['rows'][0]['score'] == 80.75
+        and _read_pointer('livebench', lb_dir).get('csv_etag') == '"csv-2"'
+        and _read_pointer('livebench', lb_dir).get('etag') == '"lb-1"'))
+
+    def home_304_csv_down(url: str, hdrs: Dict[str, str]) -> Tuple[int, bytes, Dict[str, str]]:
+        return (500, b'', {}) if url.endswith('table.csv') else (304, b'', {})
+
+    csv_down = refresh_source('livebench', force=True, budget_dir=lb_dir, fetcher=home_304_csv_down, now=5000.0)
+    check('livebench: homepage 304 + CSV failure keeps prior snapshot as stale fallback', lambda: (
+        not csv_down['ok'] and csv_down['stale_fallback']
+        and csv_down['snapshot_id'] == csv_changed['snapshot_id'] and csv_down['fetched_at'] == 4000.0))
+    direct = refresh_source('livebench', force=True, budget_dir=os.path.join(td, 'lb-direct'),
+                            fetcher=serve(csv_a), now=1000.0)
+    check('livebench: direct CSV body without HTML falls through to CSV parser', lambda: (
+        direct['ok'] and direct['row_count'] == 12 and direct['edition'] == '2.0 coding'))
 
     all_res = refresh_source('all', force=True, budget_dir=os.path.join(td, 'other'), fetcher=lambda url, _h: (
-        (200, jsonl_a, {}) if url.endswith('.jsonl') else (500, b'', {})))
+        (200, csv_a, {}) if url.startswith('https://livebench.ai/') else (500, b'', {})))
     check('refresh all: sources succeed and fail independently', lambda: (
-        not all_res['ok'] and all_res['sources']['swebench_live']['ok']
+        not all_res['ok'] and all_res['sources']['livebench']['ok']
         and not all_res['sources']['tbench']['ok']))
     check('refresh: unknown source is a structured error', lambda: (
         refresh_source('../x', fetcher=_mock_raise(AssertionError()))['error'] == 'unknown source'))

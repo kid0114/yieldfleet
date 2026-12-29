@@ -223,7 +223,7 @@ flowchart LR
 - **增量 `L0` 查检层级：** 在完全不破坏 `L1–L4` 契约与 `4×5` 调度阶梯的前提下，允许 `scout`（及自定义 `min_tier=1` 角色）显式指定 `--complexity-tier L0`，用于纯查书、检索、摘要任务；在 `fast-task`、`project-coding`、`review` 与 `advisor` 门槛下严格拒绝。
 - **按需本地微基准（`yf benchmark` / `yf bench`）：** 零后台 Token 消耗。在隔离临时目录与 `--stateless` 模式下运行 [`defaults/benchmark_probes.json`](defaults/benchmark_probes.json) 中 5 道零网络、确定性自动评分探针（`L0-lookup`、`L1-format`、`L2-bugfix`、`L3-invariant`、`L4-audit`），采用 Worker 优先边界评估，不因缺少 `L4` 惩罚快速 `L0/L1/L2` 模型。
 - **低权重衰减先验，绝不永久覆盖实测：** 实测结果写入 `$AGY_BUDGET_DIR/benchmarks.jsonl`（`ev: "micro_bench"`）。仅**同思考档精确匹配的 `micro_bench` 记录**会在模型尚无本地评级（`local_rated_count == 0`）时以钳位权重 `k_bench ∈ [0.5, 3.0]` 微调初始先验（严禁把 `xhigh` 外推到 `low`、严禁旧通用记录兜底，并自动忽略别名漂移后的过期记录与超时档位），保持 **`估算`**（`Est.`）标注；一旦产生真实评级，立即由本地实测主导。
-- **免 Key 自动拉榜与相对锚点区间定位（路由有效权重 = `0`）：** 手动点击「自动获取」或运行 `yf benchmark refresh`，从 **`tbench.ai`（Terminal-Bench）**、**Artificial Analysis Coding Agent Index（AA Coding）** 与 **SWE-bench-Live** 拉取最新快照至 `$AGY_BUDGET_DIR/benchmark-cache/<source>/`（原子切换、保留最近 `2` 版、`24h` 缓存 / `ETag`、零 `eval`）。确认保存的 `external_ref` 与手填 `external_hint` **绝不直接修改路由权重**，仅在同快照、同口径下展示相对你本机已注册锚点的高低/并列区间（CI 重叠判并列、Kendall $\tau_b$ 一致度诊断、绝不插值 `L2.7`）。
+- **免 Key 自动拉榜与相对锚点区间定位（路由有效权重 = `0`）：** 手动点击「自动获取」或运行 `yf benchmark refresh`，从 **`tbench.ai`（Terminal-Bench）**、**Artificial Analysis Coding Agent Index（AA Coding）** 与 **LiveBench 2.0**（`livebench.ai`）拉取最新快照至 `$AGY_BUDGET_DIR/benchmark-cache/<source>/`（原子切换、保留最近 `2` 版、`24h` 缓存 / `ETag`、零 `eval`）。确认保存的 `external_ref` 与手填 `external_hint` **绝不直接修改路由权重**，仅在同快照、同口径下展示相对你本机已注册锚点的高低/并列区间（CI 重叠判并列、Kendall $\tau_b$ 一致度诊断、绝不插值 `L2.7`）。
 - **同思考档与多思考档扫测：** 支持一次串行运行最多 3 个思考档位（扫测默认统一 `180s` 探针超时、区分 `✓ / ✕ / ⏱`、按 `arms[]` 并存不覆盖默认思考档基线）。
 
 ## 常用命令

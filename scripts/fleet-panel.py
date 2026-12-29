@@ -9790,7 +9790,7 @@ def run_self_tests() -> int:
                     summary_mixed = {
                         'tbench': {'available': False, 'age_s': None},
                         'aa': {'available': True, 'age_s': 10.0},
-                        'swebench_live': {'available': True, 'age_s': ttl + 10.0},
+                        'livebench': {'available': True, 'age_s': ttl + 10.0},
                     }
                     # Demand-driven server (poll=0) never auto-refreshes feeds.
                     srv.auto_refresh = True
@@ -9808,17 +9808,17 @@ def run_self_tests() -> int:
                         if srv._feeds_thread is not None:
                             srv._feeds_thread.join(timeout=5.0)
                         once_ok = (started and not srv._feeds_in_flight and bf1.call_count == 1
-                                   and bf1.call_args.args == ('swebench_live',)
+                                   and bf1.call_args.args == ('livebench',)
                                    and bf1.call_args.kwargs == {'force': False}
                                    and mf1.call_count == 1
-                                   and mf1.call_args.kwargs.get('sources') == ('swebench_live',))
+                                   and mf1.call_args.kwargs.get('sources') == ('livebench',))
                         # 300s check interval throttles an immediate second trigger.
                         srv._feeds_last_check_mono = time.monotonic()
                         throttled = not srv.maybe_auto_refresh_feeds(now=time.time()) and bf1.call_count == 1
 
                     # Failure records a 3600s per-source backoff and skips match_unrated_feeds.
                     summary_fail = dict(summary_mixed, aa={'available': True, 'age_s': ttl + 50.0},
-                                        swebench_live={'available': True, 'age_s': 1.0})
+                                        livebench={'available': True, 'age_s': 1.0})
                     srv._feeds_last_check_mono = 0.0
                     with patch.object(feeds, 'feeds_summary', return_value=summary_fail), \
                             patch.object(srv, 'bench_fetch_fn', return_value={'ok': False, 'error': 'down'}) as bf_fail, \
