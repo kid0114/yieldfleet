@@ -2234,10 +2234,12 @@ def weekly_pacing(eff_wk_rem: Any, wk_h: Any, *, fresh: bool = True, deficit_rel
     rem = float(eff_wk_rem) if _finite_num(eff_wk_rem) else None
     hours = float(wk_h) if _finite_num(wk_h) else None
     win_h = float(window_hours) if _finite_num(window_hours) and float(window_hours) > 0 else WEEKLY_WINDOW_HOURS
-    margin = 10.0 * (_clamp(hours / 48.0, 0.0, 1.0) if hours is not None else 1.0)
-    pace = 100.0 * hours / win_h if hours is not None and hours > 0 else None
+    scale = win_h / WEEKLY_WINDOW_HOURS
+    h_equiv = hours / scale if hours is not None else None
+    margin = 10.0 * (_clamp(h_equiv / 48.0, 0.0, 1.0) if h_equiv is not None else 1.0)
+    pace = 100.0 * h_equiv / WEEKLY_WINDOW_HOURS if h_equiv is not None and h_equiv > 0 else None
     net = rem - pace - margin if rem is not None and pace is not None else None
-    h_start: Optional[float] = None
+    h_start_equiv: Optional[float] = None
     if rem is None:
         lam, status = 1.0, "unverified"
     elif hours is None:
@@ -2252,31 +2254,31 @@ def weekly_pacing(eff_wk_rem: Any, wk_h: Any, *, fresh: bool = True, deficit_rel
         status = "known" if fresh else "low_confidence"
         if rem >= pace:
             s = _clamp(net / min(40.0, max(rem, 1e-6)), 0.0, 1.0) if net > 0 else 0.0
-            h_start = 72.0 + 24.0 * s
-            x = _clamp(1.0 - hours / h_start, 0.0, 1.0)
+            h_start_equiv = 72.0 + 24.0 * s
+            x = _clamp(1.0 - h_equiv / h_start_equiv, 0.0, 1.0)
             tau = _clamp((rem - 2.0) / 3.0, 0.0, 1.0)
-            # Early-window nudge for being ahead of pace; the expiry curve adds the rest near reset.
-            early_ramp_h = 72.0 * (win_h / WEEKLY_WINDOW_HOURS)
-            early = 0.15 * _clamp((rem - pace) / 25.0, 0.0, 1.0) * _clamp((win_h - hours) / early_ramp_h, 0.0, 1.0)
+            # Early-cycle nudge for being ahead of pace, scaled on the canonical 168h clock.
+            early = 0.15 * _clamp((rem - pace) / 25.0, 0.0, 1.0) * _clamp((WEEKLY_WINDOW_HOURS - h_equiv) / 72.0, 0.0, 1.0)
             late = 0.80 * s * (3.0 * x / (1.0 + 2.0 * x))
             lam = 1.0 - (early + late) * tau
             if rem < NO_BURN_FLOOR_PCT or not fresh:
                 lam = max(1.0, lam)
         else:
-            # Burst grace shrinks from 28pp early in the window to 10pp in the final 48h.
-            grace = (10.0 + 18.0 * _clamp((hours - 48.0) / max(1.0, win_h - 72.0), 0.0, 1.0)) * _clamp((rem - 12.0) / 38.0, 0.0, 1.0)
+            # Burst grace shrinks from 28pp early in the cycle to 10pp in the final 48h-equivalent.
+            grace = (10.0 + 18.0 * _clamp((h_equiv - 48.0) / 96.0, 0.0, 1.0)) * _clamp((rem - 12.0) / 38.0, 0.0, 1.0)
             lam = 1.0 + 1.6 * _clamp((pace - rem - grace) / 25.0, 0.0, 1.0)
             if deficit_relief:
                 lam = min(lam, 1.0)
         w = _clamp((15.0 - rem) / 3.0, 0.0, 1.0) * _clamp(1.0 - net / 3.0, 0.0, 1.0)
         lam += w * (CONSERVE_LAMBDA - lam)
+    h_start_hours = h_start_equiv * scale if h_start_equiv is not None else None
     if hours is not None and hours > 0 and lam <= EXPIRING_LAMBDA_MAX and rem is not None and rem >= NO_BURN_FLOOR_PCT:
         opportunity = "EXPIRING_SURPLUS"
     else:
         opportunity = "DEFICIT" if lam > 1.0 else "NORMAL"
     return {"lambda_wk": lam, "weekly_status": status, "weekly_opportunity": opportunity,
             "weekly_pace_pct": pace, "weekly_margin_pct": margin, "linear_net_surplus_pct": net,
-            "h_start_hours": h_start}
+            "h_start_hours": h_start_hours}
 
 
 def five_hour_blend(has_window: bool, eff_rem5: Any) -> Tuple[float, str]:
@@ -2304,6 +2306,13 @@ def reset_bucket(pool_lambda: float, b: float, wk_h: Optional[float], eff_wk_rem
         return 7.0
     if wk_h is None or wk_h <= 0:  # an elapsed reset is unknown, never "most urgent"
         return 3.5
+    # Divide-and-conquer 7-day coarse parent tiers beyond 1 week avoid day-level churn.
+    if wk_h > 168.0:
+        if wk_h <= 336.0:
+            return 6.6
+        if wk_h <= 504.0:
+            return 6.7
+        return 6.8
     if wk_h >= 160.0:
         return 6.5
     return float(min(6, int(wk_h // 24.0)))
@@ -8015,7 +8024,7 @@ def _run_self_tests(real_codex_wham=None) -> int:
         and abs(km_rec["weekly_resets_at"] - (base_now + 356 * 3600)) < 0.01
         and km_rec["window_5h_rem_pct"] == 52.0
         and km_c["state"] == km_c["weekly_opportunity"] == "NORMAL"
-        and 0.80 <= km_c["lambda_wk"] <= 0.90 and km_c["reset_bucket"] == 6.5
+        and 0.80 <= km_c["lambda_wk"] <= 0.90 and km_c["reset_bucket"] == 6.7
         and km_c["weekly_window_hours"] == 720.0 and km_c["quota_period"] == "monthly"
         and "80%↻14d20h" in km_brief,
     ))
@@ -8025,7 +8034,7 @@ def _run_self_tests(real_codex_wham=None) -> int:
     ), now=base_now)["kimi"], now=base_now)
     tests.append((
         "kimi monthly day-1 reset (100% @ 30d) is NORMAL lambda=1.0 bucket=6.5",
-        km_day1["state"] == "NORMAL" and km_day1["lambda_wk"] == 1.0 and km_day1["reset_bucket"] == 6.5,
+        km_day1["state"] == "NORMAL" and km_day1["lambda_wk"] == 1.0 and km_day1["reset_bucket"] == 6.8,
     ))
 
     km_tail = classify_pool(parse_omp_usage_payload(kimi_plan_payload(
@@ -8099,6 +8108,78 @@ def _run_self_tests(real_codex_wham=None) -> int:
         and _pool_window_hours({}) == 168.0
         and _pool_window_hours({"weekly_window_hours": float("nan")}) == 168.0
         and weekly_pacing(80.0, 356.0, window_hours=0)["lambda_wk"] == weekly_pacing(80.0, 356.0)["lambda_wk"],
+    ))
+
+    scale_pairs = (
+        (100.0, 168.0), (90.0, 150.0), (85.0, 120.0), (85.0, 96.0), (80.0, 84.0),
+        (92.0, 45.0), (60.0, 40.0), (50.0, 84.0), (65.0, 144.0), (50.0, 144.0),
+        (35.0, 144.0), (8.0, 20.0), (10.0, 3.0),
+    )
+    scale_ok = True
+    for w_hours in (168.0, 336.0, 720.0, 264.0):
+        for rem_s, h_s in scale_pairs:
+            base_p = weekly_pacing(rem_s, h_s, window_hours=WEEKLY_WINDOW_HOURS)
+            scaled_p = weekly_pacing(rem_s, h_s * (w_hours / WEEKLY_WINDOW_HOURS), window_hours=w_hours)
+            if abs(scaled_p["lambda_wk"] - base_p["lambda_wk"]) > 1e-9:
+                scale_ok = False
+            if scaled_p["weekly_opportunity"] != base_p["weekly_opportunity"]:
+                scale_ok = False
+            if base_p["h_start_hours"] is not None and (
+                    scaled_p["h_start_hours"] is None
+                    or abs(scaled_p["h_start_hours"] - base_p["h_start_hours"] * (w_hours / WEEKLY_WINDOW_HOURS)) > 1e-9):
+                scale_ok = False
+    tests.append((
+        "weekly_pacing is scale-invariant on normalized h_equiv across 7d/14d/30d/arbitrary windows",
+        scale_ok
+        and all(weekly_pacing(rem_s, h_s, window_hours=168.0) == weekly_pacing(rem_s, h_s)
+                for rem_s, h_s in scale_pairs),
+    ))
+
+    hs_14d_raw = [weekly_pacing(rem_s, h_eq * 2.0, window_hours=336.0)["h_start_hours"]
+                  for h_eq in (50.0, 70.0, 72.0, 84.0, 90.0) for rem_s in range(10, 101)]
+    hs_30d_raw = [weekly_pacing(rem_s, h_eq * (720.0 / 168.0), window_hours=720.0)["h_start_hours"]
+                  for h_eq in (50.0, 70.0, 72.0, 84.0, 90.0) for rem_s in range(10, 101)]
+    hs_14d_range = [v for v in hs_14d_raw if v is not None]
+    hs_30d_range = [v for v in hs_30d_raw if v is not None]
+    tests.append((
+        "h_start_hours scales proportionally to real wall-clock hours for 14d (144-192h) and 30d (308.6-411.4h)",
+        bool(hs_14d_range) and bool(hs_30d_range)
+        and all(144.0 <= v <= 192.0 for v in hs_14d_range) and min(hs_14d_range) < 145.0 and max(hs_14d_range) > 191.0
+        and all(308.57 - 1e-6 <= v <= 411.43 + 1e-6 for v in hs_30d_range)
+        and min(hs_30d_range) < 310.0 and max(hs_30d_range) > 410.0,
+    ))
+
+    km_day18 = classify_pool(parse_omp_usage_payload(kimi_plan_payload(
+        wk_pct=100.0, mo_entries=[("limit_month_total", "Monthly total", 75.0, 288.0)],
+    ), now=base_now)["kimi"], now=base_now)
+    km_day15 = classify_pool(parse_omp_usage_payload(kimi_plan_payload(
+        wk_pct=100.0, mo_entries=[("limit_month_total", "Monthly total", 80.0, 360.0)],
+    ), now=base_now)["kimi"], now=base_now)
+    wk_2d_left = classify_pool({
+        "pool": "kimi", "conf": "high", "weekly_rem_pct": 80.0,
+        "weekly_resets_at": base_now + 48 * 3600, "weekly_window_hours": 168.0, "quota_period": "weekly",
+        "window_5h_rem_pct": 95.0,
+    }, now=base_now)
+    tests.append((
+        "kimi monthly proportional expiry: Day 18 burns, Day 15 midpoint stays NORMAL (0.85), wall-clock bucket order",
+        km_day18["state"] == km_day18["weekly_opportunity"] == "EXPIRING_SURPLUS"
+        and km_day15["state"] == "NORMAL" and abs(km_day15["lambda_wk"] - 0.85) < 1e-12
+        and wk_2d_left["reset_bucket"] < km_day18["reset_bucket"]
+        and wk_2d_left["reset_bucket"] == 2.0 and km_day18["reset_bucket"] == 6.6,
+    ))
+
+    ladder_buckets = [
+        reset_bucket(0.5, 0.0, hrs, 100.0, window_hours=max(168.0, hrs))
+        for hrs in (1.0, 25.0, 49.0, 73.0, 97.0, 121.0, 145.0, 168.0, 240.0, 384.0, 600.0)
+    ] + [reset_bucket(1.2, 0.0, 240.0, 100.0, window_hours=720.0)]
+    coarse_16d = reset_bucket(0.5, 0.0, 16 * 24.0, 100.0, window_hours=720.0)
+    coarse_19d = reset_bucket(0.5, 0.0, 19 * 24.0, 100.0, window_hours=720.0)
+    tests.append((
+        "reset_bucket hierarchical divide-and-conquer tiers are monotonic and suppress 7-21d day churn",
+        ladder_buckets == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 6.5, 6.6, 6.7, 6.8, 7.0]
+        and all(a < b for a, b in zip(ladder_buckets, ladder_buckets[1:]))
+        and coarse_16d == coarse_19d == 6.7
+        and reset_bucket(0.5, 0.0, 200.0, 40.0, window_hours=720.0) == 6.6  # ahead of 720h pace (27.8%)
     ))
 
     # 2. pi wham/usage parser + account deduplication with gpt-omp

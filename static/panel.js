@@ -2562,10 +2562,18 @@
         if (r.expiring_credit) { subLabel = tr("Credit expiring", "重置卡临期"); subMod = "is-credit"; }
         else if (r.announced_reset) { subLabel = tr("Extra reset", "临时重置"); subMod = "is-extra"; }
         else if (finite(wkLeft) && wkLeft <= 24) { subLabel = tr("Final 24h", "24h冲刺"); subMod = "is-urgent"; }
-        // The weekly burn window opens 72–96h out (84h midpoint) depending on surplus size.
+        // Expiry scales proportionally with the cycle: 72–96h-equivalent opens at 3/7–4/7 of the cycle left.
+        else if (finite(wkLeft) && wkLeft > 96) {
+          subLabel = r.quota_period === "monthly" ? tr("Monthly surplus", "月度富余") : tr("Cycle surplus", "周期富余");
+          subMod = "is-early";
+        }
         else if (finite(wkLeft) && wkLeft > 72) { subLabel = tr("72–96h surplus", "72–96h 富余"); subMod = "is-early"; }
         else { subLabel = finite(wkLeft) ? tr("24–72h surplus", "24–72h 富余") : tr("Expiring surplus", "临期富余"); subMod = "is-mid"; }
-        const policyTip = r.expiring_credit || r.announced_reset ? "" : tr("Burn-first opens 72–96h before the weekly reset (84h midpoint), earlier for a larger surplus.", "优先消耗在周重置前 72–96h 开启（中点 84h），富余越多开启越早。");
+        const winH = finite(r.weekly_window_hours) && r.weekly_window_hours > 0 ? r.weekly_window_hours : 168;
+        const loD = Math.round((winH * 3 / 7) / 24), hiD = Math.round((winH * 4 / 7) / 24), midD = Math.round((winH * 3.5 / 7) / 24);
+        const policyTip = r.expiring_credit || r.announced_reset ? ""
+          : winH <= 200 ? tr("Burn-first opens 72–96h before the weekly reset (84h midpoint), earlier for a larger surplus.", "优先消耗在周重置前 72–96h 开启（中点 84h），富余越多开启越早。")
+          : tr(`Burn-first opens ${loD}–${hiD}d before cycle reset (${midD}d midpoint), earlier for a larger surplus.`, `优先消耗在周期重置前 ${loD}–${hiD} 天开启（中点 ${midD} 天），富余越多开启越早。`);
         const subTip = [r.reason, policyTip].filter(Boolean).join(" · ");
         burnSubHtml = `<span class="burn-subtag ${subMod}"${subTip ? ` title="${esc(subTip)}"` : ""}>${esc(subLabel)}</span>`;
       }
