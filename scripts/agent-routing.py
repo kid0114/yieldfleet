@@ -27,9 +27,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 DEFAULTS_PATH = os.path.join(SCRIPT_DIR, '..', 'defaults', 'routing.json')
-K0 = 6
+PRIOR_WEIGHT = 8.0
 ACTIVE_CLIPS = {'timeout_working', 'timeout_generating', 'timeout_in_tool'}
-TIER_PRIORS = {1: 0.72, 2: 0.82, 3: 0.90, 4: 0.95}
+TIER_PRIORS = {1: 0.68, 2: 0.76, 3: 0.83, 4: 0.88}
+ROLE_DURATION_PRIORS = {'scout': 35.0, 'fast-task': 75.0, 'project-coding': 260.0,
+                        'review': 180.0, 'advisor': 110.0}
+EFFORT_DURATION = {'low': 0.85, 'med': 1.00, 'medium': 1.00, 'high': 1.15,
+                   'xhigh': 1.30, 'max': 1.45}
 THINK_RANK = {'none': 0, 'off': 0, 'minimal': 1, 'low': 2, 'medium': 3, 'high': 4, 'xhigh': 5, 'max': 6}
 # bad_outcome_usd prices the user-visible damage of a failed/reworked result on
 # top of the rescue worker's own cost (escalation base cost).
@@ -41,7 +45,7 @@ ROLES = {
                       min_tier=1, requires=['write'], deadline_s=90, wait_usd_per_min=0.10,
                       mode='write', bad_outcome_usd=1.0),
     'project-coding': dict(label='Project Coding', description='Multi-file features, state machines, UI, refactors',
-                           min_tier=2, requires=['write'], deadline_s=300, wait_usd_per_min=0.06,
+                           min_tier=2, requires=['write'], deadline_s=540.0, wait_usd_per_min=0.06,
                            mode='write', bad_outcome_usd=3.0),
     'review': dict(label='Review / Audit', description='Read-only code review, architecture critique, root-cause debug',
                    min_tier=3, requires=['readonly_verified'], deadline_s=240, wait_usd_per_min=0.05,
@@ -1219,7 +1223,16 @@ def _thinking_adjust(thinking, default_thinking, role_min_tier):
     return qual_bump, dur_scale, qw_scale
 
 
-def _runtime_evidence(rows, prior_dur, config):
+def _completed_elapsed(row):
+    """Valid completed execution timing, preserving the legacy duration_s fallback."""
+    timing = row.get('timing')
+    elapsed = timing.get('execution_elapsed_s') if isinstance(timing, dict) else None
+    if not (_number(elapsed, maximum=math.inf) and elapsed > 0):
+        elapsed = row.get('duration_s')
+    return float(elapsed) if _number(elapsed, maximum=math.inf) else None
+
+
+def _runtime_samples(rows):
     completed, censored, missing_censor_n = [], [], 0
     for row in rows:
         exit_class = str(row.get('exit_class') or '')
@@ -1227,26 +1240,58 @@ def _runtime_evidence(rows, prior_dur, config):
             timing = row.get('timing')
             elapsed = timing.get('censor_elapsed_s') if isinstance(timing, dict) else None
             if _number(elapsed, maximum=math.inf) and elapsed > 0:
-                censored.append(elapsed)
+                censored.append(float(elapsed))
             else:
                 missing_censor_n += 1
         elif not exit_class.startswith('timeout') and _exit_kind(row) not in ('running', 'neutral'):
-            timing = row.get('timing')
-            elapsed = timing.get('execution_elapsed_s') if isinstance(timing, dict) else None
-            if not (_number(elapsed, maximum=math.inf) and elapsed > 0):
-                elapsed = row.get('duration_s')
-            if _number(elapsed, maximum=math.inf):
+            elapsed = _completed_elapsed(row)
+            if elapsed is not None:
                 completed.append(elapsed)
-    # Gamma(shape=a, rate=b) on the exponential hazard. A completed run
-    # adds an event and exposure; an active clip adds only pre-teardown exposure.
-    k, alpha = config['prior_weight'], config['target_tail_probability']
+    return completed, censored, missing_censor_n
+
+
+def _runtime_evidence(rows, prior_dur, config, *, donor_rows=None, donor_source=None,
+                      target_effort='', g_role=1.0, g_role_sample_count=0, g_role_arm_count=0):
+    completed, censored, missing_censor_n = _runtime_samples(rows)
+    donor_rows = list(donor_rows or [])
+    donor_completed, donor_censored = [], []
+    target_multiplier = EFFORT_DURATION.get(target_effort, 1.0)
+    for row in donor_rows:
+        effort_multiplier = EFFORT_DURATION.get(row.get('thinking') or '', 1.0)
+        scale = target_multiplier / effort_multiplier
+        exit_class = str(row.get('exit_class') or '')
+        if fleet_metrics.is_active_clip(exit_class):
+            timing = row.get('timing')
+            elapsed = timing.get('censor_elapsed_s') if isinstance(timing, dict) else None
+            if _number(elapsed, maximum=math.inf) and elapsed > 0:
+                donor_censored.append(float(elapsed) * scale)
+        elif not exit_class.startswith('timeout') and _exit_kind(row) not in ('running', 'neutral'):
+            elapsed = _completed_elapsed(row)
+            if elapsed is not None:
+                donor_completed.append(elapsed * scale)
+    donor_cap = 16.0 if donor_source == 'sibling' else 8.0
+    donor_weight = min(donor_cap, len(donor_completed) / 4.0) if donor_completed else 0.0
+    donor_target = statistics.fmean(donor_completed) if donor_completed else None
+    # Donor censoring contributes exposure but never a completion event. The bounded
+    # donor weight is distributed over its completed observations, just like its mean.
+    donor_exposure = (donor_weight * (sum(donor_completed) + sum(donor_censored)) / len(donor_completed)
+                      if donor_completed else 0.0)
+    # Gamma(shape=a, rate=b) on the exponential hazard. Only the immutable shipped
+    # prior is calibrated; local and effort-normalized donor observations stay empirical.
+    k, alpha = PRIOR_WEIGHT, config['target_tail_probability']
     exposure = sum(completed) + sum(censored)
-    a, b = k + 1 + len(completed), k * prior_dur + exposure
+    a = k + 1 + len(completed) + donor_weight
+    b = k * g_role * prior_dur + exposure + donor_exposure
     model = dict(kind='gamma_exponential', a=a, b=b, completed_n=len(completed),
                  censored_n=len(censored), missing_censor_n=missing_censor_n,
-                 exposure_s=exposure, extrapolated=not completed)
+                 exposure_s=exposure, extrapolated=not completed and not donor_completed)
     recommended = min(3600, max(30, int(math.ceil(b * (alpha ** (-1.0 / a) - 1.0)))))
-    return dict(duration_model=model, est_dur_s=b / (a - 1),
+    estimate = b / (a - 1)
+    return dict(duration_model=model, est_dur_s=estimate, duration_estimate_s=estimate,
+                duration_prior_s=prior_dur, duration_calibrated_prior_s=g_role * prior_dur,
+                duration_donor_target_s=donor_target, duration_donor_weight=donor_weight,
+                duration_donor_n=len(donor_completed), g_role=g_role,
+                g_role_sample_count=g_role_sample_count, g_role_arm_count=g_role_arm_count,
                 recommended_timeout_s=recommended, dur_p50_s=_median(completed), duration_n=len(completed))
 
 
@@ -1260,13 +1305,19 @@ def _runtime_budget(candidate, role, override, cfg=None):
     budget = override.get('timeout_s') or candidate['recommended_timeout_s']
     a, b = model['a'], model['b']
     occupied = (b / (a - 1)) * (1.0 - (b / (b + budget)) ** (a - 1))
-    candidate.update(effective_deadline_s=deadline, effective_timeout_s=budget,
+    risk_budget = _survival(model, budget)
+    candidate.update(effective_deadline_s=deadline, effective_timeout_s=budget, risk_budget=budget,
                      timeout_risk_at_deadline=_survival(model, deadline),
-                     timeout_risk_at_budget=_survival(model, budget), expected_occupied_s=occupied)
+                     timeout_risk_at_budget=risk_budget, expected_occupied_s=occupied,
+                     p_rank=(1.0 - risk_budget) * candidate.get('p_lower', candidate.get('p_clean', 0.0)))
 
 
-def _evidence(rows, outcomes, tier, prior_dur, prior_api, prior_clean=None, timeout_model=None, now=None):
+def _evidence(rows, outcomes, tier, prior_dur, prior_api, prior_clean=None, timeout_model=None, now=None,
+              *, donor_rows=None, donor_source=None, target_effort='', g_role=1.0,
+              g_role_sample_count=0, g_role_arm_count=0):
     rows = [row for row in rows if not fleet_metrics.is_observation_only(row)]
+    donor_rows = [row for row in (donor_rows or []) if not fleet_metrics.is_observation_only(row)
+                  and _exit_kind(row) != 'running']
     total = len(rows)
     rows = [row for row in rows if _exit_kind(row) != 'running']
     rated_labels = ('clean', 'rework', 'takeover', 'fail')
@@ -1290,18 +1341,33 @@ def _evidence(rows, outcomes, tier, prior_dur, prior_api, prior_clean=None, time
     rated_ok_art = len(rated_art)
     art_clean = sum(_label(row, outcomes) == 'clean' for row in rated_art)
     unrated_ok = sum(fleet_metrics.execution_fact(row) in ('ok', 'ok_extended') for row in unrated_rows)
-    p_exec_prior, p_art_prior = base_prior ** 0.35, base_prior ** 0.65
-    p_exec = (K0 * p_exec_prior + exec_ok) / (K0 + exec_ok + exec_fail)
-    p_art = (K0 * p_art_prior + art_clean) / (K0 + len(rated_art))
-    p_clean = base_prior if exec_ok == 0 and exec_fail == 0 and not rated_art else p_exec * p_art
-    runtime = _runtime_evidence(rows, prior_dur, timeout_model or
-                                dict(prior_weight=K0, target_tail_probability=0.10))
+    donor_rated_art = [row for row in donor_rows if _label(row, outcomes) in rated_labels
+                       and fleet_metrics.execution_fact(row) in ('ok', 'ok_extended')]
+    donor_clean = sum(_label(row, outcomes) == 'clean' for row in donor_rated_art)
+    donor_cap = 16.0 if donor_source == 'sibling' else 8.0
+    donor_weight = min(donor_cap, len(donor_rated_art) / 4.0) if donor_rated_art else 0.0
+    donor_p_clean = donor_clean / len(donor_rated_art) if donor_rated_art else None
+    donor_term = donor_weight * donor_p_clean if donor_p_clean is not None else 0.0
+    p_mean = ((PRIOR_WEIGHT * base_prior + donor_term + art_clean)
+              / (PRIOR_WEIGHT + donor_weight + rated_ok_art))
+    n_eff = PRIOR_WEIGHT + donor_weight + rated_ok_art
+    sigma_p = math.sqrt(p_mean * (1.0 - p_mean) / (n_eff + 1.0))
+    p_lower = max(0.0, p_mean - 1.28 * sigma_p)
+    p_exec = ((PRIOR_WEIGHT * base_prior ** 0.35 + exec_ok)
+              / (PRIOR_WEIGHT + exec_ok + exec_fail))
+    runtime = _runtime_evidence(
+        rows, prior_dur, timeout_model or dict(prior_weight=PRIOR_WEIGHT, target_tail_probability=0.10),
+        donor_rows=donor_rows, donor_source=donor_source, target_effort=target_effort,
+        g_role=g_role, g_role_sample_count=g_role_sample_count, g_role_arm_count=g_role_arm_count)
     health = fleet_metrics.evaluate_agent_health(rows, outcomes, now=now)
     health_payload = dict(health)
     health_cooldown = health_payload.pop('cooldown_hours_left')
     return dict(
         n=n, local_run_count=n, in_flight_n=total - n, rated_n=rn,
         local_rated_count=len(rated_art), trusted_rated_n=trusted_rated_n, clean_count=art_clean,
+        donor_source=donor_source if donor_rows else None, donor_weight=donor_weight,
+        donor_run_count=len(donor_rows), donor_rated_count=len(donor_rated_art),
+        donor_p_clean=donor_p_clean, quality_n_eff=n_eff, quality_sigma_p=sigma_p,
         conv_n=len(conv_ids), unclustered_n=n - clustered_n,
         fail_or_rework_count=sum(_label(row, outcomes) in ('fail', 'rework') for row in rated_art),
         bad_rated_count=sum(_label(row, outcomes) in ('fail', 'rework', 'takeover') for row in rated_art),
@@ -1313,21 +1379,101 @@ def _evidence(rows, outcomes, tier, prior_dur, prior_api, prior_clean=None, time
         evidence='prior' if n == 0 else ('low_n' if n < 20 else 'established'),
         clean_rate=art_clean / len(rated_art) if rated_art else None,
         api_eq_p50_usd=api, priced_n=len(costs),
-        p_clean=p_clean, p_exec=p_exec, p_artifact_clean=p_art,
+        p_mean=p_mean, p_lower=p_lower, p_rank=p_lower,
+        p_clean=p_mean, p_exec=p_exec, p_artifact_clean=p_mean,
         quality_coverage=rated_ok_art / exec_ok if exec_ok else None, **runtime,
-        base_api_eq_usd=(K0 * prior_api + len(costs) * api) / (K0 + len(costs)) if api is not None else prior_api,
+        base_api_eq_usd=((PRIOR_WEIGHT * prior_api + len(costs) * api) / (PRIOR_WEIGHT + len(costs))
+                         if api is not None else prior_api),
     )
 
 
 def _prior_duration(profile, role, inherit_from=None):
-    prior = profile.get('prior_dur_s', 120.0)
+    """Medium-effort role baseline; never reset an omitted coding role to generic seconds."""
+    role_default = ROLE_DURATION_PRIORS.get(role, ROLE_DURATION_PRIORS.get(inherit_from, 90.0))
+    prior = (profile or {}).get('prior_dur_s', role_default)
     if not isinstance(prior, dict):
         return float(prior)
     if role in prior:
         return float(prior[role])
     if inherit_from and inherit_from in prior:
         return float(prior[inherit_from])
-    return float(prior.get('default', 120.0))
+    return max(float(prior.get('default', role_default)), role_default)
+
+
+def _role_effort_prior(profile, role, effort, inherit_from=None):
+    return _prior_duration(profile, role, inherit_from) * EFFORT_DURATION.get(effort or '', 1.0)
+
+
+def _duration_calibration(rows, role, cfg, agents, profiles, reg_mod, registry):
+    """Upward-only workload calibration from independent canonical-model arms."""
+    by_arm = {}
+    for row in rows:
+        if fleet_metrics.execution_fact(row) not in ('ok', 'ok_extended'):
+            continue
+        elapsed = _completed_elapsed(row)
+        if elapsed is None or elapsed <= 0:
+            continue
+        aid = row.get('agent_id')
+        agent = agents.get(aid) or {}
+        adapter = row.get('adapter') or (registry.get('routes', {}).get(agent.get('route'), {}) or {}).get('adapter', '')
+        model = row.get('model') or agent.get('model') or ''
+        arm = reg_mod.normalize_model_identity(model, adapter) if model else ''
+        if not arm:
+            continue
+        by_arm.setdefault(arm, []).append((row, elapsed))
+    if len(by_arm) < 2 or sum(len(items) for items in by_arm.values()) < 10:
+        return dict(g_role=1.0, g_role_sample_count=0, g_role_arm_count=len(by_arm))
+    log_ratios = []
+    for arm, items in by_arm.items():
+        latest = sorted(items, key=lambda item: (item[0].get('ts') or 0, str(item[0].get('run_id') or '')),
+                        reverse=True)[:10]
+        for row, elapsed in latest:
+            profile = profiles.get(row.get('agent_id')) or {}
+            d0 = _role_effort_prior(profile, role, row.get('thinking') or '', cfg.get('inherit_from'))
+            if d0 > 0:
+                log_ratios.append(math.log(elapsed / d0))
+    if len(log_ratios) < 10 or len(by_arm) < 2:
+        return dict(g_role=1.0, g_role_sample_count=0, g_role_arm_count=len(by_arm))
+    g_role = min(2.5, max(1.0, math.exp(sum(log_ratios) / (len(log_ratios) + 10.0))))
+    return dict(g_role=g_role, g_role_sample_count=len(log_ratios), g_role_arm_count=len(by_arm))
+
+
+def _candidate_evidence_rows(grouped, aid, thinking, role, model_identity, agents, reg_mod, registry):
+    """Exact local evidence plus at most one nearest, non-overlapping raw-row donor."""
+    if model_identity:
+        local = (grouped.get((aid, thinking, role, model_identity), [])
+                 + grouped.get((aid, thinking, role, ''), []))
+    else:
+        local = [row for (row_aid, effort, action, _), bucket in grouped.items()
+                 if (row_aid, effort, action) == (aid, thinking, role) for row in bucket]
+    if local:
+        return local, [], None
+    sibling = []
+    for (row_aid, effort, action, row_model), bucket in grouped.items():
+        if row_aid != aid or effort == thinking or action != role:
+            continue
+        if not model_identity or row_model in ('', model_identity):
+            sibling.extend(row for row in bucket if _exit_kind(row) != 'running')
+    if sibling:
+        return local, sibling, 'sibling'
+    if not model_identity:
+        return local, [], None
+    canonical = []
+    for (row_aid, _effort, action, row_model), bucket in grouped.items():
+        if row_aid == aid or action != role:
+            continue
+        if row_model == model_identity:
+            match = True
+        elif row_model == '':
+            agent = agents.get(row_aid) or {}
+            adapter = (registry.get('routes', {}).get(agent.get('route'), {}) or {}).get('adapter', '')
+            match = bool(agent.get('model')) and reg_mod.normalize_model_identity(
+                agent.get('model'), adapter) == model_identity
+        else:
+            match = False
+        if match:
+            canonical.extend(row for row in bucket if _exit_kind(row) != 'running')
+    return local, canonical, 'canonical_model' if canonical else None
 
 
 def _tail_quantile(model, tail):
@@ -1710,18 +1856,31 @@ def _resolve_agent_profile(aid, agent, agents, profiles, adapter, adapter_caps):
         caps['readonly_verified'] = acap.get('readonly_verified') is True
         if acap.get('no_tools_ok') is False:
             caps['no_tools_ok'] = False
+        if acap.get('write') is False:
+            caps['write'] = False
         inherited['capabilities'] = caps
         if not _number(inherited.get('prior_api_eq_usd')):
             inherited['prior_api_eq_usd'] = 0.25
         if not _number(inherited.get('qw')):
             inherited['qw'] = 1.0
         if inherited.get('prior_dur_s') is None and inherited.get('prior_duration_s') is None:
-            inherited['prior_dur_s'] = 45.0
+            inherited['prior_dur_s'] = copy.deepcopy(ROLE_DURATION_PRIORS)
         if inherited.get('prior_dur_s') is not None:
             inherited.setdefault('prior_duration_s', inherited['prior_dur_s'])
-        # Never copy specialty authorities onto a different agent id,
-        # and never fill role tiers the donor intentionally omitted.
-        inherited['specialty_authorities'] = []
+        # Exact canonical-model aliases may inherit specialty expertise only when the
+        # receiving channel satisfies each specialty's declared capabilities. Stem and
+        # -full fallbacks are not verified exact canonical identities. Role omissions
+        # and operational execution permissions are never filled by this transfer.
+        target_bare = _bare_model_key(agent.get('model'))
+        exact_canonical = bool(target_bare and target_bare == _bare_model_key(
+            (agents.get(donor_id) or {}).get('model')))
+        specialty_catalog = _defaults().get('specialty_catalog', {})
+        supported = [sid for sid in (inherited.get('specialty_authorities') or [])
+                     if exact_canonical and all(caps.get(cap) is True for cap in
+                                                (specialty_catalog.get(sid) or {}).get('requires', []))]
+        inherited['specialty_authorities'] = supported
+        inherited['specialty_authorities_inherited'] = bool(supported)
+        inherited['specialty_authority_donor'] = donor_id if exact_canonical else None
         inherited['roles'] = dict(inherited.get('roles') or {})
 
         def _remap_escalation_target(raw_target):
@@ -1784,7 +1943,8 @@ def _resolve_agent_profile(aid, agent, agents, profiles, adapter, adapter_caps):
             'readonly_verified': acap.get('readonly_verified') is True}
     return dict(roles=dict(AUTO_BASELINE_ROLES),
                 family=family, prior_api_eq_usd=0.25, qw=1.0,
-                prior_dur_s=45.0, prior_duration_s=45.0,
+                prior_dur_s=copy.deepcopy(ROLE_DURATION_PRIORS),
+                prior_duration_s=copy.deepcopy(ROLE_DURATION_PRIORS),
                 capabilities=caps, specialty_authorities=[])
 
 
@@ -2445,6 +2605,13 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
         historical_write_family = _resolve_agent_profile(
             latest_write.get('agent_id'), _lw_agent, agents, profiles, _lw_adapter, adapter_caps).get('family')
 
+    role_calibration = {
+        role: _duration_calibration(
+            [row for row in runs if normalize_role(row.get('role'))[0] == role],
+            role, cfg, agents, resolved_profiles, reg_mod, registry)
+        for role, cfg in roles_cfg.items()
+    }
+
     def build_candidates(role, override, min_tier=None, floor_blocked=False):
         # Build from this evaluation's immutable registry/budget/ledger snapshot.
         # Focus stays a separate gate, so inspector resolution can exempt it.
@@ -2500,19 +2667,16 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
                     reasons.append('cooldown')
                 gated.append(dict(candidate, reason=reasons[0], reasons=reasons))
                 continue
-            if model_identity:
-                rows = (grouped.get((aid, thinking, role, model_identity), [])
-                        + grouped.get((aid, thinking, role, ''), []))
-            else:
-                # No registered model means no upgrade boundary to enforce. Empty
-                # ledger models likewise remain compatible with legacy evidence.
-                rows = [row for (row_aid, effort, action, _), bucket in grouped.items()
-                        if (row_aid, effort, action) == (aid, thinking, role) for row in bucket]
-            q_delta, dur_scale, qw_scale = _thinking_adjust(thinking, agent.get('default_thinking', ''), cfg['min_tier'])
+            rows, donor_rows, donor_source = _candidate_evidence_rows(
+                grouped, aid, thinking, role, model_identity, agents, reg_mod, registry)
+            q_delta, _dur_scale, qw_scale = _thinking_adjust(thinking, agent.get('default_thinking', ''), cfg['min_tier'])
             prior_p = max(0.35, min(0.98, TIER_PRIORS.get(tier, TIER_PRIORS[1]) + q_delta))
-            evidence = _evidence(rows, outcomes, tier, _prior_duration(profile, role, inherit) * dur_scale,
+            calibration = role_calibration.get(role, dict(g_role=1.0, g_role_sample_count=0, g_role_arm_count=0))
+            evidence = _evidence(rows, outcomes, tier, _role_effort_prior(profile, role, thinking, inherit),
                                  profile['prior_api_eq_usd'] * qw_scale, prior_clean=prior_p,
-                                 timeout_model=defaults['timeout_model'], now=cur)
+                                 timeout_model=defaults['timeout_model'], now=cur,
+                                 donor_rows=donor_rows, donor_source=donor_source, target_effort=thinking,
+                                 **calibration)
             pool_econ = pool_econ_map[pool]
             billing = agent.get('billing_mode') or pool_econ['billing_mode']
             if isinstance(billing, dict):
@@ -2748,7 +2912,7 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
                   time_window_status=time_window_status, taxonomy_proposals=taxonomy_proposals,
                   policy=policy, simulate_no_burn=simulate_no_burn, role_order=list(roles_cfg), roles=roles,
                   builtin_roles=list(ROLES), builtin_specialties=list(_defaults()['specialty_catalog']),
-                  window_days=30, prior_weight=K0, tier_priors=TIER_PRIORS,
+                  window_days=30, prior_weight=PRIOR_WEIGHT, tier_priors=TIER_PRIORS,
                   latest_write_family=historical_write_family, specialty_catalog=copy.deepcopy(catalog),
                   timeout_model=copy.deepcopy(defaults['timeout_model']),
                   economics=dict(usd_cny_rate=eff_fx, fx_spot_rate=spot_cny, fx_fee_pct=round(fee_pct, 2),
@@ -3538,25 +3702,24 @@ def run_self_tests():
         q_failed = quality(0, 2)
         q_rework = quality(10, label='rework')
         check('A2: 98 unrated OK + 2 failures improve execution without inventing artifact ratings',
-              math.isclose(q_unrated['p_exec'], (6 * 0.82 ** 0.35 + 98) / 106)
-              and math.isclose(q_unrated['p_artifact_clean'], 0.82 ** 0.65)
-              and math.isclose(q_unrated['p_clean'], 0.859, abs_tol=0.001)
+              math.isclose(q_unrated['p_exec'], (8 * 0.76 ** 0.35 + 98) / 108)
+              and q_unrated['p_artifact_clean'] == q_unrated['p_clean'] == 0.76
               and q_unrated['exec_ok_count'] == 98 and q_unrated['quality_coverage'] == 0
               and q_unrated['rated_n'] == 0 and q_unrated['clean_rate'] is None
               and q_unrated['unrated_bad_count'] == q_unrated['hard_failure_count'] == 2)
-        check('A2: doubling unrated OK/failure evidence never drifts quality downward',
+        check('A2: doubling unrated OK/failure evidence improves execution without fabricating artifact drift',
               q_more['p_exec'] > q_unrated['p_exec']
-              and q_more['p_clean'] > q_unrated['p_clean'] > 0.82
+              and q_more['p_clean'] == q_unrated['p_clean'] == 0.76
               and q_more['p_artifact_clean'] == q_unrated['p_artifact_clean']
               and q_more['exec_ok_count'] == 196 and q_more['hard_failure_count'] == 4)
         check('A2: rated clean artifacts improve quality beyond unrated successful executions',
-              math.isclose(q_clean['p_clean'], 0.971, abs_tol=0.001)
+              math.isclose(q_clean['p_clean'], (8 * 0.76 + 98) / 106)
               and q_clean['p_clean'] > q_unrated['p_clean']
               and q_clean['p_exec'] == q_unrated['p_exec']
               and q_clean['quality_coverage'] == 1 and q_clean['rated_n'] == 98
               and q_clean['clean_count'] == 98 and q_clean['clean_rate'] == 1)
-        check('A2: two hard failures preserve the failure penalty',
-              math.isclose(q_failed['p_clean'], 0.615)
+        check('A2: two hard failures penalize execution without becoming artifact ratings',
+              q_failed['p_clean'] == 0.76 and q_failed['p_exec'] < q_unrated['p_exec']
               and q_failed['exec_ok_count'] == 0 and q_failed['quality_coverage'] is None)
         check('E10: unrated execution evidence exposes runs and zero applicable ratings',
               q_unrated['local_run_count'] == 100 and q_unrated['local_rated_count'] == 0
@@ -3568,15 +3731,15 @@ def run_self_tests():
                       run(exit_class='cancelled', exit_code=1)]
         infra_evidence = _evidence(infra_rows, {}, 2, 120, 0.08)
         check('E02/E03/E04: infrastructure-neutral rows receive zero execution or artifact penalty',
-              infra_evidence['p_clean'] == 0.82 and infra_evidence['p_exec'] == 0.82 ** 0.35
+              infra_evidence['p_clean'] == 0.76 and infra_evidence['p_exec'] == 0.76 ** 0.35
               and infra_evidence['exec_ok_count'] == infra_evidence['hard_failure_count'] == 0
               and infra_evidence['local_rated_count'] == infra_evidence['unrated_bad_count'] == 0
               and not infra_evidence['degraded'])
         for label in ('rework', 'fail'):
             q_bad = quality(10, label=label)
             check('A2: successful executions with ten ' + label + ' artifacts penalize artifact quality',
-                  math.isclose(q_bad['p_artifact_clean'], 6 * 0.82 ** 0.65 / 16)
-                  and 0.320 < q_bad['p_clean'] < 0.323
+                  math.isclose(q_bad['p_artifact_clean'], 8 * 0.76 / 18)
+                  and q_bad['p_clean'] == q_bad['p_artifact_clean']
                   and q_bad['p_clean'] == q_rework['p_clean']
                   and q_bad['exec_ok_count'] == 10 and q_bad['quality_coverage'] == 1
                   and q_bad['bad_rated_count'] == 10 and q_bad['hard_failure_count'] == 0)
@@ -3618,9 +3781,9 @@ def run_self_tests():
               and partial_coverage['rated_n'] == 3 and full_coverage['rated_n'] == 4
               and no_coverage['rated_n'] == 2 and no_coverage['local_rated_count'] == 0
               and partial_coverage['local_rated_count'] == 1 and full_coverage['local_rated_count'] == 2
-              and math.isclose(partial_coverage['p_artifact_clean'], (6 * 0.82 ** 0.65 + 1) / 7)
-              and math.isclose(full_coverage['p_artifact_clean'], (6 * 0.82 ** 0.65 + 2) / 8)
-              and math.isclose(no_coverage['p_artifact_clean'], 0.82 ** 0.65))
+              and math.isclose(partial_coverage['p_artifact_clean'], (8 * 0.76 + 1) / 9)
+              and math.isclose(full_coverage['p_artifact_clean'], (8 * 0.76 + 2) / 10)
+              and math.isclose(no_coverage['p_artifact_clean'], 0.76))
         ignored_exits = [run(exit_class=diagnosis, exit_code=142, outcome='fail', outcome_source='auto-exit')
                          for diagnosis in ('timeout_working', 'timeout_generating', 'timeout_in_tool',
                                            'cancelled', 'canceled', 'killed', 'quota', 'unknown')]
@@ -3640,9 +3803,9 @@ def run_self_tests():
                                     2, 120, 0.08)
         check('audit #4: automatic unknown-exit failures are unrated in ledger and overrides, unlike trusted ratings',
               _label(unknown_auto, {}) == _label(dict(unknown_auto, outcome=None), unknown_override) == 'unrated'
-              and _evidence([unknown_auto], unknown_override, 2, 120, 0.08)['p_clean'] == 0.82
+              and _evidence([unknown_auto], unknown_override, 2, 120, 0.08)['p_clean'] == 0.76
               and trusted_unknown['rated_n'] == trusted_unknown['trusted_rated_n'] == 1
-              and trusted_unknown['local_rated_count'] == 0 and trusted_unknown['p_clean'] == 0.82
+              and trusted_unknown['local_rated_count'] == 0 and trusted_unknown['p_clean'] == 0.76
               and trusted_unknown['hard_failure_count'] == 0)
 
         # A4: isolated overlays exercise shared-account safety and burn calibration.
@@ -3967,6 +4130,133 @@ def run_self_tests():
 
         result = evaluate()
         haiku_prior = candidate(result, 'scout', 'haiku:high')
+
+        # v1.0.0 PR2: deterministic prior, transfer and calibration release fixtures.
+        _p01_repeat = evaluate()
+        check('P01: fresh installation gives a stable capability-based recommendation with conservative ranking fields',
+              result == _p01_repeat
+              and all(role['winner'].get('pair_id') == _p01_repeat['roles'][rid]['winner'].get('pair_id')
+                      for rid, role in result['roles'].items())
+              and all(c['p_clean'] == c['p_mean'] and 0.0 <= c['p_lower'] <= c['p_mean']
+                      and math.isclose(c['p_rank'], (1.0 - c['timeout_risk_at_budget']) * c['p_lower'])
+                      and c['risk_budget'] == c['effective_timeout_s']
+                      for role in result['roles'].values() for c in role['candidates']))
+        _p02_hydrogen = _role_effort_prior(_defaults()['agent_profiles']['hydrogen'], 'project-coding', 'xhigh')
+        _p02_unprofiled = _role_effort_prior({}, 'project-coding', 'xhigh')
+        _p02_evidence = _evidence([], {}, 3, _p02_unprofiled, 0.16)
+        check('P02: missing Hydrogen/unprofiled project-coding role uses 260s * 1.30, never generic 45/55s',
+              _p02_hydrogen == _p02_unprofiled == 338.0
+              and _p02_evidence['duration_prior_s'] == _p02_evidence['duration_estimate_s'] == 338.0
+              and _prior_duration({'prior_dur_s': {'default': 55}}, 'project-coding') == 260.0)
+
+        def _p_run(rid, aid, effort, duration, model='openai-codex/gpt-6.1-sol', **extra):
+            return dict(run_id=rid, agent_id=aid, thinking=effort, role='project-coding',
+                        ts=now - int(rid.rsplit('-', 1)[-1]) - 1, model=model, adapter='pi',
+                        exit_class='ok', exit_code=0, outcome='clean', outcome_source='user',
+                        duration_s=duration, **extra)
+
+        _p03_donor = [_p_run(f'p03-{i}', 'sol', 'high', 368.0) for i in range(64)]
+        _p03_grouped = {('sol', 'high', 'project-coding', 'openai-codex/gpt-6.1-sol'): _p03_donor}
+        _p03_local, _p03_rows, _p03_source = _candidate_evidence_rows(
+            _p03_grouped, 'sol', 'max', 'project-coding', 'openai-codex/gpt-6.1-sol',
+            registry['agents'], reg, registry)
+        _p03 = _evidence(_p03_local, {}, 4, 377.0, 0.45, donor_rows=_p03_rows,
+                         donor_source=_p03_source, target_effort='max')
+        check('P03: sol:high 368s transfers to sol:max as 464s and blends 16:8 with the immutable 377s prior',
+              not _p03_local and _p03_source == 'sibling' and _p03['local_run_count'] == 0
+              and _role_effort_prior(_defaults()['agent_profiles']['sol'], 'project-coding', 'max') == 377.0
+              and _p03['duration_donor_weight'] == 16.0
+              and math.isclose(_p03['duration_donor_target_s'], 368.0 * 1.45 / 1.15)
+              and math.isclose(_p03['duration_estimate_s'], (8 * 377.0 + 16 * (368.0 * 1.45 / 1.15)) / 24)
+              and 434.9 < _p03['duration_estimate_s'] < 435.1)
+        _p04_donor = [_p_run(f'p04-{i}', 'sol', 'high', 368.0) for i in range(32)]
+        _p04_grouped = {('sol', 'high', 'project-coding', 'openai-codex/gpt-6.1-sol'): _p04_donor}
+        _p04_local, _p04_rows, _p04_source = _candidate_evidence_rows(
+            _p04_grouped, 'sol-alias', 'high', 'project-coding', 'openai-codex/gpt-6.1-sol',
+            registry['agents'], reg, registry)
+        _p04 = _evidence(_p04_local, {}, 4, 299.0, 0.45, donor_rows=_p04_rows,
+                         donor_source=_p04_source, target_effort='high')
+        check('P04: canonical-model alias receives bounded quality/duration transfer without fabricated local counts',
+              _p04_source == 'canonical_model' and _p04['donor_weight'] == 8.0
+              and _p04['donor_rated_count'] == 32 and _p04['local_rated_count'] == 0
+              and _p04['local_run_count'] == _p04['rated_n'] == 0
+              and math.isclose(_p04['p_mean'], (8 * 0.88 + 8) / 16))
+
+        _p05_agents = {
+            'donor': {'model': 'vendor/canonical-model', 'route': 'pi'},
+            'alias': {'model': 'vendor/canonical-model', 'route': 'restricted'},
+        }
+        _p05_profiles = {'donor': {
+            'family': 'unknown', 'qw': 1.0, 'roles': {'project-coding': 3},
+            'capabilities': {'write': True, 'readonly_verified': True, 'no_tools_ok': True,
+                             'long_ctx_1m': False, 'web_search': False},
+            'specialty_authorities': ['backend-systems', 'audit-fix', 'reverify'],
+            'prior_dur_s': dict(ROLE_DURATION_PRIORS), 'prior_api_eq_usd': 0.2,
+        }}
+        _p05_restricted = _resolve_agent_profile(
+            'alias', _p05_agents['alias'], _p05_agents, _p05_profiles, 'restricted',
+            {'restricted': {'write': False, 'readonly_verified': False, 'no_tools_ok': True}})
+        _p05_compatible = _resolve_agent_profile(
+            'alias', _p05_agents['alias'], _p05_agents, _p05_profiles, 'restricted',
+            {'restricted': {'write': True, 'readonly_verified': True, 'no_tools_ok': True}})
+        check('P05: exact-model specialty inheritance filters unsupported authorities and preserves channel restrictions',
+              _p05_restricted['specialty_authorities'] == ['backend-systems']
+              and _p05_restricted['specialty_authorities_inherited'] is True
+              and _p05_restricted['specialty_authority_donor'] == 'donor'
+              and _p05_restricted['capabilities']['write'] is False
+              and _p05_restricted['capabilities']['readonly_verified'] is False
+              and _p05_compatible['specialty_authorities'] == ['backend-systems', 'audit-fix', 'reverify'])
+
+        _p_cal_agents = {
+            'arm-a': {'model': 'vendor/model-a', 'route': 'pi'},
+            'arm-b': {'model': 'vendor/model-b', 'route': 'pi'},
+            'arm-a-alias': {'model': 'vendor/model-a', 'route': 'pi'},
+        }
+        _p_cal_profiles = {aid: {'prior_dur_s': dict(ROLE_DURATION_PRIORS)} for aid in _p_cal_agents}
+        _p06_rows = [_p_run(f'p06-{i}', 'arm-a' if i % 2 == 0 else 'arm-b', 'high', 20.0,
+                            model=_p_cal_agents['arm-a' if i % 2 == 0 else 'arm-b']['model'])
+                     for i in range(4)]
+        _p06 = _duration_calibration(_p06_rows, 'project-coding', ROLES['project-coding'],
+                                     _p_cal_agents, _p_cal_profiles, reg, registry)
+        _p06_fast_mature = _duration_calibration(_p06_rows * 3, 'project-coding', ROLES['project-coding'],
+                                                _p_cal_agents, _p_cal_profiles, reg, registry)
+        check('P06: four fast observations cannot trigger calibration and mature fast history never lowers the prior',
+              _p06['g_role'] == 1.0 and _p06['g_role_sample_count'] == 0
+              and _p06_fast_mature['g_role'] == 1.0)
+        _p07_rows = [_p_run(f'p07-{i}', 'arm-a' if i % 2 == 0 else 'arm-b', 'high', 600.0,
+                            model=_p_cal_agents['arm-a' if i % 2 == 0 else 'arm-b']['model'])
+                     for i in range(12)]
+        _p07 = _duration_calibration(_p07_rows, 'project-coding', ROLES['project-coding'],
+                                     _p_cal_agents, _p_cal_profiles, reg, registry)
+        _p07_one_arm = _duration_calibration(
+            [dict(row, agent_id='arm-a-alias' if i % 2 else 'arm-a', model='vendor/model-a')
+             for i, row in enumerate(_p07_rows)],
+            'project-coding', ROLES['project-coding'], _p_cal_agents, _p_cal_profiles, reg, registry)
+        check('P07: eligible heavy history activates upward bounded g_role; aliases are one canonical arm',
+              1.0 < _p07['g_role'] <= 2.5 and _p07['g_role_sample_count'] == 12
+              and _p07['g_role_arm_count'] == 2 and _p07_one_arm['g_role'] == 1.0
+              and _p07_one_arm['g_role_arm_count'] == 1)
+        _p08_calibration = _duration_calibration(_p07_rows, 'project-coding', ROLES['project-coding'],
+                                                _p_cal_agents, _p_cal_profiles, reg, registry)
+        _p08_first = _evidence([], {}, 4, 299.0, 0.45, **_p07)
+        _p08_second = _evidence([], {}, 4, 299.0, 0.45, **_p08_calibration)
+        check('P08: repeated evaluation keeps immutable d_0 and has zero recursive calibration drift',
+              _p08_calibration == _p07 and _p08_first == _p08_second
+              and _p08_first['duration_prior_s'] == 299.0
+              and math.isclose(_p08_first['duration_calibrated_prior_s'], 299.0 * _p07['g_role'])
+              and math.isclose(_p08_first['duration_estimate_s'], 299.0 * _p07['g_role']))
+        _p09 = _evidence([_p_run('p09-0', 'sol', 'high', 368.0)], {}, 4, 299.0, 0.45)
+        _p09_candidate = dict(duration_model=_p09['duration_model'], p_lower=_p09['p_lower'])
+        _runtime_budget(_p09_candidate, 'project-coding', {'timeout_s': 600}, ROLES['project-coding'])
+        check('P09: clean 368s run under a 600s execution budget has no false timeout attribution',
+              _p09['active_timeout_count'] == _p09['hard_failure_count'] == 0
+              and _p09_candidate['risk_budget'] == _p09_candidate['effective_timeout_s'] == 600
+              and _p09_candidate['effective_deadline_s'] == 540
+              and math.isclose(_p09_candidate['timeout_risk_at_budget'],
+                               _survival(_p09['duration_model'], 600))
+              and math.isclose(_p09_candidate['p_rank'],
+                               (1.0 - _p09_candidate['timeout_risk_at_budget']) * _p09['p_lower']))
+
         check('ordered action roles and complete legacy, agy and Flash Lite profile coverage',
               list(ROLES) == ['scout', 'fast-task', 'project-coding', 'review', 'advisor']
               and set(_defaults()['agent_profiles']) == set(profiles) | agy_ids | explicit_new_ids
@@ -4889,20 +5179,20 @@ def run_self_tests():
         model = survival['duration_model']
         expected_b = haiku_prior['duration_model']['b'] + 140.0
         check('right-censored survival uses exact completions and pre-teardown exposure only',
-              model == dict(kind='gamma_exponential', a=8, b=expected_b, completed_n=1, censored_n=1,
+              model == dict(kind='gamma_exponential', a=10, b=expected_b, completed_n=1, censored_n=1,
                             missing_censor_n=1, exposure_s=140.0, extrapolated=False)
               and survival['active_timeout_count'] == 2 and survival['hard_failure_count'] == 1
-              and survival['in_flight_n'] == 1 and math.isclose(survival['est_dur_s'], expected_b / 7))
+              and survival['in_flight_n'] == 1 and math.isclose(survival['est_dur_s'], expected_b / 9))
         check('posterior survival, predictive mean and tail-quantile timeout follow conjugate math',
-              _survival(model, 0) == 1 and math.isclose(_survival(model, 80), (expected_b / (expected_b + 80)) ** 8)
-              and survival['recommended_timeout_s'] == max(30, math.ceil(expected_b * (0.10 ** (-1 / 8) - 1)))
+              _survival(model, 0) == 1 and math.isclose(_survival(model, 80), (expected_b / (expected_b + 80)) ** 10)
+              and survival['recommended_timeout_s'] == max(30, math.ceil(expected_b * (0.10 ** (-1 / 10) - 1)))
               and survival['timeout_risk_at_budget'] <= 0.10)
         check('occupied time truncates the predictive mean at the effective timeout budget',
-              math.isclose(survival['expected_occupied_s'], (expected_b / 7) * (1 - (expected_b / (expected_b + survival['effective_timeout_s'])) ** 7))
+              math.isclose(survival['expected_occupied_s'], (expected_b / 9) * (1 - (expected_b / (expected_b + survival['effective_timeout_s'])) ** 9))
               and 0 < survival['expected_occupied_s'] < min(survival['est_dur_s'], survival['effective_timeout_s']))
         only_censor = _evidence([rows[1]], {}, 1, 20, 0.08)
         check('censor-only posterior is explicitly extrapolated and does not add completion events',
-              only_censor['duration_model']['a'] == 7 and only_censor['duration_model']['b'] == 220
+              only_censor['duration_model']['a'] == 9 and only_censor['duration_model']['b'] == 260
               and only_censor['duration_model']['extrapolated'] and only_censor['est_dur_s'] > 20
               and only_censor['dur_p50_s'] is None)
         invalid_censors = [dict(exit_class='timeout_working', duration_s=900, timing={'censor_elapsed_s': value})
@@ -4910,7 +5200,7 @@ def run_self_tests():
         missing_censors = _evidence(invalid_censors, {}, 1, 20, 0.08)['duration_model']
         check('invalid or missing censor telemetry never falls back to teardown wall duration',
               missing_censors['missing_censor_n'] == 8 and missing_censors['censored_n'] == 0
-              and missing_censors['b'] == 120 and missing_censors['completed_n'] == 0)
+              and missing_censors['b'] == 160 and missing_censors['completed_n'] == 0)
         check('recommended timeouts clamp to sane 30..3600 second bounds',
               _runtime_evidence([], 1, _defaults()['timeout_model'])['recommended_timeout_s'] == 30
               and _runtime_evidence([], 100000, _defaults()['timeout_model'])['recommended_timeout_s'] == 3600)
@@ -5030,7 +5320,7 @@ def run_self_tests():
         check('unrated active, cancelled, quota and unknown exits do not enter the execution-health window',
               degraded['degraded'] and degraded['recent_n'] == 5 and degraded['recent_bad'] == 3
               and degraded['hard_failure_count'] == degraded['unrated_bad_count'] == 3
-              and degraded['unknown_exit_count'] == 3 and degraded['p_clean'] < haiku_prior['p_clean'])
+              and degraded['unknown_exit_count'] == 3 and degraded['p_exec'] < haiku_prior['p_exec'])
         check('exit diagnoses take precedence over nonzero wrapper codes; legacy codes still work',
               not _bad_exit(dict(exit_class='quota', exit_code=75))
               and not _bad_exit(dict(exit_class='timeout_generating', exit_code=142))
@@ -5132,19 +5422,18 @@ def run_self_tests():
         unrated = candidate(evaluate(), 'scout', 'haiku:high')
         check('unrated successful exits improve execution but are not clean artifact outcomes',
               unrated['n'] == 2 and unrated['rated_n'] == 0 and unrated['clean_rate'] is None
-              and unrated['p_clean'] > haiku_prior['p_clean']
-              and math.isclose(unrated['p_artifact_clean'], haiku_prior['p_clean'] ** 0.65)
+              and unrated['p_clean'] == haiku_prior['p_clean'] and unrated['p_exec'] > haiku_prior['p_exec']
+              and unrated['p_artifact_clean'] == haiku_prior['p_clean']
               and unrated['quality_coverage'] == 0)
         check('completed exposure updates Gamma posterior, with empirical median retained',
-              unrated['dur_p50_s'] == 20 and unrated['duration_model']['a'] == 9
+              unrated['dur_p50_s'] == 20 and unrated['duration_model']['a'] == 11
               and unrated['duration_model']['b'] == haiku_prior['duration_model']['b'] + 40
-              and math.isclose(unrated['est_dur_s'], (haiku_prior['duration_model']['b'] + 40) / 8))
+              and math.isclose(unrated['est_dur_s'], (haiku_prior['duration_model']['b'] + 40) / 10))
         outcomes[rows[0]['run_id']] = {'label': 'clean'}
         rated = candidate(evaluate(), 'scout', 'haiku:high')
         check('rated outcomes override ledger and update artifacts separately from execution',
               rated['rated_n'] == 1 and rated['quality_coverage'] == 0.5
-              and math.isclose(rated['p_clean'], ((6 * haiku_prior['p_clean'] ** 0.35 + 2) / 8)
-                               * ((6 * haiku_prior['p_clean'] ** 0.65 + 1) / 7)))
+              and math.isclose(rated['p_clean'], (8 * haiku_prior['p_clean'] + 1) / 9))
         # Lower thinking effort on T2+ roles must not inherit full default-thinking quality prior.
         sol_hi = candidate(result, 'project-coding', 'sol:high')
         sol_lo = candidate(result, 'project-coding', 'sol:low')
@@ -5157,7 +5446,7 @@ def run_self_tests():
         bad = candidate(evaluate(), 'scout', 'haiku:high')
         check('three execution failures in five applicable runs demote health and disable exploration',
               bad['degraded'] and bad['exec_degraded'] and not bad['qual_degraded']
-              and bad['recent_bad'] == 3 and bad['p_clean'] < c['p_clean'] and not bad['is_trial'])
+              and bad['recent_bad'] == 3 and bad['p_exec'] < c['p_exec'] and not bad['is_trial'])
         check('degraded multipliers apply only to rework/quality, not timeout segments',
               math.isclose(bad['ec']['rework'], (1 - bad['timeout_risk_at_budget']) * (1 - bad['p_clean']) * (bad['escalation_target_base_cost'] + ROLES['scout']['bad_outcome_usd']) * 1.5)
               and math.isclose(bad['loss']['quality'], (1 - _survival(bad['duration_model'], min(bad['effective_deadline_s'], bad['effective_timeout_s']))) * (1 - bad['p_clean']) * 28 * 1.35)
@@ -5715,10 +6004,12 @@ def run_self_tests():
         _inherited = _resolve_agent_profile('pi-neon', registry['agents']['pi-neon'], registry['agents'],
                                             _defaults()['agent_profiles'], 'pi',
                                             getattr(reg, 'ADAPTER_CAPABILITIES', {}))
-        check('pi-neon inherits neon profile by exact bare model without copying authorities',
+        check('pi-neon inherits neon profile and only capability-compatible exact-model authorities',
               _inherited.get('family') == 'google' and _inherited.get('qw') == _donor_before.get('qw')
               and _inherited.get('prior_api_eq_usd') == _donor_before.get('prior_api_eq_usd')
-              and _inherited.get('specialty_authorities') == []
+              and _inherited.get('specialty_authorities') == _donor_before.get('specialty_authorities')
+              and _inherited.get('specialty_authorities_inherited') is True
+              and _inherited.get('specialty_authority_donor') == 'neon'
               and _inherited.get('roles') == _donor_before.get('roles')
               and _defaults()['agent_profiles']['neon'] == _donor_before)
         new_plan = evaluate()
@@ -5751,7 +6042,8 @@ def run_self_tests():
                                               _defaults()['agent_profiles'], 'pi',
                                               getattr(reg, 'ADAPTER_CAPABILITIES', {}))
         check('pi-hydrogen remaps donor escalate_to targets to same-route peers when registered, leaving unmatched targets unchanged',
-              _pi_hyd_prof.get('specialty_authorities') == []
+              _pi_hyd_prof.get('specialty_authorities') == ['long-context-synthesis']
+              and _pi_hyd_prof.get('specialty_authority_donor') == 'hydrogen'
               and _pi_hyd_prof.get('escalate_to', {}).get('scout') == 'pi-neon'
               and _pi_hyd_prof.get('escalate_to', {}).get('project-coding') == 'pi-carbon'
               and _pi_hyd_prof.get('escalate_to', {}).get('default') == 'pi-carbon'
@@ -5881,7 +6173,7 @@ def run_self_tests():
                                       getattr(reg, 'ADAPTER_CAPABILITIES', {}))
         check('deepseek-r2 gets a dynamic default profile',
               _dyn.get('family') == 'deepseek' and _dyn.get('prior_api_eq_usd') == 0.25 and _dyn.get('qw') == 1.0
-              and _dyn.get('prior_dur_s') == 45.0 and _dyn.get('capabilities', {}).get('write') is True
+              and _dyn.get('prior_dur_s') == ROLE_DURATION_PRIORS and _dyn.get('capabilities', {}).get('write') is True
               and _dyn.get('roles', {}).get('scout') == 2 and _dyn.get('roles', {}).get('project-coding') == 2)
         dyn_plan = evaluate()
         check('deepseek-r2 enters scout, fast-task and project-coding candidates',
@@ -6399,7 +6691,7 @@ def run_self_tests():
                   'roles': {'scout': 2, 'fast-task': 2, 'project-coding': 2},
                   'capabilities': {'write': True, 'no_tools_ok': True,
                                    'long_ctx_1m': False, 'web_search': True},
-                  'prior_dur_s': {'default': 28, 'scout': 18, 'fast-task': 26},
+                  'prior_dur_s': {'default': 28, 'scout': 18, 'fast-task': 26, 'project-coding': 260},
                   'prior_api_eq_usd': 0.05, 'escalate_to': 'pi-hydrogen'})
         for _new_aid, _new_family, _new_auth in (('agy-gemini-helium', 'google', []),
                                                  ('pi-k3-2-flash', 'kimi', ['backend-systems', 'frontend-ux'])):
@@ -7360,31 +7652,31 @@ def run_self_tests():
                 aid, reg_mod=reg, registry=fx, policy={'agent_profiles': ap or {}})
             tier_preview = {t: _preview('newcomer', {'newcomer': {'baseline_mode': 'preset', 'preset_tier': t}})
                             for t in (1, 2, 3, 4)}
-            check('preview: user preset tiers give exact Prior S0 72/82/90/95',
+            check('preview: user preset tiers give exact Prior S0 68/76/83/88',
                   all(pv['source'] == 'user' and pv['baseline_mode'] == 'preset' and pv['preset_tier'] == t
                       and pv['has_user_override'] for t, pv in tier_preview.items())
                   and [tier_preview[t]['prior_s0_by_role']['project-coding'] for t in (1, 2, 3, 4)]
-                  == [72.0, 82.0, 90.0, 95.0]
+                  == [68.0, 76.0, 83.0, 88.0]
                   and set(tier_preview[1]['roles']) == set(tier_preview[2]['roles']) == {'scout', 'fast-task', 'project-coding'}
                   and set(tier_preview[3]['roles']) == set(tier_preview[4]['roles']) == {
                       'scout', 'fast-task', 'project-coding', 'review', 'advisor'}
-                  and tier_preview[4]['prior_s0_by_role']['review'] == 95.0)
+                  and tier_preview[4]['prior_s0_by_role']['review'] == 88.0)
             explicit_preview = _preview('newcomer', {'newcomer': {'baseline_mode': 'preset', 'preset_tier': 4,
                                                                   'roles': {'review': 3}}})
             custom_preview = _preview('newcomer', {'newcomer': {'baseline_mode': 'custom', 'roles': {'scout': 1, 'review': 4},
                                                                 'specialty_authorities': ['frontend-ux']}})
             check('preview: explicit roles are honored for preset and custom baselines',
-                  explicit_preview['roles'] == {'review': 3} and explicit_preview['prior_s0_by_role'] == {'review': 90.0}
+                  explicit_preview['roles'] == {'review': 3} and explicit_preview['prior_s0_by_role'] == {'review': 83.0}
                   and custom_preview['source'] == 'user' and custom_preview['baseline_mode'] == 'custom'
                   and custom_preview['roles'] == {'scout': 1, 'review': 4}
-                  and custom_preview['prior_s0_by_role'] == {'scout': 72.0, 'review': 95.0}
+                  and custom_preview['prior_s0_by_role'] == {'scout': 68.0, 'review': 88.0}
                   and custom_preview['specialty_authorities'] == ['frontend-ux'])
             auto_preview = _preview('newcomer', {'newcomer': {}})
-            check('preview: user_auto is the neutral T2 82% baseline',
+            check('preview: user_auto is the neutral T2 76% baseline',
                   auto_preview['source'] == 'user_auto' and auto_preview['baseline_mode'] == 'auto'
                   and auto_preview['preset_tier'] is None and auto_preview['has_user_override']
                   and auto_preview['roles'] == AUTO_BASELINE_ROLES
-                  and set(auto_preview['prior_s0_by_role'].values()) == {82.0}
+                  and set(auto_preview['prior_s0_by_role'].values()) == {76.0}
                   and auto_preview['specialty_authorities'] == []
                   and auto_preview['base_source'] == 'fallback'
                   and auto_preview['base_roles'] == AUTO_BASELINE_ROLES)
@@ -7395,7 +7687,7 @@ def run_self_tests():
                   donor_auto['roles'] == donor_auto_roles == {'project-coding': 4, 'review': 3, 'advisor': 4}
                   and donor_auto['source'] == 'user_auto' and donor_auto['has_user_override']
                   and donor_auto['base_source'] == 'donor' and donor_auto['base_roles'] == donor_auto_roles
-                  and donor_auto['prior_s0_by_role'] == {'project-coding': 95.0, 'review': 90.0, 'advisor': 95.0}
+                  and donor_auto['prior_s0_by_role'] == {'project-coding': 88.0, 'review': 83.0, 'advisor': 88.0}
                   and curated_auto['roles'] == _ap_defaults_before['haiku']['roles']
                   and curated_auto['base_source'] == 'curated'
                   and curated_auto['base_roles'] == _ap_defaults_before['haiku']['roles']
@@ -7422,17 +7714,17 @@ def run_self_tests():
                       rid: round(TIER_PRIORS[t] * 100.0, 1) for rid, t in _ap_defaults_before['haiku']['roles'].items()}
                   and donor_preview['source'] == 'donor' and donor_preview['roles'] == curated_preview['roles']
                   and donor_preview['base_source'] == 'donor' and donor_preview['base_roles'] == curated_preview['roles']
-                  and donor_preview['specialty_authorities'] == []
+                  and donor_preview['specialty_authorities'] == curated_preview['specialty_authorities']
                   and fallback_preview['source'] == unregistered_preview['source'] == 'fallback'
                   and fallback_preview['base_source'] == 'fallback'
                   and fallback_preview['roles'] == fallback_preview['base_roles'] == AUTO_BASELINE_ROLES
                   and fallback_preview['baseline_mode'] == 'auto' and not fallback_preview['has_user_override']
-                  and set(fallback_preview['prior_s0_by_role'].values()) == {82.0})
+                  and set(fallback_preview['prior_s0_by_role'].values()) == {76.0})
             user_over_curated = _preview('haiku', {'haiku': {'baseline_mode': 'preset', 'preset_tier': 1}})
             bulk = all_agent_baselines(reg, registry=fx, policy={'agent_profiles': {
                 'newcomer': {}, 'proposed-only': {'baseline_mode': 'preset', 'preset_tier': 4}}})
             check('preview: overrides replace curated roles; bulk preview matches single previews and is JSON-safe',
-                  user_over_curated['source'] == 'user' and set(user_over_curated['prior_s0_by_role'].values()) == {72.0}
+                  user_over_curated['source'] == 'user' and set(user_over_curated['prior_s0_by_role'].values()) == {68.0}
                   and bulk['newcomer'] == auto_preview and bulk['haiku'] == curated_preview
                   and bulk['proposed-only']['source'] == 'user' and set(fx['agents']) <= set(bulk)
                   and json.loads(json.dumps(bulk, allow_nan=False)) == bulk

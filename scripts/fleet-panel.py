@@ -7672,7 +7672,7 @@ def run_self_tests() -> int:
             profile_baseline = profile_ov['agents']['baselines'].get('baseline-wave1', {})
             tests.append(('Wave-1 POST agent profile persists a user tier-3 Prior S0 baseline', c_profile == c_profile_ov == 200
                           and added_profile['baseline'] == profile_baseline and profile_baseline['source'] == 'user'
-                          and profile_baseline['prior_s0_by_role']['project-coding'] == 90.0
+                          and profile_baseline['prior_s0_by_role']['project-coding'] == 83.0
                           and profile_baseline['specialty_authorities'] == ['backend-systems']))
             tests.append(('Wave-1 overview exposes tier priors and builtin role/specialty catalogs',
                           profile_ov['agents']['tier_priors'] == {str(k): v for k, v in srv.routing_mod.TIER_PRIORS.items()}
@@ -7761,7 +7761,7 @@ def run_self_tests() -> int:
             c_profile_put, profile_put = http_req(base + '/api/agents/baseline-wave1', method='PUT',
                 body=dict(profile_agent, profile=dict(profile_spec, preset_tier=4)), headers={'Origin': base})
             tests.append(('Wave-1 PUT agent profile replaces the baseline', c_profile_put == 200
-                          and profile_put['baseline']['prior_s0_by_role']['project-coding'] == 95.0))
+                          and profile_put['baseline']['prior_s0_by_role']['project-coding'] == 88.0))
             c_no_profile, _ = http_req(base + '/api/agents', method='POST', body=profile_agent, headers={'Origin': base})
             tests.append(('Wave-1 omitted profile leaves the existing override unchanged', c_no_profile == 200
                           and srv.routing_mod.load_policy(srv.reg_mod)['agent_profiles']['baseline-wave1']['preset_tier'] == 4))
@@ -7963,7 +7963,7 @@ def run_self_tests() -> int:
                               and all(math.isclose(baseline['prior_s0_by_role'][role], srv.routing_mod.TIER_PRIORS[t] * 100)
                                       for role, t in e2e_expected_roles[aid].items())
                               and (aid == 'e2e-custom-code' or math.isclose(
-                                  baseline['prior_s0_by_role']['scout'], {1: 72.0, 2: 82.0, 3: 90.0, 4: 95.0}[tier]))))
+                                  baseline['prior_s0_by_role']['scout'], {1: 68.0, 2: 76.0, 3: 83.0, 4: 88.0}[tier]))))
 
             # Custom with explicit empty roles: the API refuses to create it outright ...
             e2e_before_empty = e2e_fingerprint()
@@ -8044,9 +8044,9 @@ def run_self_tests() -> int:
                                           for c in gated['roles'][role]['gated_out'])
                                   for role in ('review', 'advisor'))))
 
-            # 3c. Senior/Flagship elevation: T3/T4 win review/advisor at Prior S0 0.90/0.95,
+            # 3c. Senior/Flagship elevation: T3/T4 win review/advisor at Prior S0 0.83/0.88,
             # out of the box on pi with no capability monkeypatching.
-            for aid, prior in (('e2e-t3', 0.90), ('e2e-t4', 0.95)):
+            for aid, prior in (('e2e-t3', 0.83), ('e2e-t4', 0.88)):
                 plans = e2e_plans([aid])
                 tests.append(('E2E elevation: ' + aid + ' is selected for every role/specialty incl. review and advisor',
                               all(e2e_selects(plan, aid) for plan in plans.values())))
@@ -8067,7 +8067,7 @@ def run_self_tests() -> int:
             tests.append(('E2E capability gate: Senior T3 on codex keeps advisor tier and wins review',
                           c_codex_t3 == 200 and srv.reg_mod.ADAPTER_CAPABILITIES['codex'].get('no_tools_ok') is False
                           and codex_t3_reply['baseline']['roles'].get('advisor') == 3
-                          and math.isclose(codex_t3_reply['baseline']['prior_s0_by_role']['advisor'], 90.0)
+                          and math.isclose(codex_t3_reply['baseline']['prior_s0_by_role']['advisor'], 83.0)
                           and e2e_selects(codex_plans[('review', None)], 'e2e-t3-codex')
                           and e2e_selects(codex_plans[('review', 'backend-systems')], 'e2e-t3-codex')))
             tests.append(('E2E capability gate: Senior T3 on codex is excluded from advisor strictly by cap:no_tools_ok',
@@ -8156,7 +8156,7 @@ def run_self_tests() -> int:
             light_plans = e2e_plans(['e2e-light'], e2e_matrix)
             light_rt = e2e_routing(['e2e-light'], e2e_roles)
             tests.append(('E2E light tile: wins scout/fast-task and is strictly tier-blocked from coding T2/review/advisor',
-                          rf_post['e2e-light'][1]['baseline']['prior_s0_by_role'] == {'scout': 72.0, 'fast-task': 72.0}
+                          rf_post['e2e-light'][1]['baseline']['prior_s0_by_role'] == {'scout': 68.0, 'fast-task': 68.0}
                           and all(e2e_selects(light_plans[(role, None)], 'e2e-light')
                                   for role in ('scout', 'fast-task'))
                           and all(e2e_ineligible(light_plans[key]) for key in e2e_matrix
@@ -8175,25 +8175,25 @@ def run_self_tests() -> int:
 
             senior_plans = e2e_plans(['e2e-senior'], e2e_matrix)
             senior_rt = e2e_routing(['e2e-senior'], e2e_roles)
-            tests.append(('E2E senior tile: wins all 5 roles and specialties at Prior S0 0.90',
+            tests.append(('E2E senior tile: wins all 5 roles and specialties at Prior S0 0.83',
                           all(e2e_selects(plan, 'e2e-senior') for plan in senior_plans.values())
                           and set(rf_post['e2e-senior'][1]['baseline']['prior_s0_by_role']) == set(e2e_roles)
-                          and set(rf_post['e2e-senior'][1]['baseline']['prior_s0_by_role'].values()) == {90.0}
+                          and set(rf_post['e2e-senior'][1]['baseline']['prior_s0_by_role'].values()) == {83.0}
                           and all(senior_rt['roles'][role]['winner'].get('agent_id') == 'e2e-senior'
                                   and senior_rt['roles'][role]['winner'].get('tier') == 3
                                   for role in e2e_roles)
                           and all(senior_rt['roles'][role]['winner'].get('evidence') == 'prior'
-                                  and math.isclose(senior_rt['roles'][role]['winner']['p_clean'], 0.90)
+                                  and math.isclose(senior_rt['roles'][role]['winner']['p_clean'], 0.83)
                                   for role in ('review', 'advisor'))))
 
             reviewer_plans = e2e_plans(['e2e-reviewer'], e2e_matrix)
             reviewer_rt = e2e_routing(['e2e-reviewer'], e2e_roles)
-            tests.append(('E2E reviewer tile: wins review/advisor at Prior S0 0.95 with zero coding leakage',
+            tests.append(('E2E reviewer tile: wins review/advisor at Prior S0 0.88 with zero coding leakage',
                           all(e2e_selects(plan, 'e2e-reviewer') for key, plan in reviewer_plans.items()
                               if key[0] in ('review', 'advisor'))
                           and all(e2e_ineligible(reviewer_plans[key]) for key in e2e_coding_matrix)
                           and all(reviewer_rt['roles'][role]['winner'].get('agent_id') == 'e2e-reviewer'
-                                  and math.isclose(reviewer_rt['roles'][role]['winner']['p_clean'], 0.95)
+                                  and math.isclose(reviewer_rt['roles'][role]['winner']['p_clean'], 0.88)
                                   for role in ('review', 'advisor'))
                           and all(not reviewer_rt['roles'][role]['candidates']
                                   and {c.get('reason') for c in reviewer_rt['roles'][role]['gated_out']} == {'tier'}
@@ -8203,15 +8203,15 @@ def run_self_tests() -> int:
             c_leg4, leg4_post = http_req(base + '/api/agents', method='POST',
                 body=dict(e2e_agent('e2e-legacy-t4'), profile=legacy_t4_spec), headers={'Origin': base})
             leg4_rt = e2e_routing(['e2e-legacy-t4'], e2e_roles)
-            tests.append(('E2E legacy preset_tier=4 without explicit roles keeps all 5 roles at Prior S0 0.95',
+            tests.append(('E2E legacy preset_tier=4 without explicit roles keeps all 5 roles at Prior S0 0.88',
                           c_leg4 == 200 and set(leg4_post['baseline']['roles']) == set(e2e_roles)
                           and set(leg4_post['baseline']['prior_s0_by_role']) == set(e2e_roles)
-                          and set(leg4_post['baseline']['prior_s0_by_role'].values()) == {95.0}
+                          and set(leg4_post['baseline']['prior_s0_by_role'].values()) == {88.0}
                           and all(leg4_rt['roles'][role]['winner'].get('agent_id') == 'e2e-legacy-t4'
                                   and leg4_rt['roles'][role]['winner'].get('tier') == 4
                                   for role in e2e_roles)
                           and all(leg4_rt['roles'][role]['winner'].get('evidence') == 'prior'
-                                  and math.isclose(leg4_rt['roles'][role]['winner']['p_clean'], 0.95)
+                                  and math.isclose(leg4_rt['roles'][role]['winner']['p_clean'], 0.88)
                                   for role in ('review', 'advisor'))))
 
             # Curated donor Auto inheritance: same-model pi donor (sol) supplies roles before override.
@@ -8244,7 +8244,7 @@ def run_self_tests() -> int:
                           and all(e2e_ineligible(auto_donor_plans[key])
                                   for key in (('scout', None), ('fast-task', None)))
                           and auto_donor_rt['roles']['project-coding']['winner'].get('tier') == 4
-                          and math.isclose(auto_donor_rt['roles']['project-coding']['winner']['p_clean'], 0.95)))
+                          and math.isclose(auto_donor_rt['roles']['project-coding']['winner']['p_clean'], 0.88)))
 
             codex_rev_spec = dict(srv.routing_mod.BASELINE_PRESETS['reviewer'], baseline_mode='preset')
             c_rev_codex, rev_codex_post = http_req(
@@ -8253,11 +8253,11 @@ def run_self_tests() -> int:
                 headers={'Origin': base})
             rev_codex_plans = e2e_plans(['e2e-reviewer-codex'], e2e_matrix)
             rev_codex_rt = e2e_routing(['e2e-reviewer-codex'], e2e_roles)
-            tests.append(('E2E reviewer tile on codex: wins review at 95%, advisor cap:no_tools_ok, project-coding tier',
+            tests.append(('E2E reviewer tile on codex: wins review at 88%, advisor cap:no_tools_ok, project-coding tier',
                           c_rev_codex == 200
                           and e2e_selects(rev_codex_plans[('review', None)], 'e2e-reviewer-codex')
                           and rev_codex_rt['roles']['review']['winner'].get('agent_id') == 'e2e-reviewer-codex'
-                          and math.isclose(rev_codex_rt['roles']['review']['winner']['p_clean'], 0.95)
+                          and math.isclose(rev_codex_rt['roles']['review']['winner']['p_clean'], 0.88)
                           and all(e2e_ineligible(rev_codex_plans[key]) for key in e2e_matrix
                                   if key[0] != 'review')
                           and not rev_codex_rt['roles']['advisor']['candidates']
