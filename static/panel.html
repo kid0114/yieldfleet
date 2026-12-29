@@ -998,6 +998,57 @@
           <div class="bl-preview" id="fBaselinePreview" aria-live="polite"></div>
           <div class="bl-foot"><button type="button" class="btn ghost sm" id="fBaselineResetBtn" hidden>Reset to default</button></div>
         </fieldset>
+        <fieldset class="cal-set" id="fCalibSet">
+          <legend id="fCalibLegend">Capability calibration (AA hint &amp; micro-bench)</legend>
+          <div class="cal-summary" id="fCalibSummary" aria-live="polite"></div>
+          <details class="cal-details" id="fCalibHintDetails">
+            <summary id="fCalibHintSummary">Living benchmark / AA reference hint</summary>
+            <div class="cal-grid">
+              <div class="cal-field cal-span-2">
+                <div class="cal-label-row">
+                  <label for="fCalibSource" id="fCalibSourceLabel">Benchmark source</label>
+                  <a class="cal-link" id="fCalibSourceLink" target="_blank" rel="noopener noreferrer" hidden>Open ↗</a>
+                </div>
+                <select class="field" id="fCalibSource"></select>
+                <input class="field" id="fCalibSourceCustom" type="text" maxlength="200" autocomplete="off" aria-label="Custom source name" hidden>
+              </div>
+            <div class="cal-field">
+              <label for="fCalibScore" id="fCalibScoreLabel">Coding score</label>
+              <input class="field tabular" id="fCalibScore" type="number" min="0" step="any" inputmode="decimal" autocomplete="off" placeholder="e.g. 62.5">
+            </div>
+            <div class="cal-field">
+              <label for="fCalibTps" id="fCalibTpsLabel">Speed (tok/s)</label>
+              <input class="field tabular" id="fCalibTps" type="number" min="0" step="any" inputmode="decimal" autocomplete="off" placeholder="e.g. 85">
+            </div>
+            <div class="cal-field cal-ttft">
+              <label for="fCalibTtft" id="fCalibTtftLabel">TTFT (s)</label>
+              <input class="field tabular" id="fCalibTtft" type="number" min="0" step="any" inputmode="decimal" autocomplete="off" placeholder="e.g. 1.2">
+            </div>
+              <div class="cal-field cal-span-2">
+                <label for="fCalibNote" id="fCalibNoteLabel">Note / harness</label>
+                <input class="field" id="fCalibNote" type="text" maxlength="500" autocomplete="off">
+              </div>
+            </div>
+            <p class="form-hint cal-note" id="fCalibHintHelp"></p>
+            <div class="cal-msg is-bad" id="fCalibHintError" role="alert" hidden></div>
+            <div class="cal-actions"><button type="button" class="btn sm" id="fCalibSaveHintBtn">Save hint</button></div>
+          </details>
+          <div class="cal-run" id="fCalibRun">
+            <div class="cal-title" id="fCalibRunTitle">L0-L4 micro-benchmark</div>
+            <div class="cal-tiers" id="fCalibTiers" role="group" aria-labelledby="fCalibRunTitle">
+              <label class="cal-tier"><input type="checkbox" data-cal-tier="L0" checked><span><b class="mono">L0</b> <span data-cal-tier-name="L0">Lookup</span></span></label>
+              <label class="cal-tier"><input type="checkbox" data-cal-tier="L1" checked><span><b class="mono">L1</b> <span data-cal-tier-name="L1">Format</span></span></label>
+              <label class="cal-tier"><input type="checkbox" data-cal-tier="L2" checked><span><b class="mono">L2</b> <span data-cal-tier-name="L2">Bugfix</span></span></label>
+              <label class="cal-tier"><input type="checkbox" data-cal-tier="L3"><span><b class="mono">L3</b> <span data-cal-tier-name="L3">Invariant</span></span></label>
+              <label class="cal-tier"><input type="checkbox" data-cal-tier="L4"><span><b class="mono">L4</b> <span data-cal-tier-name="L4">Audit</span></span></label>
+            </div>
+            <p class="form-hint cal-note" id="fCalibCost"></p>
+            <div class="cal-banner" id="fCalibRunStatus" role="status" hidden></div>
+            <div class="cal-msg" id="fCalibRunError" role="alert" hidden></div>
+            <div class="cal-actions"><button type="button" class="btn sm" id="fCalibRunBtn" disabled>Run micro-bench</button></div>
+            <p class="form-hint cal-note" id="fCalibRunHelp" hidden></p>
+          </div>
+        </fieldset>
         <div class="form-errors" id="agentFormErrors"></div>
       </div>
       <div class="drawer-foot">

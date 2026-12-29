@@ -42,6 +42,8 @@ A **plugin-level** coding agent orchestrator and **dynamic economic** router for
 
 ---
 
+> **Primary reference runtime:** Most day-to-day testing and live experiments run inside **Google Antigravity** (`agy` CLI / Desktop / Remote Control), where all plugin hooks (`PreInvocation`, `PreToolUse` check-in timeout override & English gate, `PostToolUse`, and `Stop` native telemetry sync) are active end-to-end. Pi (`adapters/pi/yieldfleet.ts`) and standalone CLI modes are supported adapters; Pi's synchronous `tool_call` hook enforces focus-pool, time-window, and language gates, without Antigravity's async `NotificationTimeoutSeconds` timer override.
+
 **Start with automatic routing** (`yf` and `aw` are interchangeable):
 
 ```bash

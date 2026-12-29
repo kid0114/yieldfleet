@@ -1887,6 +1887,7 @@
     discardArmed: false,
     drawerReturnFocus: null,
     savingAgent: false,
+    cal: null, // Capability calibration state for the open agent drawer.
     idManuallyEdited: false,
     phoneOpen: false,
     phoneBusy: false,
@@ -16974,6 +16975,439 @@
     return profile;
   }
 
+  // ---- Add/Edit agent: capability calibration (external hint + opt-in L0-L4 micro-bench) ----
+  // Calibration inputs stay out of formIds: saving a hint is independent from saving the agent.
+  const CAL_TIERS = [["L0", "Lookup", "查找"], ["L1", "Format", "格式"], ["L2", "Bugfix", "修复"], ["L3", "Invariant", "不变量"], ["L4", "Audit", "审计"]];
+  const CAL_CUSTOM = "__custom__";
+  const CAL_POLL_MS = 2500;
+  const CAL_NUMBERS = [["coding_score", "fCalibScore"], ["tps", "fCalibTps"], ["ttft_s", "fCalibTtft"]];
+  const CAL_FALLBACK_SOURCES = {
+    artificial_analysis_coding_agent_index: { name: "Artificial Analysis Coding Agent Index", version: "v2.1", url: "https://artificialanalysis.ai/leaderboards/coding" },
+    livebench_2_0: { name: "LiveBench 2.0", url: "https://livebench.github.io/" },
+    swe_bench_pro: { name: "SWE-bench Pro", url: "https://scale.com/leaderboard/swe_bench_pro" },
+    terminal_bench: { name: "Terminal-Bench", url: "https://www.tbench.ai/" },
+    coderouterbench: { name: "CodeRouterBench", repo: "https://github.com/kid0114/agy-fleet-paper" },
+  };
+  let calSeq = 0;
+  let calLiving = null; // Last living_benchmarks payload; reused across drawer openings.
+
+  const calCurrent = token => Boolean(state.cal && state.cal.token === token && state.drawerOpen);
+  // Messages are stored as strings (server text) or thunks, so a language switch re-localizes them.
+  const calMsg = message => typeof message === "function" ? message() : String(message || "");
+  const calObj = value => value && typeof value === "object" && !Array.isArray(value) ? value : null;
+  const calMs = value => {
+    if (finite(value)) return value > 1e12 ? value : value * 1000;
+    const parsed = Date.parse(value || "");
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  const calDate = value => calMs(value) ? new Date(calMs(value)).toLocaleDateString(language === "zh" ? "zh-CN" : "en-US", { month: "short", day: "numeric" }) : "";
+  const calSources = () => calLiving && Object.keys(calLiving).length ? calLiving : CAL_FALLBACK_SOURCES;
+  function calSourceName(key) {
+    const entry = calSources()[key];
+    const name = String(entry?.name || key);
+    const version = String(entry?.version || "");
+    return /^v\d/.test(version) && !name.includes(version) ? `${name} ${version}` : name;
+  }
+  function calSafeUrl(value) {
+    if (typeof value !== "string" || !/^https?:\/\//i.test(value)) return "";
+    try {
+      const url = new URL(value);
+      return url.protocol === "https:" || url.protocol === "http:" ? url.href : "";
+    } catch (_) { return ""; }
+  }
+  const calSelectedTiers = () => Array.from($("fCalibTiers")?.querySelectorAll("input[data-cal-tier]:checked") || [], box => box.dataset.calTier);
+
+  function calReset(agentId) {
+    calTeardown();
+    state.cal = { token: ++calSeq, loadSeq: 0, agentId, status: null, probes: [], job: null, loading: false, loadError: "",
+      pollError: "", runError: "", hintError: "", posting: false, savingHint: false, finished: false, startedLocal: 0, timer: 0 };
+    const select = $("fCalibSource");
+    if (select) { select._lastHtml = null; select.innerHTML = ""; }
+    if ($("fCalibHintDetails")) $("fCalibHintDetails").open = false;
+  }
+
+  // Cancels polling and invalidates every in-flight response for the previous drawer.
+  function calTeardown() {
+    clearTimeout(state.cal?.timer);
+    state.cal = null;
+    ["fCalibSourceCustom", "fCalibScore", "fCalibTps", "fCalibTtft", "fCalibNote"].forEach(id => { if ($(id)) $(id).value = ""; });
+    $("fCalibTiers")?.querySelectorAll("input[data-cal-tier]").forEach(box => { box.checked = box.defaultChecked; });
+    ["fCalibHintError", "fCalibRunError", "fCalibRunStatus"].forEach(id => {
+      const el = $(id);
+      if (el) { el.hidden = true; el._lastHtml = null; el.textContent = ""; }
+    });
+  }
+
+  // Keep the newest record of each kind so a slow GET can never roll back a just-saved hint or result.
+  function calMergeStatus(prev, next) {
+    const newer = (a, b) => !a ? b || null : !b ? a : calMs(b.ts) >= calMs(a.ts) ? b : a;
+    return {
+      micro_bench: newer(prev?.micro_bench, calObj(next?.micro_bench)),
+      external_hint: newer(prev?.external_hint, calObj(next?.external_hint)),
+    };
+  }
+
+  function calApplyData(data) {
+    const cal = state.cal;
+    if (calObj(data?.living_benchmarks)) calLiving = data.living_benchmarks;
+    if (Array.isArray(data?.probes)) cal.probes = data.probes;
+    if (!cal.agentId) return;
+    const status = calObj(data?.status);
+    if (status && (!status.agent_id || status.agent_id === cal.agentId)) cal.status = calMergeStatus(cal.status, status);
+    const job = calObj(data?.jobs?.[cal.agentId]);
+    const wasRunning = Boolean(cal.job?.running);
+    if (wasRunning && !job) cal.runError = () => tr("Run status was lost (panel restarted?). Run again if no result appears.", "运行状态已丢失（面板可能重启过）。若没有出现结果，请重新运行。");
+    cal.job = job;
+    const last = calObj(job?.last_result);
+    if (!job?.running && last?.ev === "micro_bench" && (!last.agent_id || last.agent_id === cal.agentId)) {
+      cal.status = calMergeStatus(cal.status, { micro_bench: last });
+    }
+    if (wasRunning && job && !job.running) cal.finished = !job.error && last?.ev === "micro_bench";
+  }
+
+  async function calLoad({ poll = false } = {}) {
+    const cal = state.cal;
+    if (!cal) return;
+    clearTimeout(cal.timer);
+    const token = cal.token, seq = ++cal.loadSeq;
+    if (!poll) { cal.loading = true; cal.loadError = ""; renderCalibSet(); }
+    try {
+      const data = await api(cal.agentId ? `/api/benchmarks?agent=${encodeURIComponent(cal.agentId)}` : "/api/benchmarks");
+      if (!calCurrent(token) || seq !== cal.loadSeq) return;
+      cal.loading = false;
+      cal.loadError = "";
+      cal.pollError = "";
+      calApplyData(data);
+    } catch (error) {
+      if (!calCurrent(token) || seq !== cal.loadSeq) return;
+      cal.loading = false;
+      if (!poll) cal.loadError = error.message;
+      else if (error.status >= 400 && error.status < 500) { cal.job = null; cal.runError = error.message; }
+      else cal.pollError = error.message; // Transient: keep the banner and retry.
+    }
+    renderCalibSet();
+    calSchedulePoll();
+  }
+
+  function calSchedulePoll() {
+    const cal = state.cal;
+    if (!cal?.agentId || !cal.job?.running) return;
+    const token = cal.token;
+    clearTimeout(cal.timer);
+    cal.timer = setTimeout(() => { if (calCurrent(token)) void calLoad({ poll: true }); }, CAL_POLL_MS);
+  }
+
+  function calRoles(micro) {
+    return blBuiltinOnly(blCleanRoles(micro?.recommended_role_tiers));
+  }
+
+  function calSuggestLabel(roles) {
+    if (!Object.keys(roles).length) return tr("None yet", "暂无");
+    const hit = blPresetDefs().find(def => [def.roles, ...(BL_LEGACY_MATCH[def.key] || [])].some(shape => blSameRoles(roles, shape)));
+    return ({ light: tr("Light", "轻量"), worker: tr("Worker", "开发"), senior: tr("Senior", "资深"), reviewer: tr("Reviewer", "审查顾问") })[hit?.key] || tr("Custom", "自定义");
+  }
+
+  function calMicroHtml(micro) {
+    const cal = state.cal;
+    const roles = calRoles(micro);
+    const anyRole = Object.keys(roles).length > 0;
+    const scores = calObj(micro.scores_by_tier) || {};
+    const latency = calObj(micro.latency_s) || {};
+    const chips = CAL_TIERS.map(([tier]) => {
+      const score = scores[tier];
+      const thresholds = cal.probes.filter(p => p?.tier === tier && finite(p.pass_threshold)).map(p => p.pass_threshold);
+      const floor = thresholds.length ? Math.max(...thresholds) : 1;
+      const tone = !finite(score) ? "" : score >= floor ? " is-ok" : score > 0 ? " is-warn" : " is-bad";
+      const title = finite(latency[tier]) ? ` title="${esc(`${latency[tier].toFixed(1)}s`)}"` : "";
+      return `<span class="cal-chip${tone}"${title}><b class="mono">${tier}</b><span class="tabular">${finite(score) ? score.toFixed(2) : "-"}</span></span>`;
+    }).join("");
+    const meta = [finite(micro.passed) && finite(micro.total) ? tr(`${micro.passed}/${micro.total} passed`, `通过 ${micro.passed}/${micro.total}`) : "",
+      micro.pack_version, micro.model, micro.thinking, calDate(micro.ts)].filter(Boolean).join(" · ");
+    const pill = anyRole
+      ? `<span class="pill info cal-max">${esc(micro.max_tier || "-")}</span>`
+      : `<span class="pill bad cal-max">${esc(tr("Below L0 (0 passed)", "未通过 L0（0 项）"))}</span>`;
+    const rows = BL_ROLES.map(role => `<li><span>${esc(blRoleLabel(role))}</span><b class="mono">${roles[role] ? `T${roles[role]}` : "-"}</b></li>`).join("");
+    const apply = !anyRole ? "" : canManageHost()
+      ? `<div class="cal-actions"><button type="button" class="btn sm" data-cal-apply>${esc(tr("Apply suggested tier to Baseline", "应用建议 Tier 到基线"))}</button></div>`
+      : `<p class="form-hint cal-note">${esc(tr("Apply to Baseline is local-host only.", "基线应用仅限本机操作。"))}</p>`;
+    return `<div class="cal-head"><span class="cal-title">${esc(tr("Measured max tier", "实测最高档位"))}</span>${pill}</div>
+      <div class="cal-meta">${esc(meta)}</div>
+      <div class="cal-chips">${chips}</div>
+      <div class="cal-head"><span class="cal-title">${esc(tr("Judged tier position", "评定档位"))}</span><span class="cal-suggest">${esc(tr("Suggested baseline", "建议基线"))}: <b>${esc(calSuggestLabel(roles))}</b></span></div>
+      <ul class="cal-roles">${rows}</ul>${apply}`;
+  }
+
+  function calHintLineHtml(hint) {
+    const note = String(hint.note || "").replace(/^pack_version=[^;]*(;\s*)?/, "").trim();
+    const parts = [hint.source,
+      finite(hint.coding_score) ? tr(`coding ${hint.coding_score}`, `编码分 ${hint.coding_score}`) : "",
+      finite(hint.tps) ? `${hint.tps} tok/s` : "",
+      finite(hint.ttft_s) ? `TTFT ${hint.ttft_s}s` : "",
+      note, calDate(hint.ts)].filter(Boolean).join(" · ");
+    return `<div class="cal-hint-line"><b>${esc(tr("Latest external hint", "最近外部参考"))}:</b> ${esc(parts)}</div>`;
+  }
+
+  function calSummaryHtml() {
+    const cal = state.cal;
+    if (!cal.agentId) {
+      return `<p class="cal-empty">${esc(tr("Micro-bench and judged tier unlock right after saving the agent. External benchmark hints below are saved automatically with the new agent.", "保存代理后即可使用轻量测试与档位评定；下方填写的外部参考分会随新代理自动保存。"))}</p>`;
+    }
+    const parts = [];
+    if (cal.loadError) {
+      parts.push(`<div class="cal-msg is-warn"><span>${esc(tr("Calibration data is unavailable right now", "暂时无法读取校准数据"))}: ${esc(cal.loadError)}</span> <button type="button" class="btn sm" data-cal-retry>${esc(tr("Retry", "重试"))}</button></div>`);
+    }
+    const micro = cal.status?.micro_bench;
+    if (micro) parts.push(calMicroHtml(micro));
+    else if (cal.loading) parts.push(`<p class="cal-empty">${esc(tr("Loading calibration…", "正在读取校准数据…"))}</p>`);
+    else if (!cal.loadError) parts.push(`<p class="cal-empty">${esc(tr("No micro-bench recorded yet. Run it below to get a judged tier position.", "尚无轻量测试记录。在下方运行后即可得到评定档位。"))}</p>`);
+    if (cal.status?.external_hint) parts.push(calHintLineHtml(cal.status.external_hint));
+    return parts.join("");
+  }
+
+  function calShowMsg(id, message, tone = "bad") {
+    const el = $(id);
+    if (!el) return;
+    el.hidden = !message;
+    if (el.textContent !== message) text(id, message);
+    el.classList.toggle("is-bad", tone === "bad");
+    el.classList.toggle("is-warn", tone === "warn");
+  }
+
+  function calRenderSource() {
+    const select = $("fCalibSource");
+    if (!select) return;
+    const current = select.value;
+    const keys = Object.keys(calSources()).filter(key => key !== "custom");
+    setHtml(select, keys.map(key => `<option value="${esc(key)}">${esc(calSourceName(key))}</option>`).join("")
+      + `<option value="${CAL_CUSTOM}">${esc(tr("Custom", "自定义"))}</option>`);
+    select.value = keys.includes(current) || current === CAL_CUSTOM ? current : keys[0] || CAL_CUSTOM;
+    const custom = select.value === CAL_CUSTOM;
+    const input = $("fCalibSourceCustom");
+    if (input) {
+      input.hidden = !custom;
+      input.placeholder = tr("Source name", "来源名称");
+      input.setAttribute("aria-label", tr("Custom source name", "自定义来源名称"));
+    }
+    const link = $("fCalibSourceLink");
+    if (link) {
+      const entry = custom ? null : calSources()[select.value];
+      const url = calSafeUrl(entry?.url) || calSafeUrl(entry?.repo);
+      link.hidden = !url;
+      if (url) link.setAttribute("href", url); else link.removeAttribute("href");
+      text("fCalibSourceLink", tr("Open ↗", "打开 ↗"));
+      link.setAttribute("aria-label", tr(`Open ${calSourceName(select.value)} in a new tab`, `在新标签页打开 ${calSourceName(select.value)}`));
+    }
+  }
+
+  function calRenderRun() {
+    const cal = state.cal;
+    const job = cal.job;
+    const running = Boolean(job?.running) || cal.posting;
+    const banner = $("fCalibRunStatus");
+    if (banner) {
+      banner.hidden = !running && !cal.finished;
+      banner.classList.toggle("is-running", running);
+      if (running) {
+        const tiers = (Array.isArray(job?.tiers) && job.tiers.length ? job.tiers : calSelectedTiers()).join(", ");
+        const start = calMs(job?.started_at) || cal.startedLocal;
+        const elapsed = start ? Math.max(0, Math.round((Date.now() - start) / 1000)) : 0;
+        setHtml(banner, `<span class="cal-spin" aria-hidden="true"></span><span>${esc(tr(`Running ${tiers}`, `正在运行 ${tiers}`))}</span><span class="tabular cal-elapsed" aria-hidden="true"></span>${cal.pollError ? `<span class="cal-stale">${esc(tr("Status check failed, retrying…", "状态查询失败，重试中…"))}</span>` : ""}`);
+        const clock = banner.querySelector(".cal-elapsed");
+        if (clock) clock.textContent = `${elapsed}s`;
+      } else {
+        setHtml(banner, cal.finished ? `<span>${esc(tr("Micro-bench finished. Results are shown above.", "轻量测试已完成，结果见上方。"))}</span>` : "");
+      }
+    }
+    let message = calMsg(cal.runError), tone = "bad";
+    if (!message && !running && job) {
+      const last = calObj(job.last_result);
+      if (last && last.ev !== "micro_bench") {
+        const why = [last.reason, last.detail || last.message].filter(Boolean).join(": ") || job.error || last.status || tr("unknown reason", "原因未知");
+        message = `${tr("No measurement recorded", "本次未产生测量结果")} — ${why}`;
+        tone = last.status === "non_measurement" ? "warn" : "bad";
+      } else if (job.error) {
+        message = `${tr("Run failed", "运行失败")} — ${job.error}`;
+      }
+    }
+    calShowMsg("fCalibRunError", message, tone);
+  }
+
+  function calSyncControls() {
+    const cal = state.cal;
+    if (!cal) return;
+    const running = Boolean(cal.job?.running) || cal.posting;
+    $("fCalibTiers")?.querySelectorAll("input[data-cal-tier]").forEach(box => { box.disabled = running; });
+    const run = $("fCalibRunBtn");
+    if (run) run.disabled = !cal.agentId || !calSelectedTiers().length || running || cal.loading || state.savingAgent;
+    text("fCalibRunBtn", running ? tr("Running…", "运行中…") : tr("Run micro-bench", "运行轻量测试"));
+    const save = $("fCalibSaveHintBtn");
+    if (save) {
+      save.hidden = !cal.agentId;
+      save.disabled = cal.savingHint || state.savingAgent;
+    }
+    text("fCalibSaveHintBtn", cal.savingHint ? tr("Saving…", "保存中…") : tr("Save hint", "保存参考分"));
+  }
+
+  function renderCalibSet() {
+    const cal = state.cal;
+    if (!cal || !$("fCalibSet")) return;
+    text("fCalibLegend", tr("Capability calibration (AA hint & micro-bench)", "能力边界校准（AA 参考与轻量测试）"));
+    text("fCalibHintSummary", tr("Living benchmark / AA reference hint", "活榜 / AA 参考分"));
+    text("fCalibSourceLabel", tr("Benchmark source", "参考榜单"));
+    text("fCalibScoreLabel", tr("Coding score", "编码分"));
+    text("fCalibTpsLabel", tr("Speed (tok/s)", "速度 (tok/s)"));
+    text("fCalibTtftLabel", tr("TTFT (s)", "首字延迟 (s)"));
+    text("fCalibNoteLabel", tr("Note / harness", "备注 / 运行框架"));
+    [["fCalibScore", "e.g. 62.5", "如 62.5"], ["fCalibTps", "e.g. 85", "如 85"], ["fCalibTtft", "e.g. 1.2", "如 1.2"],
+      ["fCalibNote", "harness, score scale, date", "运行框架、分值口径、日期"]].forEach(([id, en, zh]) => { if ($(id)) $(id).placeholder = tr(en, zh); });
+    calRenderSource();
+    text("fCalibHintHelp", cal.agentId
+      ? tr("Reference only. Saved separately from the agent form.", "仅作参考，与代理表单分开保存。")
+      : tr("Saved automatically after the agent is created.", "创建代理后自动保存。"));
+    calShowMsg("fCalibHintError", calMsg(cal.hintError));
+    text("fCalibRunTitle", tr("L0-L4 micro-benchmark", "L0-L4 轻量测试"));
+    CAL_TIERS.forEach(([tier, en, zh]) => {
+      const el = $("fCalibTiers")?.querySelector(`[data-cal-tier-name="${tier}"]`);
+      if (el) el.textContent = tr(en, zh);
+    });
+    text("fCalibCost", tr("Opt-in only: runs isolated CLI probes (uses real quota).", "仅手动点击运行：通过隔离 CLI 探针执行（会消耗真实配额）。"));
+    text("fCalibRunHelp", tr("Save agent first to run L0-L4 micro-bench.", "先保存代理后即可运行 L0-L4 轻量测试。"));
+    if ($("fCalibRunHelp")) $("fCalibRunHelp").hidden = Boolean(cal.agentId);
+    setHtml($("fCalibSummary"), calSummaryHtml());
+    calRenderRun();
+    calSyncControls();
+  }
+
+  // Read the hint inputs. `entered` = the user typed something worth saving.
+  function calReadHint() {
+    const selected = $("fCalibSource")?.value || "";
+    const custom = selected === CAL_CUSTOM;
+    const customText = custom ? ($("fCalibSourceCustom")?.value || "").trim() : "";
+    const note = ($("fCalibNote")?.value || "").trim();
+    const values = {};
+    let error = "", field = "", typed = false;
+    CAL_NUMBERS.forEach(([key, id]) => {
+      const input = $(id);
+      const raw = (input?.value || "").trim();
+      const bad = Boolean(input?.validity?.badInput);
+      const n = raw === "" ? null : Number(raw);
+      if (raw || bad) typed = true;
+      if (!error && (bad || (n !== null && (!Number.isFinite(n) || n < 0)))) {
+        error = () => tr("Score, speed and TTFT must be non-negative numbers.", "编码分、速度和首字延迟必须是非负数字。");
+        field = id;
+      }
+      values[key] = n;
+    });
+    const entered = Boolean(typed || note || customText);
+    if (!error && entered && custom && !customText) {
+      error = () => tr("Enter the custom source name.", "请填写自定义来源名称。");
+      field = "fCalibSourceCustom";
+    }
+    return { entered, error, field, record: { source: custom ? customText : calSourceName(selected), ...values, note } };
+  }
+
+  async function calSaveHint() {
+    const cal = state.cal;
+    if (!cal?.agentId || cal.savingHint || state.savingAgent) return;
+    const hint = calReadHint();
+    if (hint.error || !hint.entered) {
+      cal.hintError = hint.error || (() => tr("Enter a score, speed, TTFT or note first.", "请先填写编码分、速度、首字延迟或备注。"));
+      renderCalibSet();
+      $(hint.field || "fCalibScore")?.focus();
+      return;
+    }
+    const token = cal.token;
+    cal.savingHint = true;
+    cal.hintError = "";
+    renderCalibSet();
+    try {
+      const result = await api("/api/benchmarks/hint", { method: "POST", body: JSON.stringify({ agent_id: cal.agentId, ...hint.record }) });
+      showToast(tr("Reference hint saved", "参考分已保存"));
+      if (!calCurrent(token)) return;
+      cal.status = calMergeStatus(calMergeStatus(cal.status, result.status), { external_hint: result.record });
+      if (cal.loadError) void calLoad();
+    } catch (error) {
+      if (calCurrent(token)) cal.hintError = error.message;
+    } finally {
+      if (calCurrent(token)) { cal.savingHint = false; renderCalibSet(); }
+    }
+  }
+
+  async function calRun() {
+    const cal = state.cal;
+    const tiers = calSelectedTiers();
+    if (!cal?.agentId || !tiers.length || cal.posting || cal.job?.running || state.savingAgent) return;
+    const token = cal.token;
+    clearTimeout(cal.timer);
+    ++cal.loadSeq; // Ignore reads that started before this run.
+    cal.posting = true;
+    cal.loading = false;
+    cal.finished = false;
+    cal.runError = "";
+    cal.pollError = "";
+    cal.job = null;
+    cal.startedLocal = Date.now();
+    renderCalibSet();
+    try {
+      const result = await api("/api/benchmarks/run", { method: "POST", body: JSON.stringify({ agent_id: cal.agentId, tiers }) });
+      if (!calCurrent(token)) return;
+      ++cal.loadSeq;
+      cal.posting = false;
+      cal.job = { tiers, ...calObj(result.job), running: true };
+      renderCalibSet();
+      calSchedulePoll();
+    } catch (error) {
+      if (!calCurrent(token)) return;
+      cal.posting = false;
+      cal.runError = error.message;
+      renderCalibSet();
+      void calLoad({ poll: true }); // e.g. 409: pick up the job that is already running.
+    }
+  }
+
+  function calApplyBaseline() {
+    const bl = state.bl;
+    const roles = calRoles(state.cal?.status?.micro_bench);
+    if (!bl || !canManageHost() || state.savingAgent || !Object.keys(roles).length) return;
+    blEnsureCustom(bl);
+    // Custom (non built-in) role keys ride along; built-in roles become exactly the judged ones.
+    bl.roles = { ...Object.fromEntries(Object.entries(bl.roles).filter(([role]) => !BL_ROLES.includes(role))), ...roles };
+    bl.touched = true;
+    bl.reset = false;
+    const details = $("fBaselineRoles");
+    if (details) details.open = true;
+    syncBaselineUI();
+    blDisarmDiscard();
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    $("fBaselineSet")?.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
+    showToast(tr("Applied to baseline. Save agent to keep it.", "已应用到基线，点击「保存代理」后生效。"));
+  }
+
+  function onCalibClick(event) {
+    if (event.target.closest("[data-cal-apply]")) calApplyBaseline();
+    else if (event.target.closest("[data-cal-retry]")) void calLoad();
+    else if (event.target.closest("#fCalibSaveHintBtn")) void calSaveHint();
+    else if (event.target.closest("#fCalibRunBtn")) void calRun();
+  }
+
+  function onCalibChange(event) {
+    if (!state.cal) return;
+    if (event.target.id === "fCalibSource") calRenderSource();
+    if (event.target.matches("input[data-cal-tier]")) calSyncControls();
+  }
+
+  function onCalibInput() {
+    if (state.cal?.hintError) { state.cal.hintError = ""; calShowMsg("fCalibHintError", ""); }
+  }
+
+  // Enter inside a calibration control must never implicitly submit (save) the agent form.
+  function onCalibKeydown(event) {
+    if (event.key !== "Enter" || !event.target.matches("input, select")) return;
+    event.preventDefault();
+    if (event.isComposing || event.keyCode === 229) return; // Enter that commits IME text is not a save.
+    if (event.target.closest("#fCalibHintDetails")) void calSaveHint();
+  }
+
   function showFormError(message) {
     text("agentFormErrors", message);
     $("agentFormErrors")?.classList.add("visible");
@@ -17017,7 +17451,9 @@
     if (blRoles) blRoles.open = state.bl.mode === "custom";
     if ($("fBaselineSet")) $("fBaselineSet").hidden = !canManageHost();
     renderBaselineSet();
+    calReset(agent ? id : null);
     state.drawerOpen = true;
+    void calLoad();
     state.drawerSnapshot = formSnapshot();
     showLayer($("drawerBackdrop"), $("agentDrawer"));
     const drawerBody = $("agentDrawer")?.querySelector(".drawer-body");
@@ -17036,6 +17472,7 @@
     }
     state.drawerOpen = false;
     state.discardArmed = false;
+    calTeardown();
     hideLayer($("drawerBackdrop"), $("agentDrawer"));
     $("agentDrawer")?.setAttribute("aria-hidden", "true");
     if (!state.phoneOpen && !state.run.open) lockScroll(false);
@@ -17071,6 +17508,14 @@
       return;
     }
     if (profile !== undefined) payload.profile = profile;
+    const isNew = !$("fId").readOnly;
+    const hint = isNew && state.cal ? calReadHint() : null;
+    if (hint?.error) {
+      showFormError(calMsg(hint.error));
+      if ($("fCalibHintDetails")) $("fCalibHintDetails").open = true;
+      $(hint.field)?.focus({ preventScroll: true });
+      return;
+    }
     if (!$("fId").readOnly && state.overview?.agents?.registry?.agents?.[payload.id]) {
       showFormError(t("That ID already exists. Edit the existing agent instead."));
       $("fId").focus({ preventScroll: true });
@@ -17080,10 +17525,17 @@
     const fields = formIds.map(id => $(id)).filter(Boolean);
     fields.forEach(field => { field.disabled = true; });
     if ($("fBaselineSet")) $("fBaselineSet").disabled = true;
+    if ($("fCalibSet")) $("fCalibSet").disabled = true;
+    let hintRequest = null;
     try {
       const saved = await mutate("/api/agents", "POST", payload, result => {
         closeDrawer(true);
         if (!result.synced) showToast(t("Agent saved; rules sync was not completed"), "warn");
+        // Best effort: the agent is already saved, so a failed hint only warns.
+        if (hint?.entered) {
+          hintRequest = api("/api/benchmarks/hint", { method: "POST", body: JSON.stringify({ agent_id: payload.id, ...hint.record }) })
+            .then(() => null, error => error);
+        }
       }, t("Saved {id}", { id: payload.id }));
       // A saved prefill resolves upgrade/stale suggestions; tuck away the scan list and refresh the cached diff.
       if (saved && state.discover.data) {
@@ -17095,8 +17547,12 @@
       state.savingAgent = false;
       fields.forEach(field => { field.disabled = false; });
       if ($("fBaselineSet")) $("fBaselineSet").disabled = false;
+      if ($("fCalibSet")) $("fCalibSet").disabled = false;
+      calSyncControls();
       updateBusyUI();
     }
+    const hintError = await hintRequest;
+    if (hintError) showToast(tr(`Agent saved, but the reference hint was not: ${hintError.message}`, `代理已保存，但参考分保存失败：${hintError.message}`), "warn");
   }
 
   // Change only the relevant Actions cell when arming/canceling confirmation.
@@ -17295,6 +17751,7 @@
       renderPhoneUI(state.overview);
     }
     if (state.bl && state.drawerOpen) renderBaselineSet();
+    if (state.cal && state.drawerOpen) renderCalibSet();
     renderTab(state.tab);
     if (state.run.open) {
       if (state.run.kind === "main") renderMainSheet();
@@ -18105,6 +18562,10 @@
     on("fBaselineSet", "click", onBaselineClick);
     on("fBaselineMode", "keydown", onBaselineKeydown);
     on("fBaselineSet", "change", onBaselineChange);
+    on("fCalibSet", "click", onCalibClick);
+    on("fCalibSet", "change", onCalibChange);
+    on("fCalibSet", "input", onCalibInput);
+    on("fCalibSet", "keydown", onCalibKeydown);
     on("agentRows", "click", event => {
       const button = event.target.closest("button");
       if (!button || button.disabled) return;

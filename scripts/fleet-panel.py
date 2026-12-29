@@ -2132,6 +2132,8 @@ class FleetHTTPServer(ThreadingHTTPServer):
         discover_fn: Optional[Callable[[], Dict[str, Any]]] = None,
         fx_fetch_fn: Optional[Callable[[], Dict[str, Any]]] = _fetch_live_usd_cny,
         auto_refresh_poll_sec: float = 30.0,
+        bench_run_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+        bench_hint_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     ):
         self.lan = bool(lan)
         self.interfaces_fn = interfaces_fn
@@ -2158,6 +2160,12 @@ class FleetHTTPServer(ThreadingHTTPServer):
         self.routing_mod = _load_sibling('agent-routing.py', 'fleet_panel_routing')
         self.history_mod = _load_sibling("cli-history.py", "fleet_panel_history")
         self.discover_mod = _load_sibling("agent-discover.py", "fleet_panel_discover")
+        self.bench_mod = _load_sibling('agent-benchmark.py', 'fleet_panel_benchmark')
+        self.bench_run_fn = bench_run_fn if bench_run_fn is not None else self.bench_mod.run_benchmark
+        self.bench_hint_fn = bench_hint_fn if bench_hint_fn is not None else self.bench_mod.record_external_hint
+        self.bench_lock = threading.Lock()
+        self._bench_jobs: Dict[str, Dict[str, Any]] = {}
+        self._bench_threads: List[threading.Thread] = []
         self.discover_fn = discover_fn
         self.discover_lock = threading.Lock()
         self.discover_probe_lock = threading.Lock()
@@ -2216,6 +2224,85 @@ class FleetHTTPServer(ThreadingHTTPServer):
             self._scheduler_thread = threading.Thread(
                 target=self._budget_scheduler_loop, name="fleet-budget-scheduler", daemon=True)
             self._scheduler_thread.start()
+
+    def benchmark_jobs_snapshot(self, agent_id=None) -> Dict[str, Dict[str, Any]]:
+        with self.bench_lock:
+            jobs = self._bench_jobs if agent_id is None else {
+                aid: job for aid, job in self._bench_jobs.items() if aid == agent_id}
+            return copy.deepcopy(jobs)
+
+    def benchmarks_payload(self, agent_id=None) -> Dict[str, Any]:
+        # Listing and polling never launch probes or create benchmark storage.
+        summary = self.bench_mod.list_pack_summary()
+        return dict(ok=True, pack_version=summary['pack_version'],
+                    living_benchmarks=summary['living_benchmarks'], probes=summary['probes'],
+                    status=self.bench_mod.collect_status(agent=agent_id),
+                    jobs=self.benchmark_jobs_snapshot(agent_id))
+
+    def start_benchmark_job(self, agent_id, tiers, thinking=None, timeout=None) -> Tuple[int, Dict[str, Any]]:
+        tiers = list(tiers)
+
+        def safe_error(exc):
+            first_line = str(exc).splitlines()[:1]
+            return ''.join(ch for ch in (first_line[0] if first_line else type(exc).__name__)
+                           if ch.isprintable())[:240] or type(exc).__name__
+
+        def run_job():
+            result = None
+            error = None
+            # Startup and shutdown snapshots share this lock; no probe runs under it.
+            with self.bench_lock:
+                stopping = self.stop_event.is_set()
+            try:
+                if stopping:
+                    result = self.bench_mod._non_measurement(
+                        agent_id, self.bench_mod.list_pack_summary()['pack_version'], 'cancelled',
+                        'benchmark cancelled during shutdown')
+                else:
+                    kwargs = dict(tiers=list(tiers), thinking=thinking, timeout=timeout, dry_run=False)
+                    # Real runners support cancellation; keep older five-argument test injections compatible.
+                    try:
+                        params = inspect.signature(self.bench_run_fn).parameters
+                    except (TypeError, ValueError):
+                        params = {}
+                    if 'cancel_event' in params:
+                        kwargs['cancel_event'] = self.stop_event
+                    result = self.bench_run_fn(agent_id, **kwargs)
+                if not isinstance(result, dict):
+                    error = 'Invalid benchmark result'
+            except Exception as exc:
+                error = safe_error(exc)
+            finally:
+                with self.bench_lock:
+                    job.update(running=False, finished_at=time.time(),
+                               last_result=copy.deepcopy(result) if isinstance(result, dict) else None,
+                               error=error)
+                    # Publish completed jobs only after dependent responses are invalidated.
+                    if isinstance(result, dict) and result.get('ev') == 'micro_bench':
+                        self.clear_response_cache()
+
+        with self.bench_lock:
+            self._bench_threads = [t for t in self._bench_threads if t.is_alive()]
+            if self.stop_event.is_set():
+                return 503, {'ok': False, 'error': 'Server is shutting down'}
+            if self._bench_jobs.get(agent_id, {}).get('running'):
+                return 409, {'ok': False, 'error': 'A benchmark is already running for this agent'}
+            if sum(bool(j.get('running')) for j in self._bench_jobs.values()) >= 2:
+                return 429, {'ok': False, 'error': 'At most two benchmarks may run concurrently'}
+            job = dict(running=True, started_at=time.time(), finished_at=None,
+                       tiers=list(tiers), thinking=thinking, last_result=None, error=None)
+            self._bench_jobs[agent_id] = job
+            accepted = copy.deepcopy(job)
+            worker = threading.Thread(target=run_job, name=f'fleet-benchmark-{agent_id}', daemon=True)
+            self._bench_threads.append(worker)
+            try:
+                # Register and start atomically so shutdown never misses or joins an unstarted worker.
+                worker.start()
+            except Exception as exc:
+                self._bench_threads.remove(worker)
+                job.update(running=False, finished_at=time.time(), error=safe_error(exc))
+                return 500, {'ok': False, 'error': 'Could not start benchmark worker'}
+        return 202, dict(ok=True, accepted=True, agent_id=agent_id, job=accepted)
 
     def main_insights_payload(self, *, days, tier, provenance, combo_tier='all',
                               slice_orch=None, slice_exec=None, slice_exec_mode='any', slice_rev=None):
@@ -2604,7 +2691,15 @@ class FleetHTTPServer(ThreadingHTTPServer):
             fx_worker = self._fx_thread
         with self._heatmap_refresh_lock:
             heatmap_worker = self._heatmap_thread
-        # Never hold the state lock while the collector's finally block drains.
+        with self.bench_lock:
+            self._bench_threads = [t for t in self._bench_threads if t.is_alive()]
+            bench_workers = list(self._bench_threads)
+        # Never hold the state/job locks while a worker's finally block drains.
+        for bench_worker in bench_workers:
+            if bench_worker is not threading.current_thread():
+                bench_worker.join(timeout=5.0)
+        with self.bench_lock:
+            self._bench_threads = [t for t in self._bench_threads if t.is_alive()]
         if scheduler and scheduler is not threading.current_thread() and scheduler.is_alive():
             scheduler.join(timeout=2.0)
         if worker and worker is not threading.current_thread() and worker.is_alive():
@@ -3082,6 +3177,15 @@ class FleetHandler(BaseHTTPRequestHandler):
     def _send_json(self, code: int, payload: Any, headers: Optional[Dict[str, str]] = None) -> None:
         self._send_json_bytes(code, self.server.encode_json(payload), headers)
 
+    def _send_raw_json(self, code: int, payload: Any) -> None:
+        """Benchmark schemas use arbitrary agent keys, not telemetry usage-counter keys."""
+        try:
+            raw = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
+        except (ValueError, UnicodeEncodeError):
+            self._send_json_bytes(500, b'{"ok":false,"error":"Invalid benchmark response"}')
+            return
+        self._send_json_bytes(code, raw)
+
     def _send_json_bytes(self, code: int, raw: bytes, headers: Optional[Dict[str, str]] = None) -> None:
         self._send_body(code, "application/json; charset=utf-8", raw, headers)
 
@@ -3280,11 +3384,12 @@ class FleetHandler(BaseHTTPRequestHandler):
                                "/api/overview", "/api/budget/pick", "/api/candidates", "/api/ledger", "/api/usage",
                                "/api/heatmap", "/api/matrix", "/api/routing", "/api/routing/preview",
                                "/api/routing/ladder", "/api/insights/main",
-                               "/api/agents/discover", "/api/discover"),
+                               "/api/agents/discover", "/api/discover", "/api/benchmarks"),
                        "POST": ("/api/pair", "/api/budget/refresh", "/api/budget/wake", "/api/budget/extra-reset", "/api/fx/refresh", "/api/gate", "/api/workers/kill", "/api/outcomes",
                                 "/api/main-outcomes", "/api/workflows/verdict", "/api/workflows/close",
                                 "/api/routing/config", "/api/routing/preview", "/api/routing",
-                                "/api/routing/ladder", "/api/agents/discover", "/api/discover", "/api/agents/disable-pool", "/api/agents/enable-pool", "/api/agents")}
+                                "/api/routing/ladder", "/api/agents/discover", "/api/discover", "/api/agents/disable-pool", "/api/agents/enable-pool", "/api/agents",
+                                "/api/benchmarks/hint", "/api/benchmarks/run")}
             run_detail_get = self.command == 'GET' and path.startswith('/api/runs/')
             agent_delete = self.command == "DELETE" and re.fullmatch(r"/api/agents/[^/]+", path) is not None
             if path not in allowed.get(self.command, ()) and not run_detail_get and not agent_delete:
@@ -3626,6 +3731,18 @@ class FleetHandler(BaseHTTPRequestHandler):
                 self._send_json(500, {"ok": False, "error": str(exc)})
             return
 
+        if path == '/api/benchmarks':
+            try:
+                # Preserve an explicitly empty agent query so validation rejects it.
+                agent_qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                aid = (self.server.bench_mod.validate_agent_id(agent_qs['agent'][0])
+                       if 'agent' in agent_qs else None)
+            except ValueError as exc:
+                self._send_raw_json(400, {'ok': False, 'error': str(exc)})
+                return
+            self._send_raw_json(200, self.server.benchmarks_payload(aid))
+            return
+
         if path == "/api/ledger":
             try:
                 limit = int((qs.get("limit") or ["30"])[0])
@@ -3651,12 +3768,21 @@ class FleetHandler(BaseHTTPRequestHandler):
             else:
                 self._send_json(200, {"ok": True, "revoked": self.server.revoke_devices()})
             return
-        max_bytes = 1024 if path == '/api/pair' else 4096 if path in ('/api/outcomes', '/api/main-outcomes', '/api/workflows/verdict', '/api/workflows/close') else 256 * 1024
+        max_bytes = (8192 if path in ('/api/benchmarks/hint', '/api/benchmarks/run') else
+                     1024 if path == '/api/pair' else 4096 if path in (
+                         '/api/outcomes', '/api/main-outcomes', '/api/workflows/verdict', '/api/workflows/close')
+                     else 256 * 1024)
         body = self._read_json_body(max_bytes=max_bytes)
         if body is None or not self._recheck_paired_session():
             return
         if path == "/api/pair" and self.device is not None:
             self._send_json(200, {"ok": True, "already_paired": True, "expires_at": self.device["expires_at"]})
+            return
+
+        if path in ('/api/benchmarks/hint', '/api/benchmarks/run'):
+            if not self._check_origin(remote=True) or not self._recheck_paired_session():
+                return
+            self._handle_benchmark_post(path, body)
             return
 
         if path in ('/api/routing/roles', '/api/routing/specialties'):
@@ -4123,6 +4249,68 @@ class FleetHandler(BaseHTTPRequestHandler):
             self._handle_delete_agent(aid)
             return
         self._send_json(404, {"ok": False, "error": f"Unknown endpoint: {path}"})
+
+    def _handle_benchmark_post(self, path: str, body: Dict[str, Any]) -> None:
+        hint = path == '/api/benchmarks/hint'
+        allowed = ({'agent_id', 'source', 'coding_score', 'tps', 'ttft_s', 'note'} if hint else
+                   {'agent_id', 'tiers', 'thinking', 'timeout'})
+        bench = self.server.bench_mod
+        try:
+            if set(body) - allowed:
+                raise ValueError('Unknown benchmark fields')
+            aid = bench.validate_agent_id(body.get('agent_id'))
+            reg = self.server.reg_mod
+            data = reg.load_registry(reg._config_path('agents.json', 'AGY_AGENTS_REGISTRY', fallback=True))
+            agents = data.get('agents') or {}
+            if aid not in agents:
+                if aid.lower() in agents:
+                    raise ValueError('Agent id resolves to a different canonical agent')
+                self._send_raw_json(404, {'ok': False, 'error': 'Agent not found'})
+                return
+            # Use the registry's pure lookup (including dynamic gpt/kimi aliases), not CLI preflight.
+            try:
+                canonical = reg._lookup_agent(data, aid)[0]
+            except reg.RegistryError as exc:
+                raise ValueError('Cannot resolve canonical agent id') from exc
+            if canonical != aid:
+                raise ValueError('Agent id resolves to a different canonical agent')
+            if hint:
+                source, note = body.get('source'), body.get('note', '')
+                if not isinstance(source, str) or not isinstance(note, str):
+                    raise ValueError('source and note must be strings')
+                try:
+                    source.encode('utf-8')
+                    note.encode('utf-8')
+                except UnicodeEncodeError as exc:
+                    raise ValueError('source and note must be valid UTF-8') from exc
+                if not source.strip() or len(source.strip()) > 200 or any(ord(ch) < 32 for ch in source.strip()):
+                    raise ValueError('source must be 1..200 printable characters on one line')
+                values = {}
+                for key in ('coding_score', 'tps', 'ttft_s'):
+                    value = body.get(key)
+                    if value is None or value == '':
+                        values[key] = None
+                    elif (isinstance(value, bool) or not isinstance(value, (int, float))
+                          or not math.isfinite(value) or value < 0):
+                        raise ValueError(f'{key} must be a finite non-negative number')
+                    else:
+                        values[key] = float(value)
+                rec = self.server.bench_hint_fn(aid, source=source, note=note, **values)
+                self.server.clear_response_cache()
+                self._send_raw_json(200, dict(ok=True, record=rec, status=bench.collect_status(agent=aid)))
+            else:
+                tiers = body.get('tiers')
+                selected = bench.normalize_tiers(tiers if tiers is not None else ['L0', 'L1', 'L2'])
+                thinking = body.get('thinking')
+                thinking = None if thinking is None or thinking == '' else bench._clean_thinking(thinking)
+                timeout = body.get('timeout')
+                if isinstance(timeout, bool):
+                    raise ValueError('timeout must be a number')
+                timeout = None if timeout is None or timeout == '' else bench._clean_timeout(timeout)
+                code, payload = self.server.start_benchmark_job(aid, selected, thinking=thinking, timeout=timeout)
+                self._send_raw_json(code, payload)
+        except (ValueError, OverflowError) as exc:
+            self._send_raw_json(400, {'ok': False, 'error': str(exc)})
 
     def _handle_routing_catalog(self, collection: str, item_id: str, spec=None) -> None:
         routing_mod = self.server.routing_mod
@@ -5091,12 +5279,56 @@ def run_self_tests() -> int:
                 'timestamp': fixed_now * 1000, 'provider': 'openai-codex', 'model': 'gpt-6.1-sol',
                 'usage': {'input': 3, 'cacheRead': 7, 'output': 2}}}) + '\n')
         offline.enter_context(patch.dict(os.environ, {'AGY_PRICES_FILE': os.path.join(PLUGIN_ROOT, 'defaults', 'prices.json')}))
+        # Inject benchmark writers/runners: only isolated fixture JSONL, never a real probe.
+        bench_release = threading.Event()
+        bench_release.set()
+        bench_started = {}
+        bench_mode = ['micro_bench']
+        bench_server = []
+        bench_unlocked = []
+
+        def fake_bench_run(aid, *, tiers, thinking, timeout, dry_run):
+            server = bench_server[0]
+            for lock in (server.write_lock, server.bench_lock):
+                unlocked = lock.acquire(blocking=False)
+                bench_unlocked.append(unlocked)
+                if unlocked:
+                    lock.release()
+            bench_started.setdefault(aid, threading.Event()).set()
+            if not bench_release.wait(3):
+                raise RuntimeError('test benchmark was not released')
+            if bench_mode[0] == 'exception':
+                raise RuntimeError('safe failure\x1b\nTraceback: must not be exposed' + 'x' * 500)
+            if bench_mode[0] == 'non_measurement':
+                return server.bench_mod._non_measurement(
+                    aid, server.bench_mod.list_pack_summary()['pack_version'], 'preflight_failed',
+                    'offline preflight fixture')
+            bench = server.bench_mod
+            rec = bench.build_micro_record(
+                aid, 'offline-model', thinking or 'default', bench.list_pack_summary()['pack_version'],
+                {tier: True for tier in tiers}, {tier: 1.0 for tier in tiers},
+                {tier: 0.01 for tier in tiers}, len(tiers), len(tiers))
+            bench._append_record(rec)
+            return rec
+
+        bench_run = Mock(side_effect=fake_bench_run)
+        bench_hint = Mock(side_effect=lambda *args, **kwargs:
+                          bench_server[0].bench_mod.record_external_hint(*args, **kwargs))
+
+        def await_benchmarks(server):
+            for _ in range(600):
+                if not any(job['running'] for job in server.benchmark_jobs_snapshot().values()):
+                    return True
+                threading.Event().wait(0.005)
+            return False
+
         # auto_refresh_poll_sec=0: keep this server demand-driven; the scheduler has its own tests.
         srv = FleetHTTPServer(("127.0.0.1", DEFAULT_PORT), FleetHandler, refresh_fn=fake_refresh,
                               auto_refresh_backoff=(0.25, 0.5, 1.0), bind_and_activate=False,
                               auto_refresh_poll_sec=0,
-                              history_roots=history_roots,
+                              history_roots=history_roots, bench_run_fn=bench_run, bench_hint_fn=bench_hint,
                               fx_fetch_fn=lambda: {"rate": 6.6806, "source": "mock-fx", "fetched_at": fixed_now})
+        bench_server[:] = [srv]
         rules_sync = isolate_rules(srv)
         # Routing requests would otherwise scan in the background under unrelated patches;
         # section 7f exercises the real helper on its own server.
@@ -8768,7 +9000,254 @@ def run_self_tests() -> int:
                           and not [aid for aid in rf_final_reg['agents'] if aid.startswith('e2e-')]
                           and not [aid for aid in rf_final_prof if aid.startswith('e2e-')]))
 
-            # 5b. Model discovery: empty before scan, mocked POST scan, cached re-diff
+            # 5b. Benchmark references/hints are idle; probes are strictly explicit and asynchronous.
+            bench_ids = list(srv.reg_mod.load_registry(reg_path)['agents'])[:3]
+            aid, second_aid, third_aid = bench_ids
+            bench_path = os.path.join(bdir, 'benchmarks.jsonl')
+            c_b_all, b_all = http_req(base + '/api/benchmarks')
+            c_b_one, b_one = http_req(base + '/api/benchmarks?agent=' + aid)
+            tests.append(('benchmarks GET lists living references and probes without writes, jobs or LLM calls',
+                          c_b_all == c_b_one == 200 and b_all['ok'] and b_all['pack_version']
+                          and len(b_all['living_benchmarks']) == len(srv.bench_mod.LIVING_KEYS)
+                          and {p['tier'] for p in b_all['probes']} == set(srv.bench_mod.TIERS)
+                          and b_all['jobs'] == b_one['jobs'] == {}
+                          and b_one['status']['agent_id'] == aid and b_one['status']['micro_bench'] is None
+                          and not os.path.exists(bench_path) and not bench_run.called and not bench_hint.called))
+            tests.append(('benchmarks GET rejects invalid and explicitly empty agent filters',
+                          all(http_req(base + '/api/benchmarks?agent=' + bad)[0] == 400
+                              for bad in ('../outside', '', 'bad%20id'))))
+
+            def benchmark_post(kind, payload, headers=None):
+                return http_req(base + '/api/benchmarks/' + kind, method='POST', body=payload,
+                                headers={'Origin': base} if headers is None else headers)
+
+            hint_body = dict(agent_id=aid, source='artificial_analysis_coding_agent_index',
+                             coding_score=42.5, tps=100, ttft_s=0.5, note='offline fixture')
+            with patch.object(srv, 'clear_response_cache', wraps=srv.clear_response_cache) as clear:
+                c_hint, saved_hint = benchmark_post('hint', hint_body)
+            tests.append(('benchmark hint saves an external hint and refreshes status/cache in isolated budget dir',
+                          c_hint == 200 and saved_hint['ok'] and clear.called
+                          and saved_hint['record']['ev'] == 'external_hint'
+                          and saved_hint['status']['external_hint'] == saved_hint['record']
+                          and bench_hint.call_args.args == (aid,)
+                          and bench_hint.call_args.kwargs == dict(source=hint_body['source'], coding_score=42.5,
+                              tps=100.0, ttft_s=0.5, note='offline fixture')
+                          and os.path.isfile(bench_path)))
+            c_empty_hint, empty_hint = benchmark_post('hint', dict(hint_body, coding_score='', tps='', ttft_s=''))
+            tests.append(('benchmark hint treats empty numeric inputs as None',
+                          c_empty_hint == 200 and all(empty_hint['record'][key] is None
+                                                     for key in ('coding_score', 'tps', 'ttft_s'))))
+            invalid_hints = [(f'{key}={value!r}', dict(hint_body, **{key: value}))
+                             for key in ('coding_score', 'tps', 'ttft_s')
+                             for value in (True, -1, float('nan'), float('inf'), '12', [], 10 ** 400)]
+            invalid_hints += [('unknown key', dict(hint_body, surprise=True)),
+                             ('invalid agent', dict(hint_body, agent_id='../bad')),
+                             ('non-string source', dict(hint_body, source=3)),
+                             ('non-string note', dict(hint_body, note=None)),
+                             ('lone surrogate source', dict(hint_body, source='bad\ud800')),
+                             ('lone surrogate note', dict(hint_body, note='bad\ud800'))]
+            hint_calls_before = bench_hint.call_count
+            for label, payload in invalid_hints:
+                tests.append(('benchmark hint rejects ' + label,
+                              benchmark_post('hint', payload)[0] == 400
+                              and bench_hint.call_count == hint_calls_before))
+            tests.append(('benchmark hint rejects unknown agents and missing/foreign Origin without saving',
+                          benchmark_post('hint', dict(hint_body, agent_id='missing-benchmark-agent'))[0] == 404
+                          and benchmark_post('hint', hint_body, {})[0] == 403
+                          and benchmark_post('hint', hint_body, {'Origin': 'http://evil.example'})[0] == 403
+                          and bench_hint.call_count == hint_calls_before))
+            invalid_runs = [('invalid tier', {'tiers': ['L5']}), ('empty tiers', {'tiers': []}),
+                            ('unknown key', {'dry_run': True}), ('invalid agent', {'agent_id': '../bad'}),
+                            ('boolean timeout', {'timeout': True}), ('negative timeout', {'timeout': -1}),
+                            ('nonfinite timeout', {'timeout': float('nan')}), ('huge timeout', {'timeout': 10 ** 400}),
+                            ('non-string thinking', {'thinking': True}), ('bad thinking', {'thinking': 'bad level'})]
+            for label, payload in invalid_runs:
+                tests.append(('benchmark run rejects ' + label,
+                              benchmark_post('run', dict({'agent_id': aid}, **payload))[0] == 400
+                              and not bench_run.called))
+            tests.append(('benchmark run rejects unknown agent and missing/foreign Origin before launching',
+                          benchmark_post('run', {'agent_id': 'missing-benchmark-agent'})[0] == 404
+                          and benchmark_post('run', {'agent_id': aid}, {})[0] == 403
+                          and benchmark_post('run', {'agent_id': aid}, {'Origin': 'http://evil.example'})[0] == 403
+                          and not bench_run.called))
+            for kind in ('hint', 'run'):
+                tests.append(('benchmark ' + kind + ' enforces the 8192-byte body limit',
+                              benchmark_post(kind, {'padding': 'x' * 8192})[0] == 413))
+            bench_release.clear()
+            try:
+                with patch.object(srv, 'clear_response_cache', wraps=srv.clear_response_cache) as clear:
+                    c_run, accepted = benchmark_post('run', {'agent_id': aid})
+                    first_started = bench_started.setdefault(aid, threading.Event()).wait(1)
+                    c_duplicate, _ = benchmark_post('run', {'agent_id': aid})
+                    c_second, _ = benchmark_post('run', {'agent_id': second_aid, 'tiers': list(srv.bench_mod.TIERS),
+                                                               'thinking': ' HIGH ', 'timeout': 12})
+                    second_started = bench_started.setdefault(second_aid, threading.Event()).wait(1)
+                    c_cap, _ = benchmark_post('run', {'agent_id': third_aid})
+                    c_poll, poll = http_req(base + '/api/benchmarks?agent=' + aid)
+                    snapshot = srv.benchmark_jobs_snapshot(aid)
+                    snapshot[aid]['tiers'].append('bad')
+                    tests.append(('benchmark run returns 202 immediately with default tiers and running status',
+                                  c_run == 202 and accepted['ok'] and accepted['accepted'] and first_started
+                                  and accepted['job']['running'] and accepted['job']['finished_at'] is None
+                                  and accepted['job']['tiers'] == ['L0', 'L1', 'L2']
+                                  and bench_run.call_args_list[0].kwargs == dict(tiers=['L0', 'L1', 'L2'],
+                                      thinking=None, timeout=None, dry_run=False)
+                                  and c_poll == 200 and set(poll['jobs']) == {aid} and poll['jobs'][aid]['running']
+                                  and 'bad' not in srv.benchmark_jobs_snapshot(aid)[aid]['tiers']))
+                    tests.append(('benchmark jobs reject duplicate agents (409) and a third concurrent job (429)',
+                                  c_duplicate == 409 and c_second == 202 and second_started and c_cap == 429
+                                  and bench_run.call_count == 2 and all(bench_unlocked)
+                                  and bench_run.call_args_list[1].kwargs == dict(tiers=['L0', 'L1', 'L2', 'L3', 'L4'],
+                                      thinking='high', timeout=12.0, dry_run=False)))
+                    clear.reset_mock()
+                    bench_release.set()
+                    completed = await_benchmarks(srv)
+                c_done, done = http_req(base + '/api/benchmarks?agent=' + second_aid)
+                finished = done['jobs'][second_aid]
+                tests.append(('benchmark completion exposes measured tiers/recommendations and invalidates cache',
+                              completed and clear.call_count == 2 and c_done == 200 and not finished['running']
+                              and isinstance(finished['finished_at'], float) and finished['error'] is None
+                              and finished['last_result']['ev'] == 'micro_bench'
+                              and done['status']['max_tier'] == 'L4'
+                              and done['status']['micro_bench']['recommended_role_tiers']['review'] == 4))
+                finished['last_result']['scores_by_tier']['L0'] = -1
+                tests.append(('benchmark job snapshots isolate nested result dictionaries',
+                              srv.benchmark_jobs_snapshot(second_aid)[second_aid]['last_result']['scores_by_tier']['L0'] == 1.0))
+                bench_mode[0] = 'non_measurement'
+                measured_before_non = srv.bench_mod.collect_status(agent=aid)['micro_bench']
+                with patch.object(srv, 'clear_response_cache', wraps=srv.clear_response_cache) as non_clear:
+                    c_non, _ = benchmark_post('run', {'agent_id': aid, 'thinking': '', 'timeout': ''})
+                    non_done = await_benchmarks(srv)
+                non_job = srv.benchmark_jobs_snapshot(aid)[aid]
+                tests.append(('benchmark non_measurement completes cleanly without replacing measured status',
+                              c_non == 202 and non_done and non_clear.call_count == 1
+                              and not non_job['running'] and non_job['error'] is None
+                              and non_job['last_result']['status'] == 'non_measurement'
+                              and 'ev' not in non_job['last_result']
+                              and srv.bench_mod.collect_status(agent=aid)['micro_bench'] == measured_before_non))
+                bench_mode[0] = 'exception'
+                c_error, _ = benchmark_post('run', {'agent_id': aid})
+                error_done = await_benchmarks(srv)
+                error_job = srv.benchmark_jobs_snapshot(aid)[aid]
+                tests.append(('benchmark worker exceptions finish with short sanitized errors, never tracebacks',
+                              c_error == 202 and error_done and error_job['error'] == 'safe failure'
+                              and error_job['last_result'] is None and not error_job['running']))
+                with patch.object(threading.Thread, 'start', side_effect=RuntimeError('worker unavailable')):
+                    c_start_fail, _ = benchmark_post('run', {'agent_id': aid})
+                failed_start_job = srv.benchmark_jobs_snapshot(aid)[aid]
+                tests.append(('benchmark thread launch failure releases its running slot cleanly',
+                              c_start_fail == 500 and not failed_start_job['running']
+                              and failed_start_job['error'] == 'worker unavailable'
+                              and failed_start_job['finished_at'] is not None))
+                c_jobs_all, jobs_all = http_req(base + '/api/benchmarks')
+                c_jobs_none, jobs_none = http_req(base + '/api/benchmarks?agent=' + third_aid)
+                tests.append(('benchmark polling returns all tracked jobs or an empty untracked agent selection',
+                              c_jobs_all == c_jobs_none == 200 and set(jobs_all['jobs']) == {aid, second_aid}
+                              and jobs_none['jobs'] == {} and jobs_all['status']['total_agents'] == 2))
+            finally:
+                bench_release.set()
+                await_benchmarks(srv)
+                bench_mode[0] = 'micro_bench'
+
+            # Canonical identity must match the requested registry key, including dynamic aliases.
+            bench_registry = srv.reg_mod.load_registry(reg_path)
+            alias_registry = copy.deepcopy(bench_registry)
+            alias_registry['agents']['gpt'] = dict(alias_registry['agents']['sol'])
+            calls_before_alias = (bench_run.call_count, bench_hint.call_count)
+            with patch.object(srv.reg_mod, 'load_registry', return_value=alias_registry):
+                for kind in ('hint', 'run'):
+                    for conflict in ('gpt', aid.upper()):
+                        payload = dict(hint_body, agent_id=conflict) if kind == 'hint' else {'agent_id': conflict}
+                        c_alias, alias_error = benchmark_post(kind, payload)
+                        tests.append((f'benchmark {kind} rejects canonical identity conflict {conflict}',
+                                      c_alias == 400 and alias_error['error'] ==
+                                      'Agent id resolves to a different canonical agent'
+                                      and calls_before_alias == (bench_run.call_count, bench_hint.call_count)))
+
+            # Counter-like agent IDs are schema keys, not telemetry usage fields.
+            counter_registry = copy.deepcopy(bench_registry)
+            for counter_aid in ('reasoning', 'out'):
+                counter_registry['agents'][counter_aid] = dict(counter_registry['agents']['sol'])
+            bench_bytes_before = open(bench_path, 'rb').read()
+            jobs_before_counters = srv.benchmark_jobs_snapshot()
+            try:
+                with patch.object(srv.reg_mod, 'load_registry', return_value=counter_registry), \
+                        patch.object(srv.budget_mod, '_sanitize_telemetry',
+                                     side_effect=AssertionError('benchmark responses must bypass telemetry sanitizer')):
+                    for counter_aid in ('reasoning', 'out'):
+                        c_counter_hint, counter_hint = benchmark_post('hint', dict(hint_body, agent_id=counter_aid))
+                        c_counter_run, counter_run = benchmark_post('run', {'agent_id': counter_aid, 'tiers': ['L0']})
+                        counters_done = await_benchmarks(srv)
+                        c_counter_one, counter_one = http_req(base + '/api/benchmarks?agent=' + counter_aid)
+                        tests.append((f'benchmark raw JSON preserves {counter_aid} agent in POST and filtered GET',
+                                      c_counter_hint == c_counter_one == 200 and c_counter_run == 202
+                                      and counter_hint['record']['agent_id'] == counter_aid
+                                      and counter_run['job']['tiers'] == ['L0'] and counters_done
+                                      and counter_one['status']['agent_id'] == counter_aid
+                                      and counter_one['jobs'][counter_aid]['last_result']['agent_id'] == counter_aid))
+                    c_counter_all, counter_all = http_req(base + '/api/benchmarks')
+                    tests.append(('benchmark raw JSON preserves reasoning/out keys in all-agent jobs and status',
+                                  c_counter_all == 200 and all(
+                                      isinstance(counter_all['jobs'][key], dict)
+                                      and counter_all['status']['agents'][key]['micro_bench']['agent_id'] == key
+                                      for key in ('reasoning', 'out'))))
+                    for malformed in (float('nan'), '\ud800'):
+                        with patch.object(srv, 'benchmarks_payload', return_value={'invalid': malformed}):
+                            c_bad_json, bad_json = http_req(base + '/api/benchmarks')
+                        tests.append(('benchmark raw JSON rejects invalid UTF-8/nonfinite output cleanly: ' + repr(malformed),
+                                      c_bad_json == 500 and bad_json == {'ok': False, 'error': 'Invalid benchmark response'}))
+            finally:
+                await_benchmarks(srv)
+                _atomic_write_bytes(bench_path, bench_bytes_before, 0o600)
+                with srv.bench_lock:
+                    srv._bench_jobs = jobs_before_counters
+
+            # A cancellation-aware runner is joined outside bench_lock on shutdown.
+            shutdown_started = [threading.Event(), threading.Event()]
+            shutdown_unlocked = []
+            shutdown_events = []
+
+            def shutdown_benchmark(aid, *, tiers, thinking, timeout, dry_run, cancel_event=None):
+                shutdown_events.append(cancel_event)
+                shutdown_started[int(aid[-1])].set()
+                if not cancel_event.wait(3):
+                    raise RuntimeError('shutdown did not cancel benchmark')
+                unlocked = shutdown_srv.bench_lock.acquire(blocking=False)
+                shutdown_unlocked.append(unlocked)
+                if unlocked:
+                    shutdown_srv.bench_lock.release()
+                return shutdown_srv.bench_mod._non_measurement(
+                    aid, shutdown_srv.bench_mod.list_pack_summary()['pack_version'], 'cancelled',
+                    'benchmark cancelled during shutdown')
+
+            shutdown_srv = FleetHTTPServer(('127.0.0.1', DEFAULT_PORT), FleetHandler,
+                                           auto_refresh=False, bind_and_activate=False,
+                                           history_roots={}, fx_fetch_fn=None, bench_run_fn=shutdown_benchmark,
+                                           bench_hint_fn=Mock())
+            try:
+                shutdown_codes = [shutdown_srv.start_benchmark_job('cancel-' + str(i), ['L0'])[0] for i in range(2)]
+                shutdown_ready = all(event.wait(1) for event in shutdown_started)
+                with shutdown_srv.bench_lock:
+                    shutdown_threads = list(shutdown_srv._bench_threads)
+                shutdown_srv.server_close()
+                shutdown_jobs = shutdown_srv.benchmark_jobs_snapshot()
+                tests.append(('benchmark shutdown cancels and joins tracked workers without holding bench_lock',
+                              shutdown_codes == [202, 202] and shutdown_ready and len(shutdown_threads) == 2
+                              and all(not t.is_alive() for t in shutdown_threads)
+                              and shutdown_events == [shutdown_srv.stop_event] * 2
+                              and shutdown_unlocked == [True, True] and shutdown_srv._bench_threads == []
+                              and all(not j['running'] and j['last_result']['reason'] == 'cancelled'
+                                      for j in shutdown_jobs.values())))
+                c_stopped, stopped = http_req(base + '/api/benchmarks/run', method='POST',
+                                             body={'agent_id': aid}, headers={'Origin': base}, server=shutdown_srv)
+                tests.append(('benchmark launches return 503 after stop_event is set',
+                              c_stopped == 503 and not stopped['ok']
+                              and shutdown_srv.start_benchmark_job('cancel-0', ['L0'])[0] == 503
+                              and len(shutdown_events) == 2))
+            finally:
+                shutdown_srv.server_close()
+
+            # 5c. Model discovery: empty before scan, mocked POST scan, cached re-diff
             disc_calls = [0]
             def fake_discover():
                 disc_calls[0] += 1
@@ -10202,7 +10681,8 @@ def run_self_tests() -> int:
         set_lan_networks(["10.66.0.0/24"])
         lan_srv = FleetHTTPServer(("0.0.0.0", port), FleetHandler, lan=True, auto_refresh=False,
                                   refresh_fn=fake_refresh, interfaces_fn=lambda: interfaces, bind_and_activate=False,
-                                  history_roots=history_roots)
+                                  history_roots=history_roots, bench_run_fn=bench_run, bench_hint_fn=bench_hint)
+        bench_server[:] = [lan_srv]
         isolate_rules(lan_srv)
         phone_ip = "192.168.5.10"
         phone_base = f"http://{phone_ip}:{port}"
@@ -10295,6 +10775,33 @@ def run_self_tests() -> int:
                           and saved_devices[0]["hash"] == hashlib.sha256(token.encode()).hexdigest()
                           and token not in json.dumps(saved_devices)
                           and phone("/api/pair", "POST", {"code": issue["code"]})[0] == 400))
+            # Benchmark API auth parity: same endpoints and Origin rules on a paired phone.
+            phone_bench_aid = next(iter(lan_srv.reg_mod.load_registry(reg_path)['agents']))
+            phone_hint_body = dict(agent_id=phone_bench_aid, source='livebench_2_0', coding_score=50)
+            bench_endpoints = [('/api/benchmarks', 'GET', None),
+                               ('/api/benchmarks/hint', 'POST', phone_hint_body),
+                               ('/api/benchmarks/run', 'POST', {'agent_id': phone_bench_aid})]
+            for endpoint, method, payload in bench_endpoints:
+                tests.append(('benchmark phone auth rejects unpaired ' + endpoint,
+                              phone(endpoint, method, payload)[0] == 401))
+                if method == 'POST':
+                    before_calls = (bench_run.call_count, bench_hint.call_count)
+                    tests.append(('benchmark phone rejects missing/foreign Origin for ' + endpoint,
+                                  phone(endpoint, method, payload, cookie=cookie, origin=False)[0] == 403
+                                  and phone(endpoint, method, payload, cookie=cookie,
+                                            headers={'Origin': 'http://evil.example'})[0] == 403
+                                  and before_calls == (bench_run.call_count, bench_hint.call_count)))
+            c_phone_bench, phone_bench = phone('/api/benchmarks?agent=' + phone_bench_aid, cookie=cookie)
+            c_phone_hint, phone_hint = phone('/api/benchmarks/hint', 'POST', phone_hint_body, cookie=cookie)
+            c_phone_run, phone_run = phone('/api/benchmarks/run', 'POST', {'agent_id': phone_bench_aid}, cookie=cookie)
+            phone_bench_done = await_benchmarks(lan_srv)
+            c_phone_status, phone_status = phone('/api/benchmarks?agent=' + phone_bench_aid, cookie=cookie)
+            tests.append(('paired phones can list references, save hints, start and poll async benchmarks',
+                          c_phone_bench == c_phone_hint == c_phone_status == 200 and c_phone_run == 202
+                          and phone_bench['ok'] and phone_hint['record']['ev'] == 'external_hint'
+                          and phone_run['accepted'] and phone_bench_done
+                          and not phone_status['jobs'][phone_bench_aid]['running']
+                          and phone_status['status']['micro_bench']['max_tier'] == 'L2'))
             _, outstanding = host_request("/api/pair/code")
             pairing_before_repeat = dict(lan_srv.pairing)
             repeat_responses = [phone("/api/pair", "POST", body, cookie=cookie) for body in ({}, {"code": "wrong"})]
@@ -10611,7 +11118,8 @@ def run_self_tests() -> int:
                 return body
 
             for endpoint in ("/api/budget/refresh", "/api/budget/extra-reset", "/api/gate", "/api/workers/kill", "/api/pair", "/api/outcomes",
-                             "/api/routing/config", "/api/agents", "/api/agents/discover"):
+                             "/api/routing/config", "/api/agents", "/api/agents/discover",
+                             "/api/benchmarks/hint", "/api/benchmarks/run"):
                 with lan_srv.lan_lock:
                     lan_srv.devices = list(saved_devices)
                     lan_srv._save_devices()
@@ -10619,11 +11127,14 @@ def run_self_tests() -> int:
                         patch.object(lan_srv, "refresh_budget") as refresh, \
                         patch.object(FleetHandler, "_handle_post_gate") as gate, \
                         patch.object(FleetHandler, "_handle_kill_worker") as kill, \
-                        patch.object(lan_srv.routing_mod, 'save_policy') as save:
+                        patch.object(lan_srv.routing_mod, 'save_policy') as save, \
+                        patch.object(lan_srv, 'bench_run_fn') as run_bench, \
+                        patch.object(lan_srv, 'bench_hint_fn') as hint_bench:
                     response = phone(endpoint, "POST", {}, cookie=cookie)
                 tests.append((endpoint + " rechecks the session after body parsing and rejects mid-body revocation",
                               response == (401, {"ok": False, "error": "This device is not paired. Open the panel address and enter the code from /fleet lan."})
-                              and not refresh.called and not gate.called and not kill.called and not save.called))
+                              and not refresh.called and not gate.called and not kill.called and not save.called
+                              and not run_bench.called and not hint_bench.called))
             for endpoint, payload, recorder in (
                     ("/api/main-outcomes", {'conversation_id': 'main-midbody', 'label': 'clean'}, 'record_main_outcome'),
                     ("/api/workflows/verdict", {'workflow_id': 'wf_phone09', 'verdict': 'accepted'}, 'record_workflow_verdict'),

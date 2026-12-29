@@ -3008,11 +3008,11 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
 @media (max-width: 420px) {
   .topbar .top-right .btn,
   .topbar .top-right .btn.sm { margin-left: 4px; padding: 0 6px; font-size: 12px; }
-  /* The product name outranks the host pill, which stays available on wider screens. */
-  .brand-host { display: none; }
-  .logo { width: 28px; height: 28px; margin-right: 7px; }
+  /* Keep the compact host pill (e.g. AGY) visible beside the brand name on narrow phones. */
+  .brand-host { height: 17px; padding: 0 4px; font-size: 9.5px; }
+  .logo { width: 26px; height: 26px; margin-right: 6px; }
   .topbar:has(#phoneBtn:not([hidden])) .logo { display: none; }
-  .brand-name { font-size: 14.5px; }
+  .brand-name { font-size: 14px; }
 }
 
 /* <=760px: tables become cards so no action column ever starts off-screen on tablets */
@@ -6765,7 +6765,7 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
 }
 
 /* ===== Agent drawer: role positioning & expected baseline ===== */
-.bl-set { margin: 16px 0 18px; padding: 12px 14px 14px; min-width: 0; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); }
+.bl-set { margin: 16px 0 18px; scroll-margin-top: 12px; padding: 12px 14px 14px; min-width: 0; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); }
 .bl-set legend { padding: 0 6px; font-size: 12.5px; font-weight: 650; color: var(--text-2); max-width: 100%; }
 .bl-set:disabled { opacity: 0.6; }
 .bl-hint { min-height: 0; margin: 0 0 10px; }
@@ -6801,6 +6801,72 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
 .bl-preview .bl-note.is-warn { padding: 5px 8px 5px 18px; border: 1px solid var(--amber-border); border-radius: 8px; background: var(--amber-soft); color: var(--amber-text); position: relative; }
 .bl-preview .bl-note.is-warn::before { content: ""; position: absolute; left: 7px; top: 0.85em; width: 5px; height: 5px; border-radius: 50%; background: var(--amber); }
 .bl-foot[hidden], .bl-foot:has(> [hidden]:only-child) { display: none; }
+
+/* ===== Agent drawer: capability calibration ===== */
+.cal-set { margin: 0 0 18px; scroll-margin-top: 12px; padding: 12px 14px 14px; min-width: 0; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); }
+.cal-set legend { padding: 0 6px; font-size: 12.5px; font-weight: 650; color: var(--text-2); max-width: 100%; }
+.cal-set:disabled { opacity: 0.6; }
+.cal-set .field { width: 100%; min-width: 0; background-color: var(--surface-solid); }
+.cal-summary { min-width: 0; font-size: 12.5px; line-height: 1.45; overflow-wrap: anywhere; }
+.cal-empty { margin: 0; color: var(--muted); }
+.cal-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 10px; min-width: 0; }
+.cal-title { font-size: 12.5px; font-weight: 650; color: var(--text-2); }
+.cal-summary .cal-max { max-width: 100%; white-space: normal; }
+.cal-meta { margin-top: 2px; font-size: 12px; color: var(--muted); }
+.cal-chips { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; margin: 8px 0 12px; }
+.cal-chip { display: flex; flex-direction: column; align-items: center; min-width: 0; padding: 4px 2px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--surface-solid); color: var(--muted); font-size: 12px; }
+.cal-chip.is-ok { border-color: var(--green); background: var(--green-soft); color: var(--text); }
+.cal-chip.is-warn { border-color: var(--amber-border); background: var(--amber-soft); color: var(--text); }
+.cal-chip.is-bad { border-color: var(--red-border); background: var(--red-soft); color: var(--text); }
+.cal-suggest { color: var(--muted); font-size: 12px; }
+.cal-suggest b { color: var(--text); }
+.cal-roles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; margin: 6px 0 0; padding: 0; list-style: none; }
+.cal-roles li { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; padding: 5px 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-solid); color: var(--text-2); }
+.cal-roles li > span { min-width: 0; }
+.cal-roles li > b { color: var(--text); }
+.cal-hint-line { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); color: var(--text-2); }
+.cal-details { margin-top: 12px; border-top: 1px solid var(--border); }
+.cal-details > summary { cursor: pointer; min-height: 36px; padding: 9px 0; font-size: 12.5px; font-weight: 650; line-height: 1.45; color: var(--text-2); }
+.cal-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 8px; }
+.cal-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.cal-field label { font-size: 12px; font-weight: 600; color: var(--text-2); }
+.cal-span-2 { grid-column: 1 / -1; }
+.cal-label-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.cal-link { display: inline-flex; align-items: center; min-height: 24px; padding: 0 4px; font-size: 12px; color: var(--accent); }
+.cal-note { min-height: 0; margin: 8px 0 0; }
+.cal-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+.cal-actions:has(> [hidden]:only-child) { display: none; }
+.cal-actions .btn { max-width: 100%; height: auto; min-height: 36px; white-space: normal; line-height: 1.25; }
+.cal-run { margin-top: 4px; padding-top: 10px; border-top: 1px solid var(--border); }
+.cal-tiers { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.cal-tier { display: flex; flex: 0 0 auto; align-items: center; gap: 7px; min-height: 36px; padding: 4px 12px; white-space: nowrap; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--surface-solid); color: var(--text); font-size: 12.5px; line-height: 1.3; cursor: pointer; }
+.cal-tier input { flex: none; margin: 0; }
+.cal-tier:has(input:checked) { border-color: var(--accent-border); background: var(--accent-soft); }
+.cal-tier:has(input:disabled) { opacity: 0.6; cursor: not-allowed; }
+.cal-banner, .cal-msg { margin-top: 8px; padding: 8px 11px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--surface-solid); color: var(--text-2); font-size: 12.5px; line-height: 1.45; min-width: 0; overflow-wrap: anywhere; }
+.cal-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.cal-banner.is-running { border-color: var(--accent-border); background: var(--accent-soft); color: var(--text); }
+.cal-msg.is-warn { border-color: var(--amber-border); background: var(--amber-soft); color: var(--amber-text); }
+.cal-msg.is-bad { border-color: var(--red-border); background: var(--red-soft); color: var(--red-text); }
+.cal-summary .cal-msg { margin: 0 0 8px; }
+.cal-stale { flex: 1 1 100%; color: var(--amber-text); }
+.cal-spin { flex: none; width: 12px; height: 12px; border: 2px solid var(--accent-border); border-top-color: var(--accent); border-radius: 50%; animation: cal-spin 0.8s linear infinite; }
+@keyframes cal-spin { to { transform: rotate(360deg); } }
+.cal-set :is(summary, a, button, input[type="checkbox"]):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+@media (max-width: 760px) {
+  .cal-details > summary { min-height: 40px; padding: 11px 0; }
+  .cal-link { min-height: 36px; }
+  .cal-tier { min-height: 40px; }
+  .cal-actions .btn, .cal-summary .cal-msg .btn { height: auto; min-height: var(--tap); }
+}
+@media (max-width: 640px) {
+  .cal-set { padding: 10px 10px 12px; }
+}
+@media (max-width: 520px) {
+  .cal-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cal-ttft { grid-column: 1 / -1; }
+}
 
 /* ===== Workers: session attribution & grouping ===== */
 .id-badge {

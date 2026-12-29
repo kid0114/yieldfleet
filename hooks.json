@@ -34,13 +34,9 @@
     ],
     "Stop": [
       {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 scripts/fleet_native.py --mode stop",
-            "timeout": 5
-          }
-        ]
+        "type": "command",
+        "command": "python3 scripts/fleet_native.py --mode stop",
+        "timeout": 5
       }
     ]
   }

@@ -42,6 +42,8 @@
 
 ---
 
+> **主要实验与参考宿主：** 本项目的主要实验、日常实测与全链路 hook 均在 **Google Antigravity**（`agy` CLI / Desktop / Remote Control）上完成，`PreInvocation`、`PreToolUse`（`NotificationTimeoutSeconds` 动态覆盖与可选英语门控）、`PostToolUse` 与 `Stop` 原生遥测同步完整可用。Pi（`adapters/pi/yieldfleet.ts`）与独立 CLI 为兼容适配形态；Pi 的同步 `tool_call` 钩子支持聚焦池、时间窗口与语言门控，不包含 Antigravity 的异步检查定时器覆盖能力。
+
 **默认从自动路由开始**（`yf` 与 `aw` 参数一致）：
 
 ```bash

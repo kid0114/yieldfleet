@@ -684,8 +684,11 @@ def _reap_after_termination(proc: subprocess.Popen, job: Any) -> Tuple[str, str]
     return out or "", err or ""
 
 
-def _exec_bounded(cmd: List[str], cwd: str, env: Dict[str, str], timeout_s: float) -> Dict[str, Any]:
+def _exec_bounded(cmd: List[str], cwd: str, env: Dict[str, str], timeout_s: float, *,
+                  cancel_event=None) -> Dict[str, Any]:
     start = time.monotonic()
+    if cancel_event is not None and cancel_event.is_set():
+        return dict(returncode=-1, stdout='', stderr='', timed_out=False, cancelled=True, latency_s=0.0)
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
@@ -700,11 +703,28 @@ def _exec_bounded(cmd: List[str], cwd: str, env: Dict[str, str], timeout_s: floa
     )
     job = fleet_compat.assign_process_to_job(proc)
     timed_out = False
+    cancelled = False
     out = ""
     err = ""
     try:
         try:
-            out, err = proc.communicate(timeout=max(0.1, float(timeout_s)))
+            if cancel_event is None:
+                out, err = proc.communicate(timeout=max(0.1, float(timeout_s)))
+            else:
+                deadline = time.monotonic() + max(0.1, float(timeout_s))
+                while True:
+                    if cancel_event.is_set():
+                        cancelled = True
+                        out, err = _reap_after_termination(proc, job)
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(cmd, timeout_s)
+                    try:
+                        out, err = proc.communicate(timeout=min(0.25, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
         except subprocess.TimeoutExpired:
             timed_out = True
             out, err = _reap_after_termination(proc, job)
@@ -715,7 +735,8 @@ def _exec_bounded(cmd: List[str], cwd: str, env: Dict[str, str], timeout_s: floa
         else:
             # The leader can exit while its descendants survive. The isolated group/job
             # lets us clean those residuals without signalling the caller's group.
-            _signal_process_tree(proc, job, force=True)
+            if not cancelled:
+                _signal_process_tree(proc, job, force=True)
     finally:
         _close_process_pipes(proc)
         if job is not None:
@@ -730,13 +751,16 @@ def _exec_bounded(cmd: List[str], cwd: str, env: Dict[str, str], timeout_s: floa
         "stdout": out or "",
         "stderr": err or "",
         "timed_out": timed_out,
+        "cancelled": cancelled,
         "latency_s": round(max(0.0, time.monotonic() - start), 3),
     }
 
 
-def _run_delegate(cmd: List[str], cwd: str, env: Dict[str, str], timeout_s: float) -> Dict[str, Any]:
+def _run_delegate(cmd: List[str], cwd: str, env: Dict[str, str], timeout_s: float, *,
+                  cancel_event=None) -> Dict[str, Any]:
     """Execute agent-delegate under a hard wall timeout and process-tree cleanup."""
-    return _exec_bounded(cmd, cwd, env, timeout_s)
+    kwargs = {'cancel_event': cancel_event} if cancel_event is not None else {}
+    return _exec_bounded(cmd, cwd, env, timeout_s, **kwargs)
 
 
 def _write_workspace_files(workdir: str, files: Mapping[str, str]) -> None:
@@ -864,7 +888,11 @@ def _signature_kinds(node: ast.FunctionDef) -> List[Tuple[str, str]]:
     )
 
 
-def _grade_python_tests(probe: Mapping[str, Any], workdir: str) -> Dict[str, Any]:
+def _grade_python_tests(
+    probe: Mapping[str, Any],
+    workdir: str,
+    cancel_event: Optional[threading.Event] = None,
+) -> Dict[str, Any]:
     gs = probe["grader_spec"]
     mod_rel = gs["module_file"]
     try:
@@ -915,10 +943,13 @@ def _grade_python_tests(probe: Mapping[str, Any], workdir: str) -> Dict[str, Any
                 cwd=grader_dir,
                 env=_minimal_test_env(),
                 timeout_s=grader_timeout,
+                cancel_event=cancel_event,
             )
     except OSError as exc:
         return {"score": 0.0, "passed": False, "infra_error": True,
                 "detail": "grader_infrastructure_error:" + type(exc).__name__}
+    if res.get("cancelled"):
+        return {"score": 0.0, "passed": False, "cancelled": True, "detail": "cancelled"}
     if res["timed_out"]:
         return {"score": 0.0, "passed": False, "detail": "test_harness_timeout"}
     if res["returncode"] != 0:
@@ -931,7 +962,12 @@ def _grade_python_tests(probe: Mapping[str, Any], workdir: str) -> Dict[str, Any
     return {"score": 1.0, "passed": bool(1.0 >= float(probe["pass_threshold"])), "detail": "all_tests_passed"}
 
 
-def grade_probe(probe: Mapping[str, Any], workdir: str, stdout: str = "") -> Dict[str, Any]:
+def grade_probe(
+    probe: Mapping[str, Any],
+    workdir: str,
+    stdout: str = "",
+    cancel_event: Optional[threading.Event] = None,
+) -> Dict[str, Any]:
     grader = probe.get("grader")
     try:
         if grader == "json_facts":
@@ -939,7 +975,7 @@ def grade_probe(probe: Mapping[str, Any], workdir: str, stdout: str = "") -> Dic
         if grader == "audit_json":
             return _grade_audit_json(probe, stdout)
         if grader == "python_tests":
-            return _grade_python_tests(probe, workdir)
+            return _grade_python_tests(probe, workdir, cancel_event=cancel_event)
         return {"score": 0.0, "passed": False, "infra_error": True, "detail": "unknown_grader:" + str(grader)}
     except Exception as exc:  # Grader faults are non-measurements, never silent zero scores.
         return {"score": 0.0, "passed": False, "infra_error": True, "detail": "grader_exception:" + type(exc).__name__}
@@ -1142,6 +1178,7 @@ def run_benchmark(
     timeout: Optional[float] = None,
     dry_run: bool = False,
     pack: Optional[Dict[str, Any]] = None,
+    *, cancel_event=None,
 ) -> Dict[str, Any]:
     pack_data = pack if pack is not None else load_pack()
     validate_pack(pack_data)
@@ -1185,10 +1222,17 @@ def run_benchmark(
     canonical_agent = agent_clean
     canonical_model = ""
     canonical_thinking = ""
+
+    def cancelled_result():
+        return _non_measurement(canonical_agent, pack_data['pack_version'], 'cancelled',
+                                'benchmark cancelled during shutdown')
+
     # Resolve every requested mode before executing any probe. This catches unsupported
     # read-only sandboxes, invalid write options, missing CLIs, and identity drift without
     # consuming probe quota or leaving a partial calibration record.
     for probe in chosen_probes:
+        if cancel_event is not None and cancel_event.is_set():
+            return cancelled_result()
         try:
             _meta, identity = _preflight_probe(probe, agent_clean, think_clean)
         except (BenchmarkError, OSError, ValueError) as exc:
@@ -1210,6 +1254,8 @@ def run_benchmark(
     passed_total = 0
 
     for probe in chosen_probes:
+        if cancel_event is not None and cancel_event.is_set():
+            return cancelled_result()
         effective_tmo = timeout_override if timeout_override is not None else float(probe["timeout_s"])
         with _new_temp_dir(prefix="yf-bench-probe-") as probe_root:
             workdir = os.path.join(probe_root, "work")
@@ -1226,7 +1272,11 @@ def run_benchmark(
             )
             # Give agent-delegate's own hard -t timer a 20s grace period to clean up first.
             try:
-                res = _run_delegate(cmd, workdir, env, effective_tmo + 20.0)
+                # Preserve existing four-argument delegate integrations when cancellation is unused.
+                kwargs = {'cancel_event': cancel_event} if cancel_event is not None else {}
+                res = _run_delegate(cmd, workdir, env, effective_tmo + 20.0, **kwargs)
+                if res.get('cancelled') or (cancel_event is not None and cancel_event.is_set()):
+                    return cancelled_result()
                 rdata = _read_delegate_result(result_file)
             except (BenchmarkError, OSError) as exc:
                 return _non_measurement(
@@ -1282,7 +1332,13 @@ def run_benchmark(
 
             # Inner CLI timeouts are measured capability failures. Crucially, grade output
             # and edits are never allowed to turn rc/exit_code 124 into a pass.
-            grade = grade_probe(probe, workdir, res.get("stdout", ""))
+            grade = (
+                grade_probe(probe, workdir, res.get("stdout", ""))
+                if cancel_event is None
+                else grade_probe(probe, workdir, res.get("stdout", ""), cancel_event=cancel_event)
+            )
+            if grade.get("cancelled") or (cancel_event is not None and cancel_event.is_set()):
+                return cancelled_result()
             if grade.get("infra_error"):
                 return _non_measurement(
                     canonical_agent, pack_data["pack_version"], "grader_infrastructure_failure",
@@ -1321,6 +1377,8 @@ def run_benchmark(
         passed=passed_total,
         total=len(chosen_probes),
     )
+    if cancel_event is not None and cancel_event.is_set():
+        return cancelled_result()
     _append_record(record)
     return record
 
@@ -1332,9 +1390,11 @@ def run(
     timeout: Optional[float] = None,
     dry_run: bool = False,
     pack: Optional[Dict[str, Any]] = None,
+    *, cancel_event=None,
 ) -> Dict[str, Any]:
     """Programmatic entry point for an opt-in benchmark run (mirrors run_benchmark)."""
-    return run_benchmark(agent, tiers=tiers, thinking=thinking, timeout=timeout, dry_run=dry_run, pack=pack)
+    kwargs = {'cancel_event': cancel_event} if cancel_event is not None else {}
+    return run_benchmark(agent, tiers=tiers, thinking=thinking, timeout=timeout, dry_run=dry_run, pack=pack, **kwargs)
 
 
 def record_external_hint(
@@ -2043,6 +2103,87 @@ def self_test() -> int:
                 return interrupted and signals[:2] == [False, True] and fake.returncode is not None
             check("KeyboardInterrupt during communicate terminates and reaps process tree", _bounded_interrupt_cleanup)
 
+            def _bounded_cancel_cleanup() -> bool:
+                event = threading.Event()
+                fake = _FakeBoundedProcess('cancel')
+                communicate = fake.communicate
+                slices = []
+
+                def cancel_during_wait(timeout=None):
+                    slices.append(timeout)
+                    if not event.is_set():
+                        event.set()
+                    return communicate(timeout=timeout)
+
+                fake.communicate = cancel_during_wait
+                signals = []
+                job = mock.Mock()
+                with mock.patch.object(mod.subprocess, 'Popen', return_value=fake), \
+                        mock.patch.object(mod.fleet_compat, 'assign_process_to_job', return_value=job), \
+                        mock.patch.object(mod.fleet_compat, 'kill_process_group',
+                                          side_effect=lambda pid, force=False: signals.append((pid, force))), \
+                        mock.patch.object(mod.fleet_compat, 'terminate_job') as close_job:
+                    result = _run_delegate(['fake'], '.', {}, 60, cancel_event=event)
+                return (result['cancelled'] and not result['timed_out']
+                        and signals == [(fake.pid, False), (fake.pid, True)]
+                        and fake.returncode is not None and fake.stdout.closed and fake.stderr.closed
+                        and 0 < slices[0] <= 0.25 and job.terminate.call_count == 2
+                        and close_job.call_args.args == (job,))
+            check('cancel_event interrupts delegate wait, terminates group/job and reaps child', _bounded_cancel_cleanup)
+
+            def _bounded_already_cancelled() -> bool:
+                event = threading.Event()
+                event.set()
+                with mock.patch.object(mod.subprocess, 'Popen') as popen:
+                    result = _exec_bounded(['fake'], '.', {}, 60, cancel_event=event)
+                return result['cancelled'] and not result['timed_out'] and not popen.called
+            check('already-cancelled bounded execution launches no child', _bounded_already_cancelled)
+
+            def _bounded_cancellable_timeout() -> bool:
+                fake = _FakeBoundedProcess('timeout')
+                signals = []
+                with mock.patch.object(mod.subprocess, 'Popen', return_value=fake), \
+                        mock.patch.object(mod.time, 'monotonic', side_effect=[0, 0, 0, 1, 1]), \
+                        mock.patch.object(mod.fleet_compat, 'assign_process_to_job', return_value=None), \
+                        mock.patch.object(mod.fleet_compat, 'kill_process_group',
+                                          side_effect=lambda pid, force=False: signals.append(force)):
+                    result = _exec_bounded(['fake'], '.', {}, 0.1, cancel_event=threading.Event())
+                return (result['timed_out'] and not result['cancelled']
+                        and signals == [False, True] and fake.returncode is not None)
+            check('cancellable bounded execution still enforces its wall deadline', _bounded_cancellable_timeout)
+
+            def _real_bounded_cancellation() -> bool:
+                event = threading.Event()
+                ready = os.path.join(root_td, 'cancel-child-ready')
+
+                def cancel_when_ready():
+                    for _ in range(500):
+                        if os.path.isfile(ready):
+                            event.set()
+                            return
+                        if event.wait(0.01):
+                            return
+
+                watcher = threading.Thread(target=cancel_when_ready, daemon=True)
+                watcher.start()
+                try:
+                    code = "import pathlib,time; pathlib.Path({!r}).write_text('ready'); time.sleep(30)".format(ready)
+                    result = _exec_bounded([sys.executable, '-I', '-B', '-c', code], root_td,
+                                           _minimal_test_env(), 10, cancel_event=event)
+                finally:
+                    event.set()
+                    watcher.join(timeout=1)
+                return (result['cancelled'] and not result['timed_out'] and result['returncode'] != 0
+                        and result['latency_s'] < 10 and not watcher.is_alive())
+            check('cancel_event stops and reaps a real isolated Python child promptly', _real_bounded_cancellation)
+
+            def _real_cancellable_completion() -> bool:
+                result = _exec_bounded([sys.executable, '-I', '-B', '-c', "print('completed')"], root_td,
+                                       _minimal_test_env(), 10, cancel_event=threading.Event())
+                return (result['returncode'] == 0 and result['stdout'].strip() == 'completed'
+                        and not result['cancelled'] and not result['timed_out'])
+            check('unset cancel_event preserves successful bounded child output', _real_cancellable_completion)
+
             def _symlink_refused() -> bool:
                 if fleet_compat.IS_WINDOWS:
                     return True
@@ -2336,6 +2477,40 @@ def self_test() -> int:
                 return rcs == [2, 2, 2, 2] and before == after
             check("CLI run rejects invalid tiers, agent ids, thinking, timeout without writes", _bad_run_args_write_nothing)
 
+            def _cancelled_run(stage) -> bool:
+                event = threading.Event()
+                if stage == 'before':
+                    event.set()
+
+                def preflight(probe, agent, thinking):
+                    if stage == 'preflight':
+                        event.set()
+                    return {}, ('mock-agent', 'mock-model', 'none')
+
+                def delegate(cmd, cwd, env, timeout_s, *, cancel_event=None):
+                    assert cancel_event is event
+                    event.set()
+                    return dict(returncode=-15, stdout='', stderr='', timed_out=False, cancelled=True)
+
+                with mock.patch.object(mod, '_preflight_probe', side_effect=preflight) as preflight_mock, \
+                        mock.patch.object(mod, '_run_delegate', side_effect=delegate) as delegate_mock, \
+                        mock.patch.object(mod, '_read_delegate_result') as read_result, \
+                        mock.patch.object(mod, 'grade_probe') as grade, \
+                        mock.patch.object(mod, '_append_record') as append, \
+                        mock.patch.object(mod, '_new_temp_dir', wraps=_new_temp_dir) as temp_dir, \
+                        mock.patch.object(mod, 'build_delegate_command', return_value=['fake']):
+                    result = run('mock-agent', tiers=['L0', 'L1'], pack=pack, cancel_event=event)
+                return (result['status'] == 'non_measurement' and result['reason'] == 'cancelled'
+                        and result['detail'] == 'benchmark cancelled during shutdown'
+                        and result['written'] is False and 'ev' not in result
+                        and not append.called and not read_result.called and not grade.called
+                        and preflight_mock.call_count == (0 if stage == 'before' else (1 if stage == 'preflight' else 2))
+                        and delegate_mock.call_count == (1 if stage == 'delegate' else 0)
+                        and temp_dir.call_count == (1 if stage == 'delegate' else 0))
+            for stage in ('before', 'preflight', 'delegate'):
+                check('run cancellation at {} is non_measurement with no grades or JSONL writes'.format(stage),
+                      lambda stage=stage: _cancelled_run(stage))
+
             # 5. --dry-run writes nothing and spawns nothing.
             dry_budget = os.path.join(root_td, "dry-budget-should-not-exist")
             with mock.patch.dict(os.environ, {"AGY_BUDGET_DIR": dry_budget}), \
@@ -2530,6 +2705,29 @@ def self_test() -> int:
                     and rc_sa == 0 and sa["total_agents"] == 2
                     and rc_sh == 0 and "max_tier=" in out_sh.getvalue()
                 ))
+
+            # Cancellation during python_tests grading terminates the child promptly.
+            def _cancel_during_grading() -> bool:
+                ev = threading.Event()
+                slow_probe = copy.deepcopy(next(x for x in pack["probes"] if x["id"] == "L1-format"))
+                slow_probe["grader_spec"]["grader_timeout_s"] = 30
+                slow_probe["grader_spec"]["test_code"] = "import time\ntime.sleep(30)\n"
+                with _new_temp_dir(prefix="selftest-grade-cancel-") as td:
+                    wdir = os.path.join(td, "work")
+                    _write_workspace_files(wdir, slow_probe["files"])
+                    _write_workspace_files(wdir, slow_probe["reference_files"])
+                    timer = threading.Timer(0.4, ev.set)
+                    timer.start()
+                    t0 = time.monotonic()
+                    try:
+                        res_g = grade_probe(slow_probe, wdir, "", cancel_event=ev)
+                    finally:
+                        timer.cancel()
+                    elapsed = time.monotonic() - t0
+                    return (res_g.get("cancelled") is True and res_g.get("passed") is False
+                            and res_g.get("detail") == "cancelled" and elapsed < 6.0)
+
+            check("cancel_event stops python_tests grader promptly", _cancel_during_grading)
 
             # Empty missing budget file on status creates nothing.
             missing_budget = os.path.join(root_td, "never-created-budget")
