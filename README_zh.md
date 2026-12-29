@@ -1,127 +1,114 @@
-# YieldFleet：动态多 Agent 编排路由插件
+<div align="center">
 
-[English](README.md) | [简体中文](README_zh.md)
+# YieldFleet
 
-[![MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25654099.svg)](https://doi.org/10.5281/zenodo.25654099)
-[![Python 3.9+ stdlib](https://img.shields.io/badge/Python-3.9%2B%20stdlib-blue.svg)](#快速开始)
-[![macOS & Linux](https://img.shields.io/badge/Platforms-macOS%20%26%20Linux-lightgrey.svg)](#快速开始)
-[![Zero External Deps](https://img.shields.io/badge/Dependencies-Zero%20External-brightgreen.svg)](#主要功能)
-[![LINUX DO](https://img.shields.io/badge/LINUX-DO-e5a00d?style=flat-square)](https://linux.do)
+**面向包月编程订阅的动态多 Agent 路由器。**
 
-YieldFleet 是一个本地运行的编程 Agent 路由器与多 Agent 编排工具，支持 Claude Code、OpenAI Codex CLI、Kimi、OMP、Muse、Pi 和 Google Antigravity。它按任务类型持续统计各模型及多 Agent 工作流（编排 → 执行 → 审查）在质量、延迟与成本上的实测表现，并据此动态更新路由——无需手写静态模型分配表，高档模型额度留给真正需要的任务。
+围绕滚动 5 小时及周 / 双周 / 月订阅限额，统一调度 Claude Code、OpenAI Codex CLI、Kimi、OMP、Muse、Pi 与 Google Antigravity——内置在线结果反馈、热 KV-Cache 粘性会话、跨模型家族审查、`L0–L4` 能力边界微基准与电脑 / 手机双端实时 WebUI。纯 Python 3.9+ 标准库，零外部依赖，零 API 代理。
 
-同时，它围绕各家订阅的 5 小时与每周滚动用量限额自动调度，让已付费的额度在重置前转化为实际产出，避免无谓消耗高阶池。另外内置热会话复用（保持 KV / 提示词缓存命中）、跨模型代码审查、基于输出进展的动态超时，以及支持电脑和手机浏览器查看的实时本地 WebUI。
+<sub>macOS · Linux · Windows 11 &nbsp;|&nbsp; 零外部依赖 &nbsp;|&nbsp; Antigravity 插件 · Pi Package · 独立 CLI &nbsp;|&nbsp; 实时 WebUI</sub>
 
-可作为 Google Antigravity 插件（`agy-fleet`）、Pi Package（`yieldfleet`）或独立命令行工具（`yf` / `aw`）使用。纯 Python 3.9+ 标准库实现：无 pip 第三方依赖、无 Node 或 Electron 运行时，不做 API 中转或代理，直接调用本机已安装的官方 CLI。
+<p>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="MIT License" /></a>
+  <a href="https://doi.org/10.5281/zenodo.25654099"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.25654099.svg" alt="DOI" /></a>
+  <img src="https://img.shields.io/badge/Python-3.9%2B%20stdlib-blue.svg" alt="Python 3.9+ stdlib" />
+  <img src="https://img.shields.io/badge/Platforms-macOS%2C%20Linux%20%26%20Windows-lightgrey.svg" alt="macOS, Linux & Windows" />
+  <img src="https://img.shields.io/badge/Dependencies-Zero%20External-brightgreen.svg" alt="Zero External Deps" />
+  <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX-DO-e5a00d?style=flat-square" alt="LINUX DO" /></a>
+</p>
 
-**默认从自动路由开始**（`aw` 与 `yf` 参数一致）：
+<p>
+  <a href="README.md">English</a> · <b>简体中文</b> · <a href="docs/README.md">文档与截图索引</a> · <a href="docs/METRICS_AND_CHARTS.md">指标规范</a> · <a href="https://github.com/kid0114/agy-fleet-paper">技术报告</a>
+</p>
+
+<p>
+  <a href="#核心特性">核心特性</a> ·
+  <a href="#界面预览">界面预览</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#cli-配额采集矩阵">配额采集矩阵</a> ·
+  <a href="#路由经济性与安全边界">经济性与安全</a> ·
+  <a href="#能力边界测试l0-与-yf-benchmark">微基准测试</a> ·
+  <a href="#手机与远程访问局域网与-tun">手机与 TUN</a> ·
+  <a href="#技术报告与个人日志">技术报告</a>
+</p>
+
+<br />
+
+<a href="docs/images/budget-zh.png"><img src="docs/images/budget-zh.png" alt="YieldFleet 多池 5h/7d 配额总览与实时状态面板" width="100%" /></a>
+<br /><sub><i>本地 WebUI 配额总览：实时 5h/7d/月度进度条、<code>5h 节流</code> / <code>无可用 Agent</code> 状态标识、重置余量预测及在途 Worker KPI。</i></sub>
+
+</div>
+
+---
+
+**默认从自动路由开始**（`yf` 与 `aw` 参数一致）：
+
 ```bash
-aw run --role project-coding --owns scripts/ -- "Implement feature X."
-aw run --role review -- "Review the current changes."
-aw plan --role project-coding
-aw budget --brief
+yf run --role project-coding --owns scripts/ -- "Implement feature X."
+yf run --role review -- "Review the current changes."
+yf plan --role project-coding
+yf budget --brief
 ```
-`run` 自动选择并执行；`plan` 预览同一决策策略，不启动 Worker。`aw sol -- "Implement feature X."` 等显式指定属于覆盖选项，不是默认入口：保留指定 Agent，或返回准入错误，绝不悄悄换用其他 Agent。只使用你获授权的服务商和项目。
 
-![YieldFleet 多池 5h/7d 配额总览与实时状态面板](docs/images/budget-zh.png)
-*本地 WebUI 总览：实时 5 小时与 7 天订阅窗口、临期优先消耗标识、限定池状态与在途 Worker 指标。*
+`run` 自动选择并执行；`plan` 预览同一决策策略而不启动 Worker。显式指定如 `yf sol -- "Implement feature X."` 属于覆盖选项：保持指定 Agent 或返回准入错误，绝不悄悄替换模型。
 
-## 命名与帕累托均衡
+## 为什么叫 YieldFleet？
 
-- **为什么叫 YieldFleet** — **Yield** 取自运筹学中的**收益管理（yield management）**，即针对易逝容量（类似航班座位或酒店房晚）的调度，与金融或 DeFi 理财无关。未使用的订阅周额度在重置时直接归零、无法结转，因此调度的目标是在有效期内将已有订阅容量转化为实际完成的工程产出，而非优化按 Token 计量的单价；**Fleet** 则指本机协同调度的多套编程智能体 CLI。
-- **帕累托前沿、边际效用与组合追踪** — YieldFleet 在包月定额订阅之间追踪**动态经济性帕累托（Economic Pareto）**前沿，综合平衡完成质量、延迟、有效订阅配额成本与临期易逝容量，而非按 Token 标价做简单路由，从而让高阶模型保留在边际回报最高的任务上。系统根据本地运行历史在线监测边际质量收益并更新“编排—执行—审查”多智能体组合表现（见 WebUI 的 `Pareto` 与 `Combos` 视图）；当较轻量或临近过期的订阅池表现相当时，会自动将任务分流过去以节省高阶模型用量。
+- **Yield 是收益管理，不是金融理财：** 未用完的订阅配额在重置时直接归零、无法结转。YieldFleet 将易逝的包月容量转化为重置前实际完成的工程产出，而非优化按 Token 计费的 API 账单。
+- **Fleet 免静态分配表协同：** 跨多个 CLI 在线记录各类模型与「主编排 → 执行器 → 审查器」组合在你真实工作负载上的表现，把高阶订阅留给边际收益最高的任务。
 
-## 主要功能
+## 核心特性
 
-- **多维单 Agent 评估与组合追踪（拒绝单一黑盒分数）**
-  YieldFleet 的单 Agent 评估是**显式的多维评估，而非一个不透明的综合黑盒分数**。系统不把质量、速度与成本之间的取舍压缩进一个数字里，而是并列提供可逐项核查的观测视图：耗时与干净完成率的帕累托关系、期望成本构成、分层能力画像，以及相对先验的贝叶斯偏移；同时追踪本地账本中的“编排器—执行者—审查者”组合表现（对应 WebUI 的 `Control`、`Insights`、`Pareto` 与 `Combos` 视图）。
-  所有模型均可按三个可切换的二维帕累托平面和五个能力支柱分别查看，实测样本量与覆盖率独立展示。当前所选任务类别的主分数为未混合的 `100 × p_rank`（考虑不确定性的可靠性），不再以覆盖率加权合成。保守初始先验从第 1 次运行起生效，随本地证据更新；自动探索奖励已禁用。
+- **多维单 Agent 评估（拒绝黑盒单分）：** 在三个二维帕累托平面、分层能力卡片、期望成本（EC）拆解与贝叶斯先验 → 后验偏移视图中透明展示表现，样本量与覆盖率独立呈现。当前类别主分数为未混合的 `100 × p_rank`（考虑不确定性的可靠性），配合 **`充分实测 · 初步实测 · 估算`**（`Established · Provisional · Est.`：8+ 评级 · 1–7 评级 · 0 评级）证据标签。
+- **消除冷启动死锁（`p_rank` vs `p_safe`）与跨账号同臂共享：** 新登记零评分模型从合理的角色/层级先验（`p_rank`）出发，不再被误判为 0 分或被保守下界（`p_safe`）卡死。同一模型与推理档位在关联账号间共享经验质量证据，同时保留各 Harness 本地的健康度与耗时适配。
+- **7d / 14d / 30d 等比例节奏缩放与分治重置桶：** 周（`168h`）、双周（`336h`）与月度（`720h`）周期按比例归一化到标准 `168h` 等价时钟（`h_equiv`），配合分治重置分桶（7 天内按日分桶 `0–6`，超过 7 天收敛为 `6.6 / 6.7 / 6.8` 周级父桶），避免远期月额度按天无意义跳动。
+- **增量 `L0` 查检层级与可选 `yf benchmark`：** 将纯查书、文档检索、日志摘要（`L0`）与编码/审查安全门槛（`L1–L4`）分离；并支持按需运行零后台消耗的确定性微基准探针包（对齐 `agy-fleet-paper` 与滚动基准）。
+- **原生支持 Windows 11、macOS 与 Linux：** Windows 端提供 `install.ps1`、`bin/yf.cmd` / `bin/aw.cmd`、Win32 `LockFileEx`、`WinJobObject` / `taskkill /T`、物理/隧道网卡 `ipconfig` 分类及绕过 `cmd.exe` 的原生 Node 调用；POSIX 端支持 `install.sh` 与纯 XDG 独立模式（不创建 `~/.gemini`）。
+- **订阅池生命周期管理：** 当某池下可用 Agent 为零时自动降级至末尾（显示 `无可用 Agent`、保留原始遥测、取消 `EXPIRING` 优先）；Discover 自动归类 `已停用 / 未续费` 并提供 `禁用池`、`重新检查已禁用` 与 `重新启用`；未激活倒计时的 Antigravity 池显示 `激活倒计时` 按钮；无额度订阅 CLI 触发 6 小时 `allowance_unavailable` 退避。
+- **热 KV-Cache 亲和、写入保护与 500k 上下文硬上限：** 按模块维护粘性会话（`--module` 或从 `--owns` 推断，`--fresh` 可退出），24 小时内复用热缓存，并在 8 轮、**`min(500k, 80% 窗口)` 硬上下文上限**（大窗口模型 120k 软上限）、分支切换、出错或锁竞争时自动轮换。首轮干净配额错误自动故障转移一次；涉及文件改动或第 2 轮起退出 **`75`（`HANDOFF_REQUIRED`）**。
+- **跨家族审查、动态超时与无头会话自动归档：** 代码审查分配给不同模型家族且上限 2 轮；`--dynamic-timeout` 随输出与工具进展续期、遇静默提前终止；无头 `agy` Worker 会话自动打标并归档（完整记录保留在 Archive 中），避免刷屏侧边栏。
+- **可选零 Token 英文门控与定时时间窗：** 支持在控制页按星期/时段/时区限制调度；保持主对话为中文或其他任意语言的同时，可按需将 Agent 间简报切为自然英文（`/fleet gate on|off`，默认关闭）。
 
-  ![角色 × 专长多维帕累托前沿：三轴可切换散点平面与时限截断线](docs/images/pareto-zh.png)
-  *多维「角色 × 专长」帕累托散点图（当前展示 Speed × Quality 速度 × 质量平面）：Project Coding 与 Review 的实测样本门槛（`n≥5`）前沿曲线与 `1.0×` 有效截止时限线，可一键切换 Speed × Quality、Cost × Quality、Cost × Speed 三种平面。*
+## 界面预览
 
-  ![五支柱仅实测综合评分卡：分层得分、排名、样本量与覆盖率](docs/images/overall-score-zh.png)
-  *五支柱综合评分卡（Observed-only 仅实测视图）：按 Fast / L2 Code / L3 Code / Review / L4 Top 五个层级拆解模型能力，逐柱展示得分与名次、实测样本量（`n`）、证据密度标记及单元格覆盖率（如 `7/11` 格、`80%`），而非只看右上角总分。*
+完整 16 组中英文双语截图与指标文档请查看 [**文档与截图总索引（`docs/README.md`）**](docs/README.md)。
 
-  <details>
-  <summary>展开查看贝叶斯先验 → 后验曲线与三轴期望偏移（Expectation Delta）</summary>
+<table>
+  <tr>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/control-zh.png"><img src="docs/images/control-zh.png" alt="控制面板与调度策略" width="100%" /></a>
+      <br /><sub><b>控制面板与调度阶梯</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/pareto-zh.png"><img src="docs/images/pareto-zh.png" alt="角色 × 专长帕累托前沿" width="100%" /></a>
+      <br /><sub><b>帕累托前沿（速度 × 质量）</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/overall-score-zh.png"><img src="docs/images/overall-score-zh.png" alt="分层能力卡片" width="100%" /></a>
+      <br /><sub><b>分层能力卡片</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/runs-zh.png"><img src="docs/images/runs-zh.png" alt="实时运行与动态超时" width="100%" /></a>
+      <br /><sub><b>实时运行与动态超时</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/combos-zh.png"><img src="docs/images/combos-zh.png" alt="多智能体组合流向图" width="100%" /></a>
+      <br /><sub><b>多智能体组合流向图</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/mobile-budget-zh.png"><img src="docs/images/mobile-budget-zh.png" alt="手机端配额视图" width="100%" /></a>
+      <br /><sub><b>手机端配额视图（LAN / TUN）</b></sub>
+    </td>
+  </tr>
+</table>
 
-  ![贝叶斯先验到后验演化曲线与三轴多维期望偏移](docs/images/insights-bayesian-zh.png)
-  *贝叶斯能力与期望偏移（Bayesian Capability & Expectation Δ）：可交互的先验 → 后验成功率曲线（Prior 92% → Posterior 98.9%，含 90% 置信区间）与逐次运行回放（Step replay），并对比各模型在执行（Execution）、时效（Timeliness）和质量（Quality）三个维度相对先验期望的零中心偏移（含 90% 可信须线与效率倍率）。*
-
-  </details>
-
-  ![多智能体工作流三阶段分支流向图](docs/images/combos-zh.png)
-  *基于本地运行历史在线追踪的「主编排 → 执行器 → 审查器」三阶段组合流向图。*
-
-  <details>
-  <summary>展开查看多智能体组合 2D 帕累托散点图与 95% 可信区间</summary>
-
-  ![多智能体组合 2D 帕累托散点图](docs/images/combos-scatter-zh.png)
-
-  </details>
-
-  <details>
-  <summary>展开查看主编排器记分卡（Workflow Engineering Utility 与会话杠杆）</summary>
-
-  ![主编排器记分卡：工程效用 v2 散点图与独立会话杠杆指标](docs/images/insights-main-zh.png)
-  *主编排器（Main Orchestrator）分析视图：工程效用 v2（Workflow Engineering Utility v2）相对已闭环工作流数的散点与 95% 置信区间，以及独立会话记分卡（编排占比、Worker 杠杆中位数与已知成本）。*
-
-  </details>
-
-- **滚动 5h/7d 额度窗口调度（`yf plan`）**
-  跟踪各池的 5 小时短时余量、7 天到期额度、重置信用额度及共享账号别名，优先消化临近重置的周期余量，并在接近 5 小时冷却上限前跨池分流。
-
-  ![4×5 L1–L4 调度阶梯：能力下限门控、实时烧额折扣、近似平局标签与证据来源标记](docs/images/control-zh.png)
-  *L1–L4 四个层级 × 五类角色的调度阶梯（Dispatch Ladder）：能力下限门控（Floor L1–L3）、实时烧额折扣（划线原价与火焰折扣标记）、近似平局（Near tie）标签，以及实测 / 稀疏 / 先验（Observed / Sparse / Prior）证据来源标记与手动锁定状态。*
-
-  <details>
-  <summary>展开查看五分量期望成本（EC）拆解与 #1 胜出原因</summary>
-
-  ![单 Agent 五分量期望成本拆解条形图](docs/images/ec-breakdown-zh.png)
-  *期望成本（Expected Cost）拆解：将 project-coding 等角色下的候选模型成本逐项分解为配额等价成本（Quota eq.）、等待时间（Wait time）、超时截断（Timeout clip）、返工/升级（Rework / Esc.）和接管兜底（Takeover）五个分量，并用一行通俗结论解释第 1 名为何优于第 2 名。*
-
-  </details>
-
-- **定时时间窗与可选的智能体间英文门控**
-  定时时间窗（Scheduled time windows）支持按星期、具体时段与时区对指定配额池或 Agent 设置“时段内禁止”或“仅时段内允许”调度。可选的零 Token 智能体间英文门控（`/fleet gate on|off`，默认关闭）让你与主对话保持偏好的自然语言，同时将 Agent 间任务简报切换为自然英文——贴合以英文为主的推理链（CoT）、技术文档与论文语料，提升指令遵循保真度并降低非 ASCII Token 开销。
-
-  ![定时时间窗、优先消耗池与英文门控策略面板](docs/images/guardrails-zh.png)
-  *护栏与控制面板：按星期/时段/时区配置配额池或 Agent 的定时时间窗规则、优先消耗池聚焦、英文门控开关与 `--allow-cjk` 策略，以及运行中检查节奏设置。*
-
-- **多服务商协作（不绑定单一厂商或客户端）**
-  多数工具默认假定单一服务商、单一模型与单一客户端。YieldFleet 允许日常保留 Google Antigravity / Gemini 用于对话与任务规划，同时将编码和审查任务分派给 Claude Code、OpenAI Codex CLI、Kimi、OMP、Muse 与 Pi，使日常用量在已有订阅之间保持均衡。
-  **使用环境与品牌标识说明：** YieldFleet 主要在 Google Antigravity 作为主编排线程的环境中构建并长期实测（将编码与审查子任务委派给 Claude Code、Codex CLI、Kimi、Pi、OMP 和 Muse），因此本文实时截图左上角显示 `agy-yfleet` 品牌、编排视图中出现 Gemini 模型。WebUI 左上角品牌会随你的运行宿主自动适配：Antigravity 下为 `agy-yfleet`，Pi 下为 `pi-yfleet`，设置 `FLEET_HOST` 时为 `<host>-yfleet`，独立 CLI 模式下则显示 `YieldFleet`。
-
-- **轻量无依赖、实时状态同步与原生 Antigravity 集成**
-  与独立的 Electron 或桌面工作树应用（如 Orca、T3 Code）不同，YieldFleet 不额外引入桌面外壳或外部运行时依赖；相比通常需要按智能体或工作树手动配置固定模型的工具（如 `omp`、T3 Code 以及大部分场景下的 Orca），它无需静态手动绑定模型即可自动调整候选池。
-  该项目主要在 Google Antigravity 的开发、测试与日常使用中演进，会将在途 Worker 的运行状态、心跳、只读观测的原生 `invoke_subagent` 与 `/swarm` 遥测以及 5h/7d 额度窗口实时同步至本地账本与 WebUI（同时提供零 Token `/fleet` 钩子、不创建 `~/.gemini` 的纯 XDG 独立 CLI 与原生 Pi Package 支持）。
-
-- **热 KV-Cache 亲和与写入安全保护（`--owns`、退出码 `75`）**
-  在条件允许时复用已有热缓存的池与会话（个人记录中热缓存命中率中位数为 91.7%）；`yf run` 会自动复用按模块划分的粘性会话（`--module` 或从 `--owns` 推断，传 `--fresh` 可退出复用），在 24 小时内复用热语义上下文与 KV-Cache，并在达到 8 轮、100k 上下文、切换分支、发生错误或并发锁竞争时自动轮换会话。支持通过 `--owns PATH` 限定写入任务在仓库中的路径范围；自动派发在首轮未改动文件时遇到配额错误会换池重试一次，若文件已修改或运行已超过第 1 轮，则以退出码 `75`（`HANDOFF_REQUIRED`）停止并等待交接。显式指定和续接身份绝不自动换用其他 Agent。
-
-- **跨模型家族审查与 2 轮上限**
-  将代码审查分配给与执行者不同的模型家族，并将“审查—修复”循环限制在 2 轮以内（个人运行记录中，自报通过且进入审查的运行有 22.6% 被另一模型家族降级）。
-
-- **基于输出进展的动态超时（`--dynamic-timeout`）**
-  作为运行期辅助保障，当流式输出或工具调用持续推进时延长超时时间，并在长时间静默无响应时比固定长超时更早结束进程（在个人运行记录中，超时率由 20.4% 降至 1.2%，共有 41 次运行在超过初始基础时限后正常完成）。
-
-  ![在途 Worker 实时步骤流、动态超时续期与按会话分组的运行账本](docs/images/runs-zh.png)
-  *实时同步的 Worker 步骤流、动态超时续期状态、按会话分组的历史运行记录、热缓存命中率与结果评分。*
-
-  ![按模型与推理档位统计的执行可靠性与速度/思考深度面板](docs/images/insights-reliability-zh.png)
-  *按模型与推理档位拆分的执行可靠性（Execution Reliability：按时完成 vs 超时续期后成功 vs 运行中超时或停滞超时）与速度及推理深度（Speed & Reasoning Depth：净输出 TPS p50、首 Token 延迟 TTFT p50、思考占比中位数）。*
-
-- **本地 WebUI 与可选钩子（`yf panel`、`/fleet gate`）**
-  内置纯标准库实现的本地状态面板（`http://127.0.0.1:18920`，含 `Pareto` 前沿、`Combos` 组合、实时预算与运行账本视图），支持可选的手机局域网配对（`yf panel pair`）、原生推理档位探测（`yf discover`），以及默认关闭的零 Token 智能体间英文提示词门控（`/fleet gate on|off`）。
-
-  ![16 周多 CLI Token 与折算成本用量热力图](docs/images/heatmap-zh.png)
-  *跨 Antigravity、Claude Code、Codex CLI、Kimi 与 Pi 的用量热力图，支持按天查看模型占比、CLI 来源与缓存命中率。*
+> **运行环境与品牌说明：** 截图来自以 Google Antigravity 为主编排器的日常环境，因此左上角显示 `agy-yfleet`。面板会自动适配你的宿主：Pi 下为 `pi-yfleet`，设置 `FLEET_HOST` 时为 `<host>-yfleet`，独立 CLI 模式下为 `YieldFleet`。
 
 ## 快速开始
 
-需要 Python 3.9+（macOS 或 Linux），以及已安装并登录个人订阅账号的受支持编程智能体 CLI。
+需要 **macOS、Linux 或 Windows 11** 与 **Python 3.9+**，以及已登录个人订阅的受支持编程智能体 CLI。
 
 ```bash
 git clone https://github.com/kid0114/yieldfleet.git
@@ -131,31 +118,36 @@ cd yieldfleet
 ### 方式 A：Google Antigravity 插件
 
 ```bash
+# macOS / Linux
 ./install.sh --mode agy-plugin --dry-run
 ./install.sh --mode agy-plugin
 ```
 
-在 Antigravity 中运行 `/fleet` 打开本地面板，或运行 `/fleet budget` 查看各池余量。原生 `invoke_subagent` 与 `/swarm` 遥测以只读观测模式自动同步；桥接层不会启动或终止 Worker，也不保存提示词、模型回复或代码 diff。
+```powershell
+# Windows PowerShell
+.\install.ps1 -Mode agy-plugin -DryRun
+.\install.ps1 -Mode agy-plugin
+```
+
+在 Antigravity 中运行 `/fleet` 打开本地 WebUI，或 `/fleet budget` 查看池余量。原生 `invoke_subagent` 与 `/swarm` 遥测仅以只读观测模式同步（不保存提示词、回复或 diff）。
 
 ### 方式 B：独立 CLI（`yf` / `aw`）
 
 ```bash
+# macOS / Linux（纯 XDG 目录，不创建 ~/.gemini）
 ./install.sh --mode standalone --dry-run
 ./install.sh --mode standalone
 yf budget --brief
 ```
 
-请将 `~/.local/bin` 加入 `PATH`（`aw` 会作为 `yf` 的简短别名一并安装）。独立模式使用 XDG 目录（`~/.config/yieldfleet`），不会创建 `~/.gemini`。
-
-YieldFleet 可 100% 独立运行、零外部依赖：任务执行直接调用本机已安装的官方 CLI，不经任何 API 中转或流量转发。额度采集在官方提供查询命令时优先使用官方 CLI（例如通过 `agy usage --json` 按需读取 Antigravity 5h/7d 额度进度条：仅限当前登录的单个活跃账号、零 LLM Token 消耗、无后台轮询、无需额外配套工具）；对于没有官方额度子命令的服务商（如 Codex/Pi），仅在本机读取其 CLI 已保存的本地凭据（Codex `auth.json` 中的访问令牌或通过 `pi auth` 获取的 Bearer 令牌），并严格用于从本机直接向该服务商官方用量接口发起查询——凭据绝不转发给任何第三方服务器，也绝不写入运行账本。自动化查询与使用须遵守各服务商的服务条款。
-
-可选的容器环境检查（在断网 Docker 容器中验证离线命令、XDG 路径隔离与卸载流程）：
-
-```bash
-bash scripts/test-clean-docker.sh
+```powershell
+# Windows 11 PowerShell（原生入口 yf.cmd / aw.cmd；仅 yf run 派发需要 Git Bash）
+.\install.ps1 -Mode standalone -DryRun
+.\install.ps1 -Mode standalone
+yf.cmd budget --brief
 ```
 
-卸载命令：`./install.sh --mode standalone --uninstall`（加 `--purge` 可同时删除安装器初始化的配置文件）。
+将 `~/.local/bin`（Windows 为 `%USERPROFILE%\.local\bin`）加入 `PATH`。可选离线容器自检（POSIX）：`bash scripts/test-clean-docker.sh`。卸载：`./install.sh --mode standalone --uninstall`（Windows：`.\install.ps1 -Mode standalone -Uninstall`）。
 
 ### 方式 C：原生 Pi Package
 
@@ -164,101 +156,102 @@ pi -e .
 pi install https://github.com/kid0114/yieldfleet.git
 ```
 
-只需 `python3` 在 `PATH` 中，无第三方 npm 运行时依赖。在 Pi 中可用 `/fleet` 控制本地面板与订阅池，用 `/yf` 查询命令行状态，用 `/skill:yieldfleet` 加载任务派发说明。
+在 Pi 中使用 `/fleet`、`/yf` 与 `/skill:yieldfleet`。
 
-**初始配置：** 运行 `yf discover --json` 探测本机已安装的 CLI 与原生推理档位，再将 `agents.json` 精简为你实际持有的订阅池。
-保守初始先验从第 1 次运行起生效，并随本地记录的运行结果逐步更新，不启用自动探索覆盖。
+**初始配置：** 运行 `yf discover --json` 探测本机已安装 CLI 与原生思考档位，再在 `agents.json`（或 WebUI **代理**页）中仅保留你实际持有的订阅池。
 
-![角色化六宫格外部代理登记抽屉与预期基线预览](docs/images/agents-drawer-zh.png)
-*角色化代理登记抽屉（自动 / 轻量 / 开发 / 资深 / 审查顾问 / 自定义），自动预览 Prior S0 预期基线并与 CLI 探测联动。*
+## CLI 配额采集矩阵
 
-## 常用命令
+额度采集按需触发，**无后台轮询、无第三方代理**。凭据绝不转发给任何第三方服务器，也绝不写入运行账本。
 
-`yf` 与别名 `aw` 参数一致；未传 `--refresh` 时，状态查询读取本地记录。
+| 池 / CLI | 采集方式 | 重置与边缘状态处理 |
+|---|---|---|
+| `agy` / `agy-3p`（`Antigravity`） | 官方 `agy usage --json` CLI（当前活跃单账号、0 LLM Token） | 未激活倒计时且无重置时间戳时标为 **`awaiting_clock`**，并提供 **`激活倒计时`** 按钮 |
+| `claude`（`Claude Code`） | 官方 `claude -p /usage --output-format json --no-session-persistence --model haiku --tools ""` | 支持 `5h` 与周窗口，支持定时时间窗屏蔽/放行 |
+| `omp`（`OMP`） | 官方 `omp usage --json --redact` CLI | 保留上游返回的周/双周/月度周期长度 |
+| `muse`（`Muse`） | 官方 `muse usage --json` CLI | 结构化 `no_allowance` / `server_sent_no_usage` 标记 **`allowance_unavailable`** 并退避 6 小时 |
+| `gpt-pi`（`Pi` / `openai-codex`） | `pi auth print-bearer-token --provider openai-codex` → 本机直连 `wham/usage`（禁用重定向） | 未显式关联时与 `gpt-omp` 独立计费 |
+| `codex`（`Codex CLI`） | 本机 `$CODEX_HOME/auth.json`（`~/.codex/auth.json`）`access_token` → 直连 `wham/usage`（禁用重定向） | 自动跳过 `auth_mode == "apikey"` |
+| 未知重置 / 无可用 Agent 的池 | 本地状态与 `RESET_UNKNOWN` / `无可用 Agent` 保护 | `RESET_UNKNOWN` 不给临期折扣；零可用池保留数据并排到末尾 |
 
-| 命令 | 说明 |
-|---|---|
-| `yf run --role project-coding --owns scripts/ -- "Implement feature X."` | 自动选择并执行限定路径的写入任务，保留符合条件的热粘性会话 |
-| `yf run --role review -- "Review the current changes."` | 自动路由只读审查任务 |
-| `yf plan --role project-coding --specialty backend-systems` | 预览同一自动决策策略，不启动运行 |
-| `yf budget --brief` | 查看有效池经济性、每周机会与独立护栏（加 `--refresh` 拉取遥测） |
-| `yf run --role scout -- "Summarize the test layout."` | 自动路由只读探查任务 |
-| `yf sol --dynamic-timeout -- "Review recent changes in adapters/."` | 显式指定 / 覆盖选项；保持指定 Agent，或返回可用性错误 |
-| `yf inspect <run_id>` | 查看耗时、退出分类、缓存统计与运行结果记录 |
-| `yf rate <run_id> clean --user` | 记录人工评分（`clean`、`rework`、`takeover` 或 `fail`） |
-| `yf workflow status` / `yf workflow done accepted` | 查看审查工作流状态，或将已审查流程标记完成 |
-| `yf panel` / `yf panel pair` | 打开本地 `http://127.0.0.1:18920` 面板，或配对手机局域网访问 |
-| `yf discover --json` | 探测已安装的智能体 CLI 及其支持的原生推理档位 |
-| `/fleet gate on` / `/fleet gate off` | 开关可选的智能体间英文提示词门控 |
+自动化查询与使用仍须遵守各服务商的服务条款。
 
-内置角色：`scout`（只读）、`fast-task` 与 `project-coding`（写入）、`review`（只读）、`advisor`（无工具）。
-
-### 手机与远程访问面板（局域网与 TUN 组网）
-
-默认情况下，`yf panel` 仅绑定本机回环地址 `127.0.0.1:18920`。
-
-- **在家同 Wi-Fi（零配置、无需服务器）：** 运行 `/fleet lan`（或独立 CLI `yf panel --lan && yf panel pair`）。面板会自动识别物理局域网网卡（`en*` / `eth*` / `wlan*`），手机浏览器打开输出的局域网地址并输入 10 分钟有效的 6 位一次性配对码即可（已配对设备 30 天内免重输，随时可用 `--revoke` 撤销所有设备）。
-- **出门在外远程查看（有无自建服务器均可）：** 出于安全考虑，面板默认不放行虚拟 TUN 网卡，需通过 `--networks <cidr>` 显式放行私网段：
-  - **无自建服务器 / 公网 IP：** 在电脑和手机安装 **Tailscale**（个人免费），放行其内网段即可：`/fleet lan --networks 100.64.0.0/10`（或 `yf panel --lan --networks 100.64.0.0/10 && yf panel pair`）。
-  - **已有 WireGuard / ZeroTier TUN 组网：** 同理放行你自己的内网段（例如 `--networks 10.66.0.0/24`），无需也不建议将 `18920` 端口直接暴露到公网。
-- **仅临时远程查看（不装组网工具）：** 保持默认本机回环监听，通过 `ssh -L 18920:127.0.0.1:18920 <host>` 转发端口即可。
-
-![手机端通过局域网或 TUN 访问面板：实时多池 5h/7d 配额与五维实测评分卡](docs/images/mobile-zh.png)
-*通过同 Wi-Fi 局域网或 Tailscale / WireGuard TUN 配对的双手机端视图：实时多池 5h/7d 配额进度条（含优先消耗与重置标识，左）与五维仅实测（Observed-only）模型评分卡（右）。*
-
-## 工作原理
+## 路由经济性与安全边界
 
 ```mermaid
 flowchart LR
-    A[用户 / 编排器] --> B[yf plan：5h/7d 窗口 + Pareto/组合匹配]
-    B --> C[热缓存池 / 会话]
+    A[用户 / 主编排器] --> B[yf plan：5h/7d/30d 节奏 + p_rank]
+    B --> C[热粘性会话]
     C --> D[受控 CLI 运行]
     D --> E[跨模型家族审查]
-    E --> F[本地账本 + WebUI Pareto/Combos]
-    F -. 在线先验与组合统计 .-> B
+    E --> F[本地账本 + WebUI]
+    F -. 在线后验更新 .-> B
 ```
 
-- **检查额度窗口与可用条件** — 排除处于冷却期、5h/7d 余量不足、缺少所需工具能力或受共享账号别名限制的订阅池。
-- **按风险调整后的期望成本（EC）排序** — 先确认授权、执行安全与任务适配，再使用考虑不确定性的 `p_rank` 最小化建模 EC。帕累托视图与 Expected Loss 用于诊断，不是另一套自动排序器。
-- **运行过程监测** — 优先复用热会话，仅在流式输出或工具事件持续推进时延长超时；首轮无文件改动时遇到配额错误可换池重试一次，涉及文件改动或多轮状态后以退出码 `75`（`HANDOFF_REQUIRED`）停止。
-- **跨家族审查与在线更新** — 交由不同模型家族执行最多 2 轮审查，并将结果与人工评分写入本地账本，持续更新 Pareto 排序与 WebUI `Combos` 组合视图。
+- **建模 EC 不等于账单：** 期望成本（EC）综合配额等价消耗、等待时间、超时风险、返工/升级与接管假设，是风险调整后的路由估计，不是发票或节省保证。
+- **等比例周期缩放（`h_equiv`）：** 周（`168h`）、双周（`336h`）与月（`720h`）窗口统一按 `h_equiv = hours / (window_hours / 168)` 映射至标准 168h 曲线。临期强曲线在等价剩余 **72h–96h**（中点 **84h**）启动，并带温和 **Day 1–3** 超前倾斜；7 天内按日分桶（`0–6`），超过 7 天走分治周级父桶（`6.6 / 6.7 / 6.8`）。
+- **连续 5h 混合：** 当 5 小时余量在 **50% → 20%** 区间下降时，周 lambda 连续向保守档混合（不因临近重置免责），并与周 `EXPIRING` 机会独立展示 **`5h 节流` / `5h throttle`** 标识。
+- **健康锚点与烧额门槛：** 保守池不得作为锚点排斥健康候选。参与临期折扣须满足绝对 `p_rank` 门槛：`L1 0.58`、`L2 0.68`、`L3 0.75`、`L4 0.80`。
+- **共享池原子预留：** 按规范计费身份持有跨进程锁预留估算用量，关联别名共享余量，防止并发 Worker 重复透支已知额度。
+- **显式指定提示：** 被接受的保守/突发受限指定仅在新会话首轮向 stderr 输出一行事实说明（JSON、quiet、`/fleet only` 与续接时不输出）；拒绝/冷却直接返回准入错误。
 
-### v1.0 路由经济性与安全边界
+## 能力边界测试（`L0` 与 `yf benchmark`）
 
-- **建模成本不等于账单：** EC（$）综合配额等价消耗、时间、超时风险、返工/升级与接管假设，是风险调整后的路由估计，不是服务商实际计费、发票或节省保证。订阅费与按量费用仍以服务商规则为准。
-- **自适应周节奏：** 较强的临期曲线按有效盈余在剩余 **72h–96h** 开始（**84h 中点**），并在 **Day 1–3（第 1–3 天）** 对超前于使用进度的余量施加温和倾斜，而非周初突变。临近重置时安全余量逐步收窄；重置时间未知时不给临期折扣，仍保护低余额。
-- **连续 5h 混合：** 当 5 小时余量从 50% 降至 20% 时，将周 lambda 连续混合至保守水平，不因即将重置而解除保护。`budget --brief` 按池 lambda（两位小数）、重置紧迫度、剩余小时、有效周余额降序及池 ID 排序，不可用池置后。`EXPIRING` 每周机会与 `BURST_GUARDED` / `CONSERVE` 护栏独立显示，并明确标注 `RESET_UNKNOWN`、`COOLDOWN`。池 lambda 仅描述经济性，不代表所有任务都有资格使用折扣。
-- **健康锚点质量门槛：** 折扣不能绕过任务适配。存在健康且非保守候选时，以其建立质量参考；不能让保守池仅凭参考分数排除健康替代项。折扣还须满足绝对 `p_rank` 门槛：L1 0.58、L2 0.68、L3 0.75、L4 0.80。
-- **保留热粘性会话：** 不因微小价格差丢弃符合条件的热上下文，保留显式工作区和 `-s` 续接语义；`--fresh` 可退出复用。安全、健康与额度准入仍然有效。
-- **共享池原子预留：** Worker 在执行前按规范计费身份持有跨进程锁，预留预计用量；别名共享余量。租约和完成后的遥测核对避免多个 Worker 同时花费同一份已知额度；未知用量按保守并发上限处理，不视为无限容量。
-- **显式指定提示：** 被接受的保守或突发受限指定，仅在新会话首轮执行前向 stderr 输出一行事实通知。JSON、quiet、`/fleet only` 和续接场景不输出；被拒绝或冷却中的指定返回准入错误，不建议重新派发，也不声称任务已完成。
+- **增量 `L0` 查检层级：** 在完全不破坏 `L1–L4` 契约与 `4×5` 调度阶梯的前提下，允许 `scout`（及自定义 `min_tier=1` 角色）显式指定 `--complexity-tier L0`，用于纯查书、检索、摘要任务；在 `fast-task`、`project-coding`、`review` 与 `advisor` 门槛下严格拒绝。
+- **按需本地微基准（`yf benchmark` / `yf bench`）：** 零后台 Token 消耗。在隔离临时目录与 `--stateless` 模式下运行 [`defaults/benchmark_probes.json`](defaults/benchmark_probes.json) 中 5 道零网络、确定性自动评分探针（`L0-lookup`、`L1-format`、`L2-bugfix`、`L3-invariant`、`L4-audit`），采用 Worker 优先边界评估，不因缺少 `L4` 惩罚快速 `L0/L1/L2` 模型。
+- **低权重衰减先验，绝不永久覆盖实测：** 结果写入 `$AGY_BUDGET_DIR/benchmarks.jsonl`（`ev: "micro_bench"` 或 `external_hint`），仅在模型尚无本地评级（`local_rated_count == 0`）时以钳位权重 `k_bench ∈ [0.5, 3.0]` 微调初始先验并保持 **`估算`**（`Est.`）标注；一旦产生真实评级，立即由本地实测主导。
+- **对齐论文与滚动活基准（考虑 Harness 因子）：** 探针维度与 `record-hint` 参考源对齐 [`kid0114/agy-fleet-paper`](https://github.com/kid0114/agy-fleet-paper)（`CodeRouterBench`）及持续更新的公开基准——**Artificial Analysis Coding Agent Index v2.1**（`FrontierCode-AA`、`Terminal-Bench`、`SWE-Atlas`）、**LiveBench 2.0**、**SWE-bench Pro** 与 **Terminal-Bench**——明确认识到同一 LLM 在不同 CLI Harness 封装下的通过率、延迟与成本存在显著差异。
 
-## 与相关工具的对比
+## 常用命令
+
+| 命令 | 说明 |
+|---|---|
+| `yf run --role project-coding --owns scripts/ -- "..."` | 自动路由并执行限定路径写入任务（含热粘性会话） |
+| `yf run --role review -- "..."` | 自动路由跨模型家族只读审查 |
+| `yf plan --role scout --complexity-tier L0` | 预览 `L0` 查检/检索层级的路由结果 |
+| `yf plan --role project-coding --specialty backend-systems` | 预览决策策略而不启动 Worker |
+| `yf budget --brief` | 查看池经济性、周机会与 5h/重置护栏（`--refresh` 拉取最新遥测） |
+| `yf benchmark list` / `yf benchmark status` | 查看 `L0–L4` 探针、活基准参考与已记录的能力边界 |
+| `yf benchmark run <agent> --tiers L0,L1,L2` | 按需运行能力边界微基准（`--dry-run` 仅预览不落盘） |
+| `yf benchmark record-hint <agent> --source "..."` | 记录带版本时间戳的外部基准参考（`--coding-score`、`--tps`、`--ttft-s`） |
+| `yf discover --json` | 探测已安装 CLI、原生思考档位及已停用/未续费池 |
+| `yf inspect <run_id>` / `yf rate <run_id> clean --user` | 查看运行遥测或记录人工评级（`clean` / `rework` / `takeover` / `fail`） |
+| `yf workflow status` / `yf workflow done accepted` | 查看审查轮次并关闭工作流 |
+| `yf panel` / `yf panel pair` | 打开本地 `http://127.0.0.1:18920` 面板或配对手机局域网 / TUN 访问 |
+| `/fleet gate on` / `/fleet gate off` | 开关可选的零 Token 英文智能体间门控 |
+
+## 手机与远程访问（局域网与 TUN）
+
+默认情况下，`yf panel` 严格绑定本机回环地址 `127.0.0.1:18920`。
+
+- **同 Wi-Fi（无需服务器）：** 运行 `/fleet lan`（或 `yf panel --lan && yf panel pair`）。自动识别 macOS/Linux 物理网卡（`en*` / `eth*` / `wlan*`）与 Windows 物理/隧道网卡（`ipconfig`），手机输入 10 分钟有效的 6 位配对码即可（30 天免重输，随时 `--revoke` 撤销）。
+- **远程 TUN 访问：** 默认阻断虚拟 TUN 网卡，须通过 `--networks <cidr>` 显式放行私网段：
+  - *Tailscale：* `/fleet lan --networks 100.64.0.0/10`
+  - *自建 WireGuard / ZeroTier：* `/fleet lan --networks 10.66.0.0/24`（替换为你的内网段）；请勿将 `18920` 直接暴露到公网。
+- **临时 SSH 转发：** `ssh -L 18920:127.0.0.1:18920 <host>`。
+
+## 与相关工具对比
 
 | 维度 | YieldFleet | API 网关（LiteLLM / OpenRouter） | 工作树 GUI（T3 Code / Orca） |
 |---|---|---|---|
-| 运行依赖与形态 | Python 3.9+ 标准库 CLI + 本地 WebUI（无 Electron、Node 或 pip 依赖） | 本地或托管 HTTP 代理服务 | Electron / 桌面 GUI 应用程序 |
-| 主要职责 | 在线追踪 Pareto/组合表现并均衡调度 5h/7d 包月订阅池 | 路由按量计费的 HTTP API 请求 | 管理 Git 工作树与交互式编程会话 |
-| 模型分配与状态同步 | 在线自动选池（无需静态手动绑定）；实时同步在途 Worker 心跳、原生 `/swarm` 与子智能体状态及 5h/7d 窗口 | 由调用方指定模型 ID 或按静态规则回退 | 主要按会话、智能体或工作树手动指定模型（如 T3 Code、Orca，以及 `omp` 等 CLI 工具） |
-| 预算单位 | 滚动 5h/7d 窗口、周期余量与重置额度 | 按 Token 计费的 API 支出 | 侧重会话与工作区组织 |
-| 上下文复用 | 热池与会话级 KV-Cache 亲和 | 服务商侧提示词缓存 | 分支与工作树目录状态持久化 |
-| 运行控制 | 首轮配额故障转移（`--owns`、退出码 `75`）与动态超时续期 | 请求级超时与重试 | 界面内的会话交互控制 |
-| 代码审查 | 跨模型家族审查（最多 2 轮） | 由上层应用自行提供 | 人工检视 diff 与应用内流程 |
+| 运行形态 | Python 3.9+ 标准库 CLI + 本地 WebUI（无 Electron/Node/pip） | 本地或托管 HTTP 代理 | Electron / 桌面 GUI |
+| 核心职责 | 跨 5h/7d/30d 包月订阅池的结果自适应路由 | 按 Token 计费的 HTTP API 路由 | Git 工作树与交互式会话管理 |
+| 模型分配 | 基于 `p_rank` 与实时节奏自动选择 | 调用方指定或静态回退 | 主要按会话/工作树手动指定 |
+| 上下文复用 | 24h 热粘性会话（500k 上限）+ KV-Cache 亲和 | 服务端提示词缓存 | 分支/工作树状态 |
+| 安全与审查 | 首轮转移、`--owns`、退出 `75`、2 轮跨家族审查 | 请求级重试/超时 | 人工检视 diff |
 
-这几类工具位于不同层级，可以配合使用：API 网关负责按量接口转发，桌面 GUI 负责工作区与工作树管理，YieldFleet 负责在多份包月订阅之间追踪模型与工作流组合、均衡额度窗口并协调代码审查。
+## 技术报告与个人日志
 
-## 运行记录与技术报告
-
-以下为个人日常使用中 8 个订阅池、719 次运行的统计汇总，以及在 CodeRouterBench 上的离线回放结果：
+以下来自个人日常 **8 个订阅池、719 次运行** 的记录及 `CodeRouterBench` 离线回放（单一用户负载，非随机对照试验）：
 
 | 指标 | 记录结果 | 来源 |
 |---|---|---|
-| 滚动窗口与离线回放 | CodeRouterBench（3,095 个任务，20 组配对种子，无实时 API 调用）：临近过期余量利用率 7.7% → 85.9%（`ood176`）、15.5% → 94.5%（`id_test`）；`fleet-sim` 综合效用（Utility）71.94 vs 60.51（价格贪心基线），单池停滞率 81.28% | 离线模拟器与公开基准数据集 |
-| 热缓存亲和 | 热 KV-Cache 命中率中位数 91.7% | 会话缓存遥测记录 |
-| 跨模型家族审查 | 自报通过且进入审查的运行中 22.6% 被降级（14 / 62） | 跨家族审查日志 |
-| 动态超时 | 超时率 20.4% → 1.2%（41 次运行在超过基础时限后完成） | 个人运行日志切换前后对比 |
+| 滚动窗口回放 | `CodeRouterBench`（3,095 任务，20 配对种子）：临期余量利用率 `7.7% → 85.9%`（`ood176`）、`15.5% → 94.5%`（`id_test`）；`fleet-sim` Utility `71.94` vs `60.51`（价格贪心），单池停滞率 `81.28%` | 离线模拟器 |
+| 热缓存亲和 | `91.7%` 热 KV-Cache 命中率中位数 | 会话缓存遥测 |
+| 跨模型家族审查 | 自报通过且进入审查的运行中 `22.6%` 被降级（`14 / 62`） | 跨家族审查日志 |
+| 动态超时 | 超时率 `20.4% → 1.2%`（`41` 次在超过基础时限后完成） | 个人日志前后对比 |
 
-上述生产日志来自单一使用者日常工作负载的记录，并非随机对照试验；审查降级率反映不同模型家族之间的审查分歧，不等同于独立测试集测得的缺陷率。这些个人日志与文中实时 WebUI 截图均来自同一个以 Google Antigravity 为主编排环境的日常使用场景：由 Antigravity（Gemini 模型）承担主编排线程，并将编码与审查切片委派给 Claude Code、Codex CLI、Kimi、Pi、OMP 与 Muse——因此截图左上角品牌为 `agy-yfleet`、编排视图中包含 Gemini 模型；而在你自己的宿主环境中，面板品牌会自动适配（`agy-yfleet` / `pi-yfleet` / `<host>-yfleet` / `YieldFleet`）。具体方法、统计边界、消融实验、负结果与离线验证脚本见 [`kid0114/agy-fleet-paper`](https://github.com/kid0114/agy-fleet-paper) (DOI: [10.5281/zenodo.25654099](https://doi.org/10.5281/zenodo.25654099))：
+完整方法、统计边界、消融实验、负结果与复现脚本见 [`kid0114/agy-fleet-paper`](https://github.com/kid0114/agy-fleet-paper) · DOI [10.5281/zenodo.25654099](https://doi.org/10.5281/zenodo.25654099)。
 
 ```bash
 git clone https://github.com/kid0114/agy-fleet-paper.git
@@ -266,10 +259,8 @@ cd agy-fleet-paper
 ./reproduce.sh --verify-only
 ```
 
-## 使用范围、本地运行方式与许可证
+## 使用范围、本地运行与许可证
 
-YieldFleet 在本地直接调用你已安装的官方 CLI（零 API 中转、零流量转发），并以只读观测模式读取原生 Antigravity 钩子状态；它不修改鉴权请求头，也不绕过配额限制。额度采集在官方提供查询命令时优先使用官方 CLI 用量命令（如 `agy usage --json`）；对于没有官方额度子命令的服务商（如 Codex/Pi），仅在本机读取该 CLI 已保存的凭据，并严格用于从本机直接向该服务商的用量接口查询用量——凭据绝不转发给任何第三方服务器，也绝不持久化到运行账本。请仅将其用于你本人合法付费并获授权使用的订阅账号，遵守各服务商的速率限制与冷却规则；自动化使用须遵守各服务商的服务条款。
-
-`scripts/fleet-sandbox.sh` 仅用于为可信测试隔离环境变量与临时目录，不是面向不可信代码的操作系统内核沙箱。
+YieldFleet 直接调用本机已安装的官方 CLI，零 API 中转、零流量转发，并以只读观测模式同步原生 Antigravity 钩子；不修改鉴权请求头，不绕过配额限制。`scripts/fleet-sandbox.sh` 仅用于为可信测试隔离环境变量与临时目录，不是面向不可信代码的操作系统内核沙箱。请仅配合本人合法授权的订阅使用，并遵守各服务商的服务条款。
 
 [MIT License](LICENSE)。

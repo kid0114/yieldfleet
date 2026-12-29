@@ -21,6 +21,7 @@ HELP = """Usage: yf <command> [arguments]
   budget     Show quota status, or budget pick|set|record
   panel      Open the dashboard, or panel ensure|serve|pair|revoke|stop
   discover   Discover installed agent CLIs
+  benchmark  Local capability micro-benchmarks (alias: bench; list|status|run|record-hint)
   list       List configured agents
   inspect    Inspect an executor run
   rate       <run_id> <clean|rework|takeover|fail|unrated> [--user]
@@ -168,6 +169,8 @@ def route(argv):
     # Discovery lives in its own Python CLI, not agent-registry's parser.
     if command == "discover":
         return "agent-discover.py", args
+    if command in {"benchmark", "bench"}:
+        return "agent-benchmark.py", args
     if command == "workers":
         return "agy-workers.py", args
     if command in {"budget", "quota"}:
@@ -302,6 +305,12 @@ def self_test():
         (["panel"], ("fleet-panel.py", ["ensure", "--open"])),
         (["panel", "stop"], ("fleet-panel.py", ["stop"])),
         (["discover", "--all"], ("agent-discover.py", ["--all"])),
+        (["benchmark", "list", "--json"], ("agent-benchmark.py", ["list", "--json"])),
+        (["benchmark", "run", "sol", "--tiers", "L0,L1", "--dry-run"],
+         ("agent-benchmark.py", ["run", "sol", "--tiers", "L0,L1", "--dry-run"])),
+        (["bench", "status", "--json"], ("agent-benchmark.py", ["status", "--json"])),
+        (["bench", "record-hint", "sol", "--source", "LiveBench 2.0"],
+         ("agent-benchmark.py", ["record-hint", "sol", "--source", "LiveBench 2.0"])),
         (["list", "--json"], ("agent-registry.py", ["list", "--json"])),
         (["inspect", "run-1"], ("agent-runtime.py", ["inspect", "run-1"])),
         (["workers", "--json"], ("agy-workers.py", ["--json"])),
@@ -385,8 +394,16 @@ def self_test():
                       and call.call_args.args[0][-2:] == ["list", "--json"]
                       and call.call_args.args[0][1:3] == ["-X", "utf8"]
                       and call.call_args.kwargs["env"]["PYTHONUTF8"] == "1"))
+    for argv in (["benchmark", "list", "--json"], ["bench", "status"]):
+        script, expected_args = route(argv)
+        with patch("subprocess.call", return_value=0) as call:
+            rc = main(argv)
+            cmd = call.call_args.args[0]
+            tests.append(("native benchmark dispatch " + argv[0],
+                          rc == 0 and cmd == [sys.executable, "-X", "utf8", str(ROOT / "scripts" / script), *expected_args]))
     with contextlib.redirect_stdout(io.StringIO()) as out:
-        tests.append(("help is native", main(["help"]) == 0 and "Usage: yf" in out.getvalue()))
+        help_ok = main(["help"]) == 0 and "Usage: yf" in out.getvalue()
+        tests.append(("help is native", help_ok and "benchmark" in out.getvalue() and "bench" in out.getvalue()))
     for name, ok in tests:
         print(f"[{'PASS' if ok else 'FAIL'}] {name}")
     passed = sum(ok for _, ok in tests)

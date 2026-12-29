@@ -3403,6 +3403,39 @@ def run_self_tests() -> int:
                   rc_cli_cx == 0 and len(parsed_cx) == 1 and parsed_cx[0].complexity_tier == "L4"
                   and rc_cli_floor == 2 and "floor 'L3'" in err_cli_floor.getvalue())
 
+            # Additive L0 lookup tier: accepted for scout, floor-rejected for project-coding/review.
+            rc_l0_scout, argv_l0_scout = delegate_argv(role='scout', complexity_tier='L0', agent='luna', fresh=True)
+            l0_floor_rej = []
+            for l0_bad_role, l0_bad_floor in (('project-coding', 'L2'), ('review', 'L3')):
+                err_l0 = io.StringIO()
+                with patch('sys.stderr', err_l0):
+                    rc_l0_bad, argv_l0_bad = delegate_argv(role=l0_bad_role, complexity_tier='L0')
+                l0_floor_rej.append(rc_l0_bad == 2 and argv_l0_bad == []
+                                    and f"floor '{l0_bad_floor}'" in err_l0.getvalue())
+            parsed_l0 = []
+            with patch.object(sys.modules[__name__], "cmd_run", side_effect=lambda ns: parsed_l0.append(ns) or 0):
+                rc_cli_l0 = main(["run", "--role", "scout", "--complexity-tier", "L0", "--", "Lookup"])
+            check("cmd_run accepts explicit L0 for scout (default scout stays L1) and rejects L0 on project-coding/review",
+                  rc_l0_scout == 0 and flag_value(argv_l0_scout, "--complexity-tier") == 'L0'
+                  and all(l0_floor_rej)
+                  and rc_cli_l0 == 0 and len(parsed_l0) == 1 and parsed_l0[0].complexity_tier == 'L0'
+                  and fleet_metrics.resolve_complexity(role='scout')['tier'] == 'L1'
+                  and fleet_metrics.COMPLEXITY_TIERS == ('L1', 'L2', 'L3', 'L4'))
+            b_l0_start = bmod.record_start(run_id='r_rt_l0_scout_start', role='scout', agent_id='luna',
+                                           pool='gpt-pi', complexity_tier='L0', now=now)
+            b_l0_wf = bmod.resolve_auto_workflow(
+                'conv_rt_l0_scout', role='scout', explicit_tier='L0',
+                workspace=repo, sessions_dir=os.path.join(td, 'no-sessions'), budget_dir=bdir)
+            b_l0_rej = 0
+            for l0_b_role in ('project-coding', 'review'):
+                try:
+                    bmod.record_start(run_id='r_rt_l0_bad_' + l0_b_role.replace('-', '_'),
+                                      role=l0_b_role, complexity_tier='L0', now=now)
+                except ValueError:
+                    b_l0_rej += 1
+            check("budget ledger/workflow L0 validation accepts scout and rejects project-coding/review",
+                  b_l0_start.get('ok') is True and b_l0_wf['complexity_tier'] == 'L0' and b_l0_rej == 2)
+
             # Custom-role floor parity across routing plan, budget resolver and early runtime validation.
             custom_role_spec = {
                 'label': 'Deep Ops', 'description': '', 'mode': 'write',
@@ -4195,7 +4228,7 @@ def main(argv=None) -> int:
     p_run.add_argument("--workflow", "--workflow-id", dest="workflow", default=None,
                        help="Explicit workflow id forwarded to the delegate (empty opts out)")
     p_run.add_argument("--no-burn", action="store_true")
-    p_run.add_argument("--complexity-tier", choices=fleet_metrics.COMPLEXITY_TIERS, default='')
+    p_run.add_argument("--complexity-tier", choices=fleet_metrics.ALL_COMPLEXITY_TIERS, default='')
     p_run.add_argument("--json", action="store_true")
     p_run.add_argument("--quiet", action="store_true")
     p_run.add_argument("--fleet-only", action="store_true")

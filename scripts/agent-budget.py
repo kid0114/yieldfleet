@@ -4756,7 +4756,7 @@ def _workflow_metadata(*, workflow_id='', workflow_stage='', workflow_round=None
         raise ValueError('Invalid workflow_stage')
     if 'retry_of' in result and not valid_run_id(retry_of):
         raise ValueError('Invalid retry_of run_id')
-    if 'complexity_tier' in result and complexity_tier not in fleet_metrics.COMPLEXITY_TIERS:
+    if 'complexity_tier' in result and complexity_tier not in fleet_metrics.ALL_COMPLEXITY_TIERS:
         raise ValueError('Invalid complexity_tier')
     if workflow_round is not None:
         if not isinstance(workflow_round, int) or isinstance(workflow_round, bool) or workflow_round < 1:
@@ -5355,7 +5355,9 @@ def record_start(*, run_id, task_id='', task_id_source='', pid=None, now=None, s
                  check_loop=False, window_min=60.0, started_marker='',
                  owns_count=None, brief_chars=None, complexity_scheme='', complexity_source='',
                  session_policy='', session_rotate_reason='',
-                 allow_auto_grade: Optional[bool] = None, budget_dir=None, **metadata):
+                 allow_auto_grade: Optional[bool] = None, budget_dir=None, run_kind='', **metadata):
+    if run_kind not in ('', 'micro_bench'):
+        raise ValueError('Invalid run_kind')
     if allow_auto_grade is None:
         allow_auto_grade = True
     if not valid_run_id(run_id):
@@ -5380,7 +5382,7 @@ def record_start(*, run_id, task_id='', task_id_source='', pid=None, now=None, s
                     pid=os.getpid() if pid is None else pid)
     base_rec.update(workflow)
     base_rec.update(cx_meta)
-    for key, value in (('specialty', specialty), ('role_source', role_source), ('specialty_source', specialty_source),
+    for key, value in (('run_kind', run_kind), ('specialty', specialty), ('role_source', role_source), ('specialty_source', specialty_source),
                        ('task_id_source', task_id_source), ('orchestrator_model', orchestrator_model),
                        ('loop_key', lkey), ('ack_loop', aloop),
                        ('session_policy', str(session_policy or '').strip()),
@@ -5879,16 +5881,18 @@ def _lookup_retry_tier(retry_of, entry=None, budget_dir=None):
     run_tiers = (entry or {}).get('run_tiers')
     if isinstance(run_tiers, dict):
         cached = run_tiers.get(retry_of)
-        if cached in fleet_metrics.COMPLEXITY_TIERS:
+        if cached in fleet_metrics.ALL_COMPLEXITY_TIERS:
             return cached
     events = list(_read_events(_ledger_path(budget_dir), max_tail_bytes=4 * 1024 * 1024))
     for rec in reversed(events):
-        if rec.get('run_id') == retry_of and rec.get('complexity_tier') in fleet_metrics.COMPLEXITY_TIERS:
+        if rec.get('run_id') == retry_of and rec.get('complexity_tier') in fleet_metrics.ALL_COMPLEXITY_TIERS:
             return rec['complexity_tier']
     return ''
 
 
 def _clamped_tier_for_floor(tier, floor):
+    if tier == 'L0':
+        return tier if floor == 'L0' else floor
     if fleet_metrics._TIER_RANK[tier] < fleet_metrics._TIER_RANK[floor]:
         return floor
     return tier
@@ -5918,7 +5922,7 @@ def resolve_auto_workflow(parent_conv_id, *, role='', specialty='', workspace=''
     if not parent_conv_id or not isinstance(parent_conv_id, str):
         retry_tier = '' if explicit_tier else _lookup_retry_tier(retry_of, None, budget_dir)
         if retry_tier:
-            floor = fleet_metrics.resolve_complexity(role_cfg, role=norm_role)['floor']
+            floor = fleet_metrics.resolve_complexity(role_cfg, role=norm_role, explicit=retry_tier)['floor']
             passthrough_tier = _clamped_tier_for_floor(retry_tier, floor)
             passthrough_source = 'retry_inherited'
         else:
@@ -5995,7 +5999,7 @@ def resolve_auto_workflow(parent_conv_id, *, role='', specialty='', workspace=''
             tier = explicit_res['tier']
             complexity_source = explicit_res['source']
         elif retry_tier:
-            floor_tier = fleet_metrics.resolve_complexity(role_cfg, role=norm_role)['floor']
+            floor_tier = fleet_metrics.resolve_complexity(role_cfg, role=norm_role, explicit=retry_tier)['floor']
             tier = _clamped_tier_for_floor(retry_tier, floor_tier)
             complexity_source = 'retry_inherited'
         elif (stage == 'fix' and norm_role == 'project-coding'
@@ -6036,7 +6040,7 @@ def resolve_auto_workflow(parent_conv_id, *, role='', specialty='', workspace=''
                 entry['execute_complexity_tier'] = prev_exec_tier
             else:
                 entry['execute_complexity_tier'] = tier
-        if run_id and valid_run_id(run_id) and tier in fleet_metrics.COMPLEXITY_TIERS:
+        if run_id and valid_run_id(run_id) and tier in fleet_metrics.ALL_COMPLEXITY_TIERS:
             run_tiers_map = dict(entry.get('run_tiers') or {})
             run_tiers_map[run_id] = tier
             entry['run_tiers'] = dict(list(run_tiers_map.items())[-64:])
@@ -6064,11 +6068,12 @@ def _track_active_workflow_run_locked(rec: Dict[str, Any], cur: float,
         return
     entry = workflows[wf_key]
     tier = rec.get('complexity_tier')
-    if tier in fleet_metrics.COMPLEXITY_TIERS:
+    if tier in fleet_metrics.ALL_COMPLEXITY_TIERS:
         run_tiers_map = dict(entry.get('run_tiers') or {})
         run_tiers_map[run_id] = tier
         entry['run_tiers'] = dict(list(run_tiers_map.items())[-64:])
-        if (stage == 'execute' and fleet_metrics.normalize_role(rec.get('role'))[0] == 'project-coding'
+        if (tier in fleet_metrics.COMPLEXITY_TIERS and stage == 'execute'
+                and fleet_metrics.normalize_role(rec.get('role'))[0] == 'project-coding'
                 and (entry.get('execute_complexity_tier') not in fleet_metrics.COMPLEXITY_TIERS
                      or fleet_metrics._TIER_RANK[tier] > fleet_metrics._TIER_RANK[entry['execute_complexity_tier']])):
             entry['execute_complexity_tier'] = tier
@@ -6208,7 +6213,8 @@ _WORKFLOW_KEYS = ('workflow_id', 'workflow_stage', 'workflow_round', 'depends_on
                   'complexity_tier', 'parent_conv_id', 'orchestrator_model', 'orchestrator_thinking')
 _PRESERVED_META_KEYS = _TAXONOMY_KEYS + _WORKFLOW_KEYS + (
     'complexity_scheme', 'complexity_source', 'owns_count', 'brief_chars',
-    'session_policy', 'session_rotate_reason', 'native_kind', 'telemetry_only', 'native_agent_name', 'step_count')
+    'session_policy', 'session_rotate_reason', 'native_kind', 'telemetry_only', 'native_agent_name', 'step_count',
+    'run_kind', 'synthetic')
 _NATIVE_ORPHAN_CUTOFF_S = 7200.0
 
 
@@ -6999,9 +7005,9 @@ def _load_scoring_context(snap=None, reg_data=None):
 
 
 def aggregate_usage(snap, *, days=14, metric='worker_minutes', pool='', role='', specialty='', mode='', outcome='', agent='', date='', now=None, reg_data=None, complexity_tier=''):
-    if complexity_tier not in ('', 'all', *fleet_metrics.COMPLEXITY_TIERS):
+    if complexity_tier not in ('', 'all', *fleet_metrics.ALL_COMPLEXITY_TIERS):
         raise ValueError('Invalid complexity_tier')
-    tier_filter = complexity_tier if complexity_tier in fleet_metrics.COMPLEXITY_TIERS else ''
+    tier_filter = complexity_tier if complexity_tier in fleet_metrics.ALL_COMPLEXITY_TIERS else ''
     cur = time.time() if now is None else now
     days = max(1, min(90, int(days)))
     if metric not in ('worker_minutes', 'runs', 'api_eq_usd', 'cash_usd'):
@@ -7033,7 +7039,7 @@ def aggregate_usage(snap, *, days=14, metric='worker_minutes', pool='', role='',
     # Scoring derives legacy tiers (including owns_count / owns fallback), but
     # explicit dispatch metadata is authoritative for slicing and display.
     for raw, annotated in zip(runs, annotated_runs):
-        if raw.get('complexity_tier') in fleet_metrics.COMPLEXITY_TIERS:
+        if raw.get('complexity_tier') in fleet_metrics.ALL_COMPLEXITY_TIERS:
             annotated['complexity_tier'] = raw['complexity_tier']
     if tier_filter:
         runs = [raw for raw, annotated in zip(runs, annotated_runs)
@@ -7192,8 +7198,10 @@ def record_dispatch(
     ack_loop: str = '',
     owns_count: Optional[int] = None, brief_chars: Optional[int] = None,
     complexity_scheme: str = '', complexity_source: str = '',
-    budget_dir: Optional[str] = None,
+    budget_dir: Optional[str] = None, run_kind: str = '',
 ) -> Dict[str, Any]:
+    if run_kind not in ('', 'micro_bench'):
+        raise ValueError('Invalid run_kind')
     workflow = _workflow_metadata(
         workflow_id=workflow_id, workflow_stage=workflow_stage, workflow_round=workflow_round,
         depends_on=depends_on, retry_of=retry_of, complexity_tier=complexity_tier,
@@ -7224,7 +7232,7 @@ def record_dispatch(
     aloop = str(ack_loop or '').strip()
     # Standalone (run_id-less) records persist the same role/specialty taxonomy as paired start/end events.
     for key, value in (
-        ('role', role), ('specialty', specialty), ('role_source', role_source), ('specialty_source', specialty_source),
+        ('run_kind', run_kind), ('role', role), ('specialty', specialty), ('role_source', role_source), ('specialty_source', specialty_source),
         ('task_id_source', task_id_source), ('parent_conv_id', parent_conv_id),
         ('orchestrator_model', orchestrator_model), ('loop_key', lkey), ('ack_loop', aloop),
     ):
@@ -12499,7 +12507,7 @@ def _run_self_tests(real_codex_wham=None) -> int:
         for field in ('agent_stats', 'agent_role_stats', 'role_stats'):
             scoring = display[field][0]['scoring']
             tests.append(('scorecard display scores stay orthogonal to trusted quality: ' + field,
-                          scoring['complexity_counts'] == {'L1': 2, 'L2': 0, 'L3': 0, 'L4': 0}
+                          scoring['complexity_counts'] == {'L0': 0, 'L1': 2, 'L2': 0, 'L3': 0, 'L4': 0}
                           and scoring['exec_n'] == 2 and scoring['exec_score'] == 62.5
                           and scoring['reliability_score'] == 60.7
                           and scoring['quality_n'] == 1 and scoring['quality_score'] == 100.0
@@ -15273,6 +15281,60 @@ def _run_self_tests(real_codex_wham=None) -> int:
                       and cx_raises(resolve_auto_workflow, '', explicit_tier='L5', budget_dir=td_cx)
                       and cli_rej == 8))
 
+        # Additive L0 lookup tier: accepted for scout, floor-rejected for project-coding/review.
+        l0_sc_start = record_start(run_id='r_cx_l0_scout', role='scout', agent_id='a1',
+                                   complexity_tier='L0', now=base_now - 10, allow_auto_grade=False)
+        record_dispatch(agent_id='a1', pool='', adapter='generic', model='m', thinking='high',
+                        preset='quick', mode='read-only', duration_s=2.0, exit_code=0,
+                        run_id='r_cx_l0_scout', role='scout', complexity_tier='L0',
+                        now=base_now - 5)
+        l0_sc_row = {r['run_id']: r for r in load_runs(limit=None, now=base_now + 30)}.get('r_cx_l0_scout', {})
+        tests.append(('ledger start/dispatch accepts L0 for scout and persists complexity_tier L0',
+                      l0_sc_start.get('ok') is True and l0_sc_start.get('complexity_tier') == 'L0'
+                      and l0_sc_row.get('complexity_tier') == 'L0'
+                      and l0_sc_row.get('role') == 'scout'))
+        tests.append(('ledger start/dispatch rejects L0 for project-coding and review under role floors',
+                      cx_raises(record_start, run_id='r_cx_l0_bad_pc', role='project-coding', complexity_tier='L0')
+                      and cx_raises(record_start, run_id='r_cx_l0_bad_rv', role='review', complexity_tier='L0')
+                      and cx_raises(record_dispatch, agent_id='a1', pool='', adapter='generic', model='m',
+                                    thinking='high', preset='engineering', mode='write', duration_s=2.0,
+                                    exit_code=0, role='project-coding', complexity_tier='L0')
+                      and cx_raises(record_dispatch, agent_id='a1', pool='', adapter='generic', model='m',
+                                    thinking='high', preset='quick', mode='read-only', duration_s=2.0,
+                                    exit_code=0, role='review', complexity_tier='L0')))
+        l0_wf_conv = resolve_auto_workflow('conv-cx-l0-scout', role='scout', explicit_tier='L0',
+                                          workspace=cx_ws, now=base_now + 40, sessions_dir=cx_sess,
+                                          budget_dir=td_cx)
+        l0_wf_noconv = resolve_auto_workflow('', role='scout', explicit_tier='L0',
+                                            sessions_dir=cx_sess, budget_dir=td_cx)
+        l0_wf_default = resolve_auto_workflow('conv-cx-l1-scout-default', role='scout',
+                                             workspace=cx_ws, now=base_now + 41, sessions_dir=cx_sess,
+                                             budget_dir=td_cx)
+        cli_l0_results = {}
+        with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()) as _l0_out:
+            cli_l0_results['scout_ok'] = main(['resolve-auto-workflow', '--role', 'scout', '--complexity-tier', 'L0'])
+            cli_l0_results['scout_tier'] = (json.loads(_l0_out.getvalue())
+                                            if cli_l0_results['scout_ok'] == 0 else {}).get('complexity_tier')
+            _l0_out.seek(0)
+            _l0_out.truncate(0)
+            cli_l0_results['pc_cli'] = main(['resolve-auto-workflow', '--role', 'project-coding', '--complexity-tier', 'L0'])
+            cli_l0_results['rv_cli'] = main(['resolve-auto-workflow', '--role', 'review', '--complexity-tier', 'L0'])
+            cli_l0_results['start_l0'] = main(['record-start', '--run-id', 'r_cx_l0_cli_start', '--role', 'scout',
+                                               '--agent', 'a1', '--complexity-tier', 'L0'])
+            cli_l0_results['start_l0_bad'] = main(['record-start', '--run-id', 'r_cx_l0_cli_bad', '--role', 'review',
+                                                   '--complexity-tier', 'L0'])
+        tests.append(('resolve_auto_workflow accepts L0 for scout, keeps default scout L1, rejects project-coding/review',
+                      l0_wf_conv['complexity_tier'] == 'L0' and l0_wf_conv['complexity_source'] == 'explicit'
+                      and l0_wf_noconv['complexity_tier'] == 'L0'
+                      and l0_wf_default['complexity_tier'] == 'L1'
+                      and cx_raises(resolve_auto_workflow, 'conv-cx-l0-pc', role='project-coding',
+                                    explicit_tier='L0', workspace=cx_ws, sessions_dir=cx_sess, budget_dir=td_cx)
+                      and cx_raises(resolve_auto_workflow, 'conv-cx-l0-rv', role='review',
+                                    explicit_tier='L0', workspace=cx_ws, sessions_dir=cx_sess, budget_dir=td_cx)))
+        tests.append(('CLI --complexity-tier accepts L0 for scout ledger/workflow and rejects for review/project-coding',
+                      cli_l0_results == {'scout_ok': 0, 'scout_tier': 'L0',
+                                         'pc_cli': 2, 'rv_cli': 2, 'start_l0': 0, 'start_l0_bad': 2}))
+
         # resolve-auto-workflow --owns-count CLI and strict 6-field TSV compatibility.
         with redirect_stdout(io.StringIO()) as out_cx_json:
             rc_cx_json = main(['resolve-auto-workflow', '--parent-conv-id', 'conv-cx-cli-owns',
@@ -15494,6 +15556,101 @@ def _run_self_tests(real_codex_wham=None) -> int:
                       and cli_ok_row.get('complexity_source') == 'derived_owns'
                       and cli_ok_row.get('owns_count') == 4 and cli_ok_row.get('brief_chars') == 512
                       and cli_ok_row.get('complexity_tier') == 'L3'))
+
+    # Round-1 audit: synthetic tags are telemetry, never quota/accounting exemptions.
+    with tempfile.TemporaryDirectory(dir=os.environ.get('AGY_SCRATCH')) as audit_dir, \
+            patch.dict(os.environ, {'AGY_BUDGET_DIR': audit_dir}):
+        bench_dispatch = dict(agent_id='bench-agent', pool='bench-pool', adapter='generic', model='bench-model',
+                              thinking='none', preset='', mode='read-only', duration_s=2, exit_code=0)
+        admission = acquire_pool_admission('bench-pool', agent_id='bench-agent', metered=True, now=base_now)
+        bench_start = record_start(run_id='r_bench_tag', run_kind='micro_bench', role='scout',
+                                   now=base_now, allow_auto_grade=False)
+        with patch(__name__ + '.price_usage', return_value=(1.25, 1.25)) as priced:
+            bench_end = record_dispatch(**bench_dispatch, run_id='r_bench_tag', run_kind='micro_bench',
+                                        quota_hit=True, now=base_now + 1)
+        ordinary_start = record_start(run_id='r_ordinary_tag', now=base_now, allow_auto_grade=False)
+        ordinary_end = record_dispatch(**bench_dispatch, run_id='r_ordinary_tag', now=base_now + 1)
+        # Tags on either half of a pair survive ordinary/default metadata on the other half.
+        record_start(run_id='r_bench_start_only', run_kind='micro_bench', now=base_now, allow_auto_grade=False)
+        record_dispatch(**bench_dispatch, run_id='r_bench_start_only', now=base_now + 1)
+        record_dispatch(**bench_dispatch, run_id='r_bench_late_start', now=base_now + 1)
+        record_start(run_id='r_bench_late_start', run_kind='micro_bench', now=base_now, allow_auto_grade=False)
+        tagged_rows = {r['run_id']: r for r in load_runs(limit=None, now=base_now + 2)}
+        tests.append(('run_kind is optional, persists only when nonempty, and survives start/end merge order',
+                      bench_start['run_kind'] == bench_end['run_kind'] == 'micro_bench'
+                      and 'run_kind' not in ordinary_start and 'run_kind' not in ordinary_end
+                      and all(tagged_rows[rid]['run_kind'] == 'micro_bench'
+                              for rid in ('r_bench_tag', 'r_bench_start_only', 'r_bench_late_start'))))
+        tests.append(('synthetic run_kind retains normal reservation, pricing, and reactive quota accounting',
+                      admission['admitted'] and admission['reservation_id'] in load_reservations()
+                      and priced.call_count == 1 and bench_end['cost_api_eq'] == bench_end['cost_cash'] == 1.25
+                      and load_overrides(now=base_now + 2)['bench-pool']['cooldown_until'] > base_now + 2))
+        before_invalid = open(_ledger_path(), 'rb').read()
+        invalid_tags = 0
+        for bad_kind in ('benchmark', 'MICRO_BENCH', None, [], True):
+            for recorder, kwargs in ((record_start, {'run_id': 'r_invalid_tag'}),
+                                     (record_dispatch, bench_dispatch)):
+                try:
+                    recorder(**kwargs, run_kind=bad_kind)
+                except ValueError:
+                    invalid_tags += 1
+        tests.append(('record APIs reject unknown run_kind values before any write',
+                      invalid_tags == 10 and open(_ledger_path(), 'rb').read() == before_invalid))
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            cli_start_tag = main(['record-start', '--run-id', 'r_bench_cli', '--run-kind', 'micro_bench'])
+            cli_end_tag = main(['record', '--agent', 'bench-agent', '--pool', '', '--adapter', 'generic',
+                                '--run-id', 'r_bench_cli', '--run-kind', 'micro_bench'])
+            bad_cli_tags = 0
+            for argv in (['record-start', '--run-id', 'r_invalid_cli', '--run-kind', 'other'],
+                         ['record', '--agent', 'a', '--pool', '', '--adapter', 'generic', '--run-kind', 'other']):
+                try:
+                    main(argv)
+                except SystemExit as exc:
+                    bad_cli_tags += int(exc.code == 2)
+        cli_events = [e for e in _read_events(_ledger_path()) if e.get('run_id') == 'r_bench_cli']
+        tests.append(('record-start/record CLI accept --run-kind and reject unknown values',
+                      cli_start_tag == cli_end_tag == 0 and bad_cli_tags == 2
+                      and len(cli_events) == 2 and all(e['run_kind'] == 'micro_bench' for e in cli_events)))
+
+        # Persisted L0 retries must not index the legacy L1-L4 rank map.
+        record_start(run_id='r_lookup_origin', role='scout', complexity_tier='L0',
+                     now=base_now, allow_auto_grade=False)
+        retry_args = dict(role='scout', retry_of='r_lookup_origin', budget_dir=audit_dir,
+                          workspace=audit_dir, sessions_dir=os.path.join(audit_dir, 'sessions'), now=base_now + 1)
+        retry_without_parent = resolve_auto_workflow('', **retry_args)
+        retry_with_parent = resolve_auto_workflow('lookup-retry-parent', **retry_args)
+        tests.append(('ledger L0 retry inheritance works for scout with and without a parent workflow',
+                      all(r['complexity_tier'] == 'L0' and r['complexity_source'] == 'retry_inherited'
+                          for r in (retry_without_parent, retry_with_parent))))
+        cached_origin = resolve_auto_workflow('lookup-cache-parent', role='scout', explicit_tier='L0',
+                                               run_id='r_lookup_cached', workspace=audit_dir,
+                                               sessions_dir=retry_args['sessions_dir'], budget_dir=audit_dir,
+                                               now=base_now)
+        cached_retry = resolve_auto_workflow('lookup-cache-parent', **dict(retry_args, retry_of='r_lookup_cached'))
+        record_start(run_id='r_lookup_tracked', role='scout', complexity_tier='L0',
+                     workflow_id=cached_origin['workflow_id'], workflow_stage='execute', now=base_now,
+                     budget_dir=audit_dir, allow_auto_grade=False)
+        cached_entry = get_active_workflow('lookup-cache-parent', workspace=audit_dir, budget_dir=audit_dir,
+                                           now=base_now + 1)
+        tests.append(('workflow run_tiers cache and start-event tracking preserve L0 for later retries',
+                      cached_retry['complexity_tier'] == 'L0'
+                      and cached_entry['run_tiers']['r_lookup_cached'] == 'L0'
+                      and cached_entry['run_tiers']['r_lookup_tracked'] == 'L0'
+                      and _lookup_retry_tier('r_lookup_tracked', cached_entry, audit_dir) == 'L0'))
+        custom_l0_path = os.path.join(audit_dir, 'routing-custom-l0.json')
+        custom_l0_spec = dict(custom_role_full, label='Lookup', min_tier=1, inherit_from='scout')
+        _atomic_write_json(custom_l0_path, {'custom_roles': {'lookup-custom': custom_l0_spec}})
+        with patch.dict(os.environ, {'AGY_ROUTING_CONFIG': custom_l0_path}):
+            custom_retries = [resolve_auto_workflow(parent, **dict(retry_args, role='lookup-custom'))
+                              for parent in ('', 'custom-lookup-retry')]
+        tests.append(('custom min_tier=1 role inherits persisted L0 with and without parent workflow',
+                      all(r['complexity_tier'] == 'L0' and r['complexity_source'] == 'retry_inherited'
+                          for r in custom_retries)))
+        floor_retries = [resolve_auto_workflow(parent, **dict(retry_args, role=role))
+                         for parent in ('', 'lookup-floor-parent')
+                         for role in ('fast-task', 'project-coding', 'review')]
+        tests.append(('L0 retry inheritance still clamps ineligible roles to their strict safety floors',
+                      [r['complexity_tier'] for r in floor_retries] == ['L1', 'L2', 'L3'] * 2))
 
     # Per-turn context telemetry: window mapping, persistence, policy tones and trace backfill.
     windows = {
@@ -15921,12 +16078,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_out.add_argument('--evidence-kind', choices=('artifact_assessment',), default=None)
 
     for command in (p_start, p_rec):
+        command.add_argument('--run-kind', choices=('', 'micro_bench'), default='')
         command.add_argument('--workflow-id', default=None if command is p_start else '')
         command.add_argument('--workflow-stage', choices=WORKFLOW_STAGES, default='')
         command.add_argument('--workflow-round', type=int, default=None)
         command.add_argument('--depends-on', nargs='*', default=None, metavar='RUN_ID')
         command.add_argument('--retry-of', default='')
-        command.add_argument('--complexity-tier', choices=fleet_metrics.COMPLEXITY_TIERS, default='')
+        command.add_argument('--complexity-tier', choices=fleet_metrics.ALL_COMPLEXITY_TIERS, default='')
         command.add_argument('--orchestrator-thinking', default='')
         command.add_argument('--owns-count', type=int, default=None)
         command.add_argument('--brief-chars', type=int, default=None)
@@ -15965,7 +16123,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_auto.add_argument('--workflow-id', default='')
     p_auto.add_argument('--workflow-stage', choices=WORKFLOW_STAGES, default='')
     p_auto.add_argument('--workflow-round', type=int, default=None)
-    p_auto.add_argument('--complexity-tier', choices=fleet_metrics.COMPLEXITY_TIERS, default='')
+    p_auto.add_argument('--complexity-tier', choices=fleet_metrics.ALL_COMPLEXITY_TIERS, default='')
     p_auto.add_argument('--owns-count', type=int, default=None)
     p_auto.add_argument('--retry-of', default='')
     auto_output = p_auto.add_mutually_exclusive_group()
@@ -16181,7 +16339,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 orchestrator_model=args.orchestrator_model, orchestrator_thinking=args.orchestrator_thinking,
                 workflow_id=args.workflow_id, workflow_stage=args.workflow_stage, workflow_round=args.workflow_round,
                 depends_on=args.depends_on, retry_of=args.retry_of, complexity_tier=args.complexity_tier,
-                loop_key=args.loop_key, ack_loop=args.ack_loop,
+                loop_key=args.loop_key, ack_loop=args.ack_loop, run_kind=args.run_kind,
                 owns_count=args.owns_count, brief_chars=args.brief_chars,
                 complexity_scheme=args.complexity_scheme, complexity_source=args.complexity_source,
             )

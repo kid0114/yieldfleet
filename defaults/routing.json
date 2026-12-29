@@ -4,9 +4,9 @@
   "live_engine": "expected_cost",
   "decision_policy": {
     "policy_version": "1.0.0",
-    "quality_delta": {"L1": null, "L2": 0.08, "L3": 0.08, "L4": 0.05},
-    "burn_min": {"L1": 0.58, "L2": 0.68, "L3": 0.75, "L4": 0.80},
-    "bad_outcome_multiplier": {"L1": 1.0, "L2": 1.0, "L3": 1.5, "L4": 2.0},
+    "quality_delta": {"L0": null, "L1": null, "L2": 0.08, "L3": 0.08, "L4": 0.05},
+    "burn_min": {"L0": 0.50, "L1": 0.58, "L2": 0.68, "L3": 0.75, "L4": 0.80},
+    "bad_outcome_multiplier": {"L0": 0.50, "L1": 1.0, "L2": 1.0, "L3": 1.5, "L4": 2.0},
     "near_tie": {"relative_band": 0.05, "absolute_band_cap_usd": 0.03},
     "trial_credit": 0.0
   },

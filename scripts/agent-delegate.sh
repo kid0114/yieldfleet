@@ -311,9 +311,9 @@ if [[ -n "$WORKFLOW_ROUND" ]]; then
 fi
 if [[ -n "$COMPLEXITY_TIER" ]]; then
   case "$COMPLEXITY_TIER" in
-    L1|L2|L3|L4) ;;
+    L0|L1|L2|L3|L4) ;;
     *)
-      echo "agent-delegate: invalid --complexity-tier '$COMPLEXITY_TIER' (expected L1|L2|L3|L4)" >&2
+      echo "agent-delegate: invalid --complexity-tier '$COMPLEXITY_TIER' (expected L0|L1|L2|L3|L4)" >&2
       exit 2
       ;;
   esac
@@ -854,7 +854,7 @@ COMPLEXITY_SOURCE="${_cx_rest%%"$_cx_tab"*}"; _cx_rest="${_cx_rest#*"$_cx_tab"}"
 COMPLEXITY_SCHEME="${_cx_rest%%"$_cx_tab"*}"; _cx_floor="${_cx_rest#*"$_cx_tab"}"
 [[ "$_cx_floor" != *"$_cx_tab"* ]] || { echo "agent-delegate: malformed complexity resolver output" >&2; exit 2; }
 case "$COMPLEXITY_TIER" in
-  L1|L2|L3|L4) ;;
+  L0|L1|L2|L3|L4) ;;
   *) echo "agent-delegate: malformed complexity tier '$COMPLEXITY_TIER'" >&2; exit 2;;
 esac
 DERIVED_COMPLEXITY_TIER="$COMPLEXITY_TIER"
@@ -994,6 +994,7 @@ start_budget_run() {
     --started-marker="$STARTED_MARKER")
   [[ -n "${AGY_SESSION_POLICY:-}" ]] && bs_args+=(--session-policy="$AGY_SESSION_POLICY")
   [[ -n "${AGY_SESSION_ROTATE_REASON:-}" ]] && bs_args+=(--session-rotate-reason="$AGY_SESSION_ROTATE_REASON")
+  [[ "${AGY_SYNTHETIC_RUN_KIND:-}" == "micro_bench" ]] && bs_args+=(--run-kind micro_bench)
   [[ $NEED_LOOP_CHECK -eq 1 ]] && bs_args+=(--check-loop --json)
   taxonomy_args bs_args
 
@@ -1709,6 +1710,7 @@ record_budget_ledger() {
     --summary-file="$SUMMARY_FILE" --trace-rel "$TRACE_REL" --stream-rel "$STREAM_REL" --billing-mode="$BILLING_MODE")
   [[ -n "${PARENT_CONV_ID:-}" ]] && bargs+=(--parent-conv-id="$PARENT_CONV_ID")
   [[ -n "$rec_exit_class" ]] && bargs+=(--exit-class "$rec_exit_class")
+  [[ "${AGY_SYNTHETIC_RUN_KIND:-}" == "micro_bench" ]] && bargs+=(--run-kind micro_bench)
   taxonomy_args bargs
   [[ "$rec_quota" -eq 1 ]] && bargs+=(--quota-hit)
   if ! "$PYTHON_BIN" "$BUDGET_PY" "${bargs[@]}" >/dev/null 2>&1; then

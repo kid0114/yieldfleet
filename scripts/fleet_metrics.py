@@ -27,6 +27,8 @@ OUTCOME_LABELS = ('clean', 'rework', 'takeover', 'fail', 'unrated')
 TRUSTED_OUTCOME_SOURCES = frozenset({'user', 'inspector', 'orchestrator'})
 QUALITY_LABEL_SCORES = {'clean': 100, 'rework': 50, 'takeover': 15, 'fail': 0}
 COMPLEXITY_TIERS = ('L1', 'L2', 'L3', 'L4')
+LOOKUP_TIER = 'L0'
+ALL_COMPLEXITY_TIERS = ('L0', 'L1', 'L2', 'L3', 'L4')
 COMPLEXITY_SCHEME = 'v1'
 _ROLE_COMPLEXITY_DEFAULTS = {'scout': 'L1', 'fast-task': 'L1', 'project-coding': 'L2', 'review': 'L3', 'advisor': 'L3'}
 _ROLE_COMPLEXITY_FLOORS = {'scout': 'L1', 'fast-task': 'L1', 'project-coding': 'L2', 'review': 'L3', 'advisor': 'L3'}
@@ -35,7 +37,7 @@ _RANK_TIER = {1: 'L1', 2: 'L2', 3: 'L3', 4: 'L4'}
 ALLOCATION_LABELS = ('optimal', 'burn_exempt', 'overkill', 'underpowered', 'timeout_clipped', 'unknown')
 _COMPLEXITY_BASES = {'scout': 1.0, 'fast-task': 1.0, 'project-coding': 2.4,
                      'review': 3.0, 'advisor': 3.0}
-_ALLOCATION_BANDS = {'L1': (1, 2), 'L2': (2, 3), 'L3': (3, 4), 'L4': (4, 4)}
+_ALLOCATION_BANDS = {'L0': (1, 1), 'L1': (1, 2), 'L2': (2, 3), 'L3': (3, 4), 'L4': (4, 4)}
 _EXEC_FAILURE_SCORES = {'active_clip': 25, 'unknown': 20, 'hard_failure': 0}
 GLOBAL_DYNAMIC_CAP_S = 1800
 HARD_ADMIN_MAX_S = 3600
@@ -313,7 +315,7 @@ def resolve_timeout_policy(*, preset='', explicit_timeout=None, max_timeout=None
     # Validate every supplied input up front, independent of hard/dynamic mode.
     if complexity_tier == '':
         complexity_tier = None
-    if complexity_tier is not None and complexity_tier not in COMPLEXITY_TIERS:
+    if complexity_tier is not None and complexity_tier not in ALL_COMPLEXITY_TIERS:
         raise ValueError('complexity_tier must be one of L1, L2, L3, L4')
     for name, supplied in (('explicit_timeout', explicit_timeout), ('planner_budget', planner_budget)):
         if supplied is not None:
@@ -412,8 +414,21 @@ def resolve_complexity(role_cfg=None, *, role='', specialty='', owns_count=None,
             role_default, floor = 'L2', 'L1'
 
     if explicit is not None and str(explicit).strip() != '':
-        if explicit not in COMPLEXITY_TIERS:
+        if explicit not in ALL_COMPLEXITY_TIERS:
             raise ValueError('complexity_tier must be one of L1, L2, L3, L4')
+        if explicit == LOOKUP_TIER:
+            minimum = cfg.get('min_tier')
+            valid_min_one = (isinstance(minimum, int) and not isinstance(minimum, bool)
+                             and minimum == 1)
+            l0_floor_allowed = (role == 'scout' or (role not in _ROLE_COMPLEXITY_DEFAULTS
+                                                   and valid_min_one))
+            if l0_floor_allowed:
+                return {'tier': LOOKUP_TIER, 'source': 'explicit', 'scheme': COMPLEXITY_SCHEME,
+                        'role': role, 'floor': LOOKUP_TIER, 'owns_count': clean_owns}
+            if strict_floor:
+                raise ValueError(f"complexity_tier '{explicit}' is below role '{role}' floor '{floor}'")
+            return {'tier': explicit, 'source': 'explicit', 'scheme': COMPLEXITY_SCHEME,
+                    'role': role, 'floor': floor, 'owns_count': clean_owns}
         if _TIER_RANK[explicit] < _TIER_RANK[floor]:
             if strict_floor:
                 raise ValueError(f"complexity_tier '{explicit}' is below role '{role}' floor '{floor}'")
@@ -484,7 +499,7 @@ def _run_scoring(run, scoring_context):
     if owns_count is None and isinstance(run.get('owns'), (list, tuple)):
         owns_count = len(run['owns'])
     persisted_tier = run.get('complexity_tier')
-    if persisted_tier in COMPLEXITY_TIERS:
+    if persisted_tier in ALL_COMPLEXITY_TIERS:
         complexity = persisted_tier
     else:
         complexity = derive_complexity_tier(_mapping(context.get('roles')).get(role),
@@ -580,8 +595,8 @@ def aggregate_efficiency(runs, group_keys, *, outcomes=None, scoring_context=Non
         scores = [_run_scoring(r, scoring_context) for r in rows]
         terminal_scores = [score for score, kind in zip(scores, kinds) if kind != 'running']
         complexity_counts = {tier: sum(score[0] == tier for score in terminal_scores)
-                             for tier in COMPLEXITY_TIERS}
-        complexity_mode = _dominant_count(complexity_counts, COMPLEXITY_TIERS)
+                             for tier in ALL_COMPLEXITY_TIERS}
+        complexity_mode = _dominant_count(complexity_counts, ALL_COMPLEXITY_TIERS)
         allocation_counts = {label: sum(score[1] == label for score in terminal_scores)
                              for label in ALLOCATION_LABELS}
         allocation_fit = _dominant_count(allocation_counts, ALLOCATION_LABELS[:-1]) or 'unknown'
@@ -929,7 +944,7 @@ def run_self_tests():
     rejects('L4 explicit dynamic timeout above admin ceiling rejected',
             dict(explicit_timeout=3601, dynamic_timeout=True, complexity_tier='L4'),
             f'base_timeout (3601) exceeds hard admin maximum ({HARD_ADMIN_MAX_S})')
-    for tier in ('l4', 'L0', 'L5', ' ', 4, False, [], {}):
+    for tier in ('l4', 'L5', ' ', 4, False, [], {}):
         rejects(f'invalid complexity tier {tier!r}', dict(complexity_tier=tier),
                 'complexity_tier must be one of L1, L2, L3, L4')
     rejects('hard mode rejects invalid complexity tier', dict(complexity_tier='L5', hard_timeout=True))
@@ -1224,6 +1239,32 @@ def run_self_tests():
           and resolve_complexity(role='review', explicit='L4', strict_floor=True)['tier'] == 'L4'
           and resolve_complexity(role='advisor', explicit='L3', strict_floor=True)['tier'] == 'L3'
           and resolve_complexity(role='scout', explicit='L1', strict_floor=True)['tier'] == 'L1')
+    check('additive L0 constants and allocation band extend v1 without mutating L1-L4 tables',
+          LOOKUP_TIER == 'L0' and ALL_COMPLEXITY_TIERS == ('L0', 'L1', 'L2', 'L3', 'L4')
+          and COMPLEXITY_TIERS == ('L1', 'L2', 'L3', 'L4')
+          and _ALLOCATION_BANDS['L0'] == (1, 1))
+    check('explicit L0 works for scout (and min_tier=1 custom roles) with L0 floor provenance',
+          resolve_complexity(role='scout', explicit='L0', strict_floor=True) == {
+              'tier': 'L0', 'source': 'explicit', 'scheme': 'v1', 'role': 'scout',
+              'floor': 'L0', 'owns_count': None}
+          and resolve_complexity(role='scout', explicit='L0', strict_floor=False)['floor'] == 'L0'
+          and resolve_complexity(dict(min_tier=1), role='data-ops', explicit='L0', strict_floor=True)['floor'] == 'L0')
+    check('L0 allocation fit flags Tier-1 optimal and Tier-2 overkill/burn_exempt via annotate_runs_scoring',
+          classify_allocation_fit({}, complexity_tier='L0', agent_tier=1) == 'optimal'
+          and classify_allocation_fit({}, complexity_tier='L0', agent_tier=2) == 'overkill'
+          and classify_allocation_fit({}, complexity_tier='L0', agent_tier=2, is_burn=True) == 'burn_exempt'
+          and annotate_runs_scoring([
+              dict(role='scout', complexity_tier='L0', agent_tier=1, exit_class='ok'),
+              dict(role='scout', complexity_tier='L0', agent_tier=2, exit_class='ok'),
+          ]) == [
+              dict(role='scout', complexity_tier='L0', agent_tier=1, exit_class='ok', allocation_fit='optimal', exec_score=90),
+              dict(role='scout', complexity_tier='L0', agent_tier=2, exit_class='ok', allocation_fit='overkill', exec_score=90),
+          ])
+    for _r_l0, _fl_l0 in (('fast-task', 'L1'), ('project-coding', 'L2'), ('review', 'L3'), ('advisor', 'L3')):
+        check(f'strict_floor rejects L0 on {_r_l0} with exact floor error and permits when relaxed',
+              _complexity_value_error(resolve_complexity, role=_r_l0, explicit='L0', strict_floor=True)
+              == f"complexity_tier 'L0' is below role '{_r_l0}' floor '{_fl_l0}'"
+              and resolve_complexity(role=_r_l0, explicit='L0', strict_floor=False)['tier'] == 'L0')
     for _bad_exp in ('L5', 'l1', 'bogus', 1, True, []):
         check(f'invalid explicit complexity {_bad_exp!r} rejected regardless of strict_floor',
               _complexity_value_error(resolve_complexity, role='review', explicit=_bad_exp, strict_floor=False)
@@ -1344,7 +1385,7 @@ def run_self_tests():
     scoring_before = json.dumps(scoring_runs, sort_keys=True)
     scored = aggregate_efficiency(scoring_runs, ('agent_id',), scoring_context={'agent_tiers': {'a': 1}})[0]['scoring']
     check('terminal complexity and allocation exclude live attempts',
-          scored['complexity_counts'] == {'L1': 7, 'L2': 0, 'L3': 0, 'L4': 0}
+          scored['complexity_counts'] == {'L0': 0, 'L1': 7, 'L2': 0, 'L3': 0, 'L4': 0}
           and scored['complexity_mode'] == 'L1'
           and scored['allocation_counts'] == dict(optimal=6, burn_exempt=0, overkill=0,
                                                  underpowered=0, timeout_clipped=1, unknown=0)
@@ -1363,7 +1404,7 @@ def run_self_tests():
           override_score['quality_n'] == 1 and override_score['quality_score'] == 15)
     live_score = aggregate_efficiency([dict(exit_class='running', outcome='clean', outcome_source='user')], ())[0]['scoring']
     check('running-only scores are unknown with zero terminal samples',
-          live_score['complexity_counts'] == dict.fromkeys(COMPLEXITY_TIERS, 0)
+          live_score['complexity_counts'] == dict.fromkeys(ALL_COMPLEXITY_TIERS, 0)
           and live_score['complexity_mode'] is None and live_score['exec_n'] == live_score['quality_n'] == 0
           and live_score['exec_score'] is live_score['quality_score'] is live_score['reliability_score'] is None
           and live_score['allocation_counts'] == dict.fromkeys(ALLOCATION_LABELS, 0)
@@ -1510,6 +1551,22 @@ def run_self_tests():
           aggregate_efficiency([dict(telemetry_only=True, exit_class='killed')], ())[0]['fail_count'] == 0)
     check('external killed still counts in legacy fail_count',
           aggregate_efficiency([dict(adapter='pi', exit_class='killed')], ())[0]['fail_count'] == 1)
+    l0_policy = resolve_timeout_policy(preset='quick', complexity_tier='L0')
+    check('L0 timeout policy preserves the ordinary lightweight timeout',
+          l0_policy['complexity_tier'] == 'L0' and l0_policy['base_timeout_s'] == 90
+          and l0_policy['max_timeout_s'] == 180)
+    from contextlib import redirect_stdout
+    import io
+    l0_output = io.StringIO()
+    with redirect_stdout(l0_output):
+        l0_rc = main(['timeout-policy', '--preset', 'quick', '--complexity-tier', 'L0'])
+    check('timeout-policy CLI accepts L0',
+          l0_rc == 0 and json.loads(l0_output.getvalue()) == l0_policy)
+    l0_counts = aggregate_efficiency([
+        dict(agent_id='lookup', role='scout', complexity_tier='L0', exit_class='ok')], ())[0]['scoring']
+    check('L0-only observed complexity has a nonzero count and L0 mode',
+          l0_counts['complexity_counts'] == {'L0': 1, 'L1': 0, 'L2': 0, 'L3': 0, 'L4': 0}
+          and l0_counts['complexity_mode'] == 'L0')
     for name, ok in tests:
         print(f"[{'PASS' if ok else 'FAIL'}] {name}")
     passed = sum(ok for _, ok in tests)
@@ -1525,7 +1582,7 @@ def main(argv=None):
     policy.add_argument('--preset', default='')
     policy.add_argument('--explicit-timeout', '--timeout', type=int, default=None)
     policy.add_argument('--planner-budget', type=int, default=None)
-    policy.add_argument('--complexity-tier', choices=COMPLEXITY_TIERS, default=None)
+    policy.add_argument('--complexity-tier', choices=ALL_COMPLEXITY_TIERS, default=None)
     policy.add_argument('--max-timeout', type=int, default=None)
     policy.add_argument('--extend-step', type=int, default=None)
     policy.add_argument('--active-window', type=float, default=None)

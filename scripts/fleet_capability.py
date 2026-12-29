@@ -458,7 +458,7 @@ def _owns_count(run: Mapping[str, Any]) -> Optional[int]:
 
 def _run_complexity(run: Mapping[str, Any], scoring_context: Mapping[str, Any]) -> str:
     explicit = run.get('complexity_tier')
-    if isinstance(explicit, str) and explicit in ('L1', 'L2', 'L3', 'L4'):
+    if isinstance(explicit, str) and explicit in _fm.ALL_COMPLEXITY_TIERS:
         return explicit
     role = _fm.normalize_role(run.get('role'))[0]
     role_cfg = _mapping(_mapping(scoring_context.get('roles')).get(role))
@@ -467,13 +467,16 @@ def _run_complexity(run: Mapping[str, Any], scoring_context: Mapping[str, Any]) 
 
 
 def _run_slice_key(run: Mapping[str, Any], scoring_context: Mapping[str, Any]) -> SliceKey:
+    # The calibrated capability model retains its four legacy bands. Lookup
+    # observations use the lowest band, but annotations retain their actual L0.
+    complexity = _run_complexity(run, scoring_context)
     return (
         str(run.get('agent_id') or ''),
         str(run.get('thinking') or '').strip().lower(),
         _fm._dimension(run, 'model').strip().lower(),
         _fm.normalize_role(run.get('role'))[0],
         _fm.normalize_specialty(run.get('specialty')),
-        _run_complexity(run, scoring_context),
+        'L1' if complexity == 'L0' else complexity,
     )
 
 
@@ -1308,7 +1311,7 @@ def annotate_runs_capability(
             result.append(dict(run, capability={
                 'version': CAPABILITY_VERSION, 'run_fact': fact,
                 'slice_assessment': 'insufficient_evidence', 'findings': ['slice_not_in_catalog'],
-                'modifiers': ['unpriced'], 'complexity_tier': key[5],
+                'modifiers': ['unpriced'], 'complexity_tier': _run_complexity(run, ctx),
                 'at_dispatch_tier': run.get('agent_tier'), 'axes': {},
             }))
             continue
@@ -1331,7 +1334,7 @@ def annotate_runs_capability(
             'findings': findings,
             'modifiers': _slice_modifiers(sl, econ),
             'economics': econ,
-            'complexity_tier': key[5],
+            'complexity_tier': _run_complexity(run, ctx),
             'at_dispatch_tier': dispatch_tier,
             'axes': axes_view,
         }))
@@ -1413,7 +1416,14 @@ def run_self_tests() -> List[Tuple[str, bool, str]]:
 
     check('recorded complexity tiers override role-derived capability slices',
           all(_run_complexity({'role': 'scout', 'complexity_tier': tier}, {}) == tier
-              for tier in ('L1', 'L2', 'L3', 'L4')))
+              for tier in ('L0', 'L1', 'L2', 'L3', 'L4')))
+    l0_run = _mk_run('lookup-provenance', role='scout', complexity_tier='L0')
+    l0_catalog = build_capability_catalog([l0_run], scoring_context=_test_context())
+    l0_annotated = annotate_runs_capability([l0_run], l0_catalog)[0]
+    check('L0 capability annotation preserves persisted provenance with the legacy reference mix',
+          l0_annotated['complexity_tier'] == l0_annotated['capability']['complexity_tier'] == 'L0'
+          and REFERENCE_TIER_MIX == {'L1': 0.25, 'L2': 0.25, 'L3': 0.25, 'L4': 0.25}
+          and 'slice_not_in_catalog' not in l0_annotated['capability']['findings'])
     check('invalid recorded complexity falls back to role-derived tier',
           _run_complexity({'role': 'scout', 'complexity_tier': []}, {})
           == _run_complexity({'role': 'scout'}, {}))

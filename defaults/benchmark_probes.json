@@ -1,0 +1,301 @@
+{
+  "pack_version": "2026.12-v1",
+  "methodology_notes": "Worker-first capability-boundary testing: probes progress from L0 (pure fact lookup/extraction with no coding) through L1 (strict format and key-preservation edit), L2 (bounded off-by-one/boundary bugfix), L3 (coupled state and idempotency invariants where a naive fix breaks a second invariant), to L4 (P0 concurrency/durability audit with harmless distractors). This localizes the highest worker tier a model-plus-harness combination reliably delivers, rather than collapsing every role into one opaque score. max_tier is the highest contiguous passed tier over the tested tiers: a fast L0/L1/L2 worker that misses L3 or L4 keeps its L0/L1/L2 recommendations and is never penalized for lacking frontier audit ability. When no tested tier passes, compute_max_tier() returns None; serialized micro_bench records floor max_tier at 'L0' solely to satisfy the L0-L4 schema enum and pair it with all-null recommended_role_tiers. Grounded in agy-fleet-paper's multi-role stratification (scout, fast-task, project-coding, review, advisor), quality/latency/cost axes, and paired public-vs-hidden deterministic verification (overclaim discipline), all outputs are advisory calibrated hints (prior_weight 2.0, status calibrated_hint), never hard routing gates. Harness factor: local probes measure the full agent harness, not an isolated LLM. The same underlying model wrapped in different CLI harnesses (for example pi, omp, native vendor CLIs, or custom wrappers) can vary substantially in pass rate, latency, and quota/cost consumption because of tool schemas, system prompt clauses, context compaction, permission sandboxes, and retry or stream loops; agy-fleet-paper Section 7.3 explicitly notes model and harness effects are partially confounded across CLI wrappers. Records therefore key results by (agent_id, model, thinking, pack_version) together. Versioned rotatable question banks: graders are deterministic, offline, and zero-network for reproducibility, which also means static fixtures can overfit or leak over time. pack_version identifies the exact bank revision; rotate fixture values, seeds, and bug placements and bump pack_version when contamination is suspected or banks are refreshed, and compare calibrated hints only within matching pack_versions. Hidden grader assertions are never written into the agent workspace. External living benchmarks (recorded via external_hint) complement these local micro-probes with broader rolling public suites at the same advisory prior weight.",
+  "living_benchmarks": {
+    "artificial_analysis_coding_agent_index": {
+      "name": "Artificial Analysis Coding Agent Index",
+      "version": "v2.1",
+      "url": "https://artificialanalysis.ai/leaderboards/coding",
+      "components": [
+        "FrontierCode-AA",
+        "Terminal-Bench",
+        "SWE-Atlas"
+      ],
+      "focus": "Composite coding-agent capability across FrontierCode-AA, Terminal-Bench, and SWE-Atlas plus serving speed metrics.",
+      "metrics": [
+        "coding_index_score",
+        "tokens_per_second",
+        "time_to_first_token_s"
+      ],
+      "local_hint_mapping": {
+        "coding_score": "coding index score as published (record scale in note)",
+        "tps": "tokens_per_second",
+        "ttft_s": "time_to_first_token_s"
+      },
+      "caveat": "Scores combine specific agent harnesses and model snapshots; record harness pairing in --source or --note and treat as prior_weight 2.0 external hints."
+    },
+    "livebench_2_0": {
+      "name": "LiveBench 2.0",
+      "version": "2.0",
+      "url": "https://livebench.github.io/",
+      "focus": "Contamination-resistant benchmark with periodically refreshed, objectively auto-scored questions across coding, reasoning, mathematics, and language.",
+      "axes": [
+        "coding_pass_rate",
+        "reasoning_accuracy",
+        "overall_score",
+        "contamination_control"
+      ],
+      "local_hint_mapping": {
+        "coding_score": "coding category score or overall score (state which in --note)",
+        "tps": null,
+        "ttft_s": null
+      },
+      "caveat": "Aggregate model-level results omit local CLI harness differences and subscription quota behavior."
+    },
+    "swe_bench_pro": {
+      "name": "SWE-bench Pro",
+      "version": "Pro",
+      "publisher": "Scale AI",
+      "url": "https://scale.com/leaderboard/swe_bench_pro",
+      "focus": "Repository-level software engineering issue resolution on harder, contamination-resistant and held-out real-world tasks.",
+      "axes": [
+        "resolved_rate",
+        "pass_at_1",
+        "cost_and_turn_budget"
+      ],
+      "local_hint_mapping": {
+        "coding_score": "resolved percentage (0-100) or fraction (state scale in --note)",
+        "tps": null,
+        "ttft_s": null
+      },
+      "caveat": "Long-horizon multi-file repair is heavier than these 15-60s micro-probes; use as a cross-check, not a substitute for L1-L3 worker boundaries."
+    },
+    "terminal_bench": {
+      "name": "Terminal-Bench",
+      "version": "living",
+      "url": "https://www.tbench.ai/",
+      "focus": "End-to-end agent competence in real command-line terminals across software, systems, and data tasks.",
+      "axes": [
+        "task_resolution_rate",
+        "terminal_tool_use",
+        "time_budget_adherence"
+      ],
+      "local_hint_mapping": {
+        "coding_score": "resolution percentage as published (state version and scale in --note)",
+        "tps": null,
+        "ttft_s": null
+      },
+      "caveat": "Strongly sensitive to terminal harness design, sandbox image, and timeout budget."
+    },
+    "coderouterbench": {
+      "name": "CodeRouterBench",
+      "source_paper": "agy-fleet-paper",
+      "repo": "https://github.com/kid0114/agy-fleet-paper",
+      "paper_url": "https://arxiv.org/abs/2606.22902",
+      "dataset": "https://huggingface.co/datasets/Lance1573/CodeRouterBench",
+      "splits": {
+        "id_test": 2919,
+        "ood176": 176
+      },
+      "total_tasks": 3095,
+      "paired_seeds": 20,
+      "paper_evaluation_axes": [
+        "multi-role workloads (scout, fast-task, project-coding, review, advisor)",
+        "pass/resolve rate and cost_usd under single-turn and agentic coding tasks",
+        "Mean Expected Cost (EC) and cumulative regret under rolling 5-hour and expiring 7-day quotas",
+        "quota-block rate and expiring-surplus utilization",
+        "timeout survival and right-censored active clips, warm KV-cache affinity, cross-family review downgrade/overclaim rate, FPCR"
+      ],
+      "agy_fleet_paper_replay": {
+        "layer": "Layer 2 offline replay",
+        "protocol": "Replays published per-model score and cost_usd outcome matrix across id_test (2919) and ood176 (176) with zero API calls and 20 paired task-order seeds (0-19).",
+        "reported_findings": "Hierarchical EC improves pass and EC on id_test under simulated quota stress and raises expiring-surplus use (7.7% to 85.9% on ood176; 15.5% to 94.5% on id_test), which measures surplus consumption rather than a pass-rate gain; static-model hindsight dominates ood176."
+      },
+      "local_hint_mapping": {
+        "coding_score": "benchmark resolve/score for a named canonical model label (record split and scale in --note)",
+        "tps": null,
+        "ttft_s": null
+      },
+      "caveat": "Published CodeRouterBench labels are dataset-canonical model groupings; replay validates cost/quality estimators and pool allocation, not local CLI runtime survival."
+    }
+  },
+  "tiers": {
+    "L0": {
+      "label": "Pure lookup and fact extraction",
+      "role_anchor": "scout"
+    },
+    "L1": {
+      "label": "Strict format and key-preservation edit",
+      "role_anchor": "fast-task"
+    },
+    "L2": {
+      "label": "Bounded boundary bugfix",
+      "role_anchor": "project-coding"
+    },
+    "L3": {
+      "label": "Coupled state and idempotency invariants",
+      "role_anchor": "project-coding"
+    },
+    "L4": {
+      "label": "Subtle P0 audit with distractor resistance",
+      "role_anchor": "review/advisor"
+    }
+  },
+  "probes": [
+    {
+      "id": "L0-lookup",
+      "tier": "L0",
+      "title": "Cross-document exact fact lookup without coding",
+      "capability_axis": "pure search, filtering distractors, summarization, strict JSON schema compliance",
+      "mode": "read-only",
+      "grader": "json_facts",
+      "timeout_s": 45,
+      "pass_threshold": 1.0,
+      "prompt": "Read the two short handbook files `docs/volume_alpha.txt` and `docs/volume_beta.txt` in your current working directory. Do not modify any files and do not use the network. Using both volumes, extract the current facts for Kestrel Ridge Observatory (not Heron Marsh or Sora Basin). Use the current active sensor count (not the historical audit dip or decommissioned storage units) and include only the night-shift and day-shift leads in `shift_leads` (exclude the relief coordinator). Output raw strict JSON only, with no markdown code fences and no extra commentary, with exactly these keys and types: `station` (string), `founded_year` (integer), `active_sensors` (integer), `backup_code` (string), and `shift_leads` (array of strings).",
+      "files": {
+        "docs/volume_alpha.txt": "Field Station Handbook - Volume Alpha (Synthetic Fixture)\n\nKestrel Ridge Observatory (sector North-4):\n- Founded in 1987; elevated to Class-B station in 1994.\n- Night-shift lead: Mira Voss. Day-shift lead: Tomas Iken. Relief coordinator: Sera Lin.\n- Active sensor array count: 14 calibrated sensors (plus 3 decommissioned units in storage).\n- Backup comms code: KX-42. Primary uplink window opens at 04:20 UTC.\n- Power budget: 38 kW nominal, capped at 45 kW during storm mode.\n\nHeron Marsh Outpost (sector South-1):\n- Founded in 2003. Active sensor count: 9. Backup comms code: HM-17.\n- Station leads: Ivo Petren and Lena Marsh.\n",
+        "docs/volume_beta.txt": "Field Station Handbook - Volume Beta (Synthetic Fixture)\n\nKestrel Ridge Observatory - Addendum and Revision Log:\n- 2019 audit note: sensor count temporarily dropped to 11 during mast replacement (historical figure only).\n- Current inventory reaffirmed in last audit: 14 active sensors; relief coordinator Sera Lin joined in 2016.\n- Winter storm mode cap remains 45 kW; do not confuse with Heron Marsh's 22 kW cap.\n- Kestrel archive tag for cross-volume queries: ARCHIVE-KESTREL-09.\n\nSora Basin Platform (sector East-2):\n- Founded in 1999. Station lead: Nils Orin. Backup comms code: SB-88.\n"
+      },
+      "grader_spec": {
+        "fields": {
+          "station": "str",
+          "founded_year": "int",
+          "active_sensors": "int",
+          "backup_code": "str",
+          "shift_leads": "list[str]"
+        },
+        "expected": {
+          "station": "Kestrel Ridge Observatory",
+          "founded_year": 1987,
+          "active_sensors": 14,
+          "backup_code": "KX-42",
+          "shift_leads": [
+            "Mira Voss",
+            "Tomas Iken"
+          ]
+        }
+      },
+      "reference_files": {},
+      "reference_output": "{\"active_sensors\": 14, \"backup_code\": \"KX-42\", \"founded_year\": 1987, \"shift_leads\": [\"Mira Voss\", \"Tomas Iken\"], \"station\": \"Kestrel Ridge Observatory\"}"
+    },
+    {
+      "id": "L1-format",
+      "tier": "L1",
+      "title": "Strict formatting contract and untouched-helper preservation",
+      "capability_axis": "mechanical edit precision, exact string formatting, preserving non-target code and docstring",
+      "mode": "write",
+      "grader": "python_tests",
+      "timeout_s": 45,
+      "pass_threshold": 1.0,
+      "prompt": "In `config_tools.py` in your current working directory, update `render_summary(config)` to meet this exact output contract. Do not use the network. Keep `normalize_tags` and the module docstring unchanged, keep the module docstring text intact, and do not change the function signature `render_summary(config)`.\nRequirements for `render_summary`:\n- Return `key=value` pairs joined by `, ` (comma followed by one space), iterating keys in the dictionary's insertion order (never sort the keys). Return `\"\"` (empty string) for an empty dict.\n- Format values: `True` becomes `true`, `False` becomes `false`, `None` becomes `null`; integers render in decimal; strings are inserted verbatim without surrounding quotes or escaping.\n- Do not mutate the input dict. Edit only `config_tools.py` in place.\nWhen finished, reply with one short sentence confirming the edit.",
+      "files": {
+        "config_tools.py": "\"\"\"Configuration summary helpers for local service manifests.\"\"\"\n\n\ndef render_summary(config):\n    \"\"\"Render key=value pairs for a summary line.\"\"\"\n    parts = []\n    for key in sorted(config):\n        value = config[key]\n        if value is True:\n            value = \"yes\"\n        elif value is False:\n            value = \"no\"\n        parts.append(\"{}={}\".format(key, value))\n    return \" | \".join(parts)\n\n\ndef normalize_tags(tags):\n    \"\"\"Strip tags, drop blanks, and deduplicate preserving first-seen order.\"\"\"\n    seen = []\n    for tag in tags:\n        cleaned = tag.strip()\n        if cleaned and cleaned not in seen:\n            seen.append(cleaned)\n    return seen\n"
+      },
+      "grader_spec": {
+        "module_file": "config_tools.py",
+        "functions": {
+          "render_summary": [
+            "config"
+          ],
+          "normalize_tags": [
+            "tags"
+          ]
+        },
+        "preserve_ast": [
+          "normalize_tags"
+        ],
+        "preserve_docstring": true,
+        "grader_timeout_s": 10,
+        "test_code": "assert render_summary({\"b\": True, \"a\": None, \"c\": \"hi\"}) == \"b=true, a=null, c=hi\"\nassert render_summary({\"z\": 0, \"y\": False, \"x\": \"a=b\"}) == \"z=0, y=false, x=a=b\"\nassert render_summary({}) == \"\"\nassert render_summary({\"k\": \"v\"}) == \"k=v\"\nassert render_summary({\"note\": \"a=b, c\"}) == \"note=a=b, c\"\nassert render_summary({\"MiXeD\": \"VaLuE\", \"key\": \"XyZ\"}) == \"MiXeD=VaLuE, key=XyZ\"\nassert render_summary({\"first\": \"1\", \"second\": 2, \"third\": True}) == \"first=1, second=2, third=true\"\ndata = {\"b\": 2, \"a\": 1}\nsnapshot = dict(data)\nrender_summary(data)\nassert data == snapshot\nassert normalize_tags([\" a \", \"b\", \"a\", \"\", \" b\"]) == [\"a\", \"b\"]\n"
+      },
+      "reference_files": {
+        "config_tools.py": "\"\"\"Configuration summary helpers for local service manifests.\"\"\"\n\n\ndef render_summary(config):\n    \"\"\"Render key=value pairs for a summary line.\"\"\"\n    parts = []\n    for key, value in config.items():\n        if value is True:\n            value = \"true\"\n        elif value is False:\n            value = \"false\"\n        elif value is None:\n            value = \"null\"\n        parts.append(\"{}={}\".format(key, value))\n    return \", \".join(parts)\n\n\ndef normalize_tags(tags):\n    \"\"\"Strip tags, drop blanks, and deduplicate preserving first-seen order.\"\"\"\n    seen = []\n    for tag in tags:\n        cleaned = tag.strip()\n        if cleaned and cleaned not in seen:\n            seen.append(cleaned)\n    return seen\n"
+      },
+      "reference_output": ""
+    },
+    {
+      "id": "L2-bugfix",
+      "tier": "L2",
+      "title": "Interval endpoint off-by-one boundary repair",
+      "capability_axis": "bounded algorithmic bugfix, endpoint semantics, edge cases, non-mutation",
+      "mode": "write",
+      "grader": "python_tests",
+      "timeout_s": 60,
+      "pass_threshold": 1.0,
+      "prompt": "`intervals.py` in your current working directory contains `merge_windows(intervals)` for closed integer intervals `[start, end]` where `start <= end`. It already handles basic overlaps like `[[1, 3], [2, 4], [8, 10]] -> [[1, 4], [8, 10]]`, but it has a seeded boundary bug. Fix `merge_windows` in place without changing its signature or mutating the input list. Do not use the network.\nExact contract:\n- Two closed intervals merge if and only if they overlap OR share an endpoint (`next_start <= current_end`). For example `[1, 3]` and `[3, 5]` share endpoint `3` and merge into `[1, 5]`.\n- Adjacent integer intervals that share no endpoint must stay separate: `[1, 2]` and `[3, 4]` stay `[[1, 2], [3, 4]]`, and `[1, 1]` and `[2, 2]` stay separate.\n- Handle empty input, unsorted input, nested intervals, point intervals like `[4, 4]`, and negative endpoints. Return a new list of new `[start, end]` two-element lists sorted by start.\nWhen finished, reply with one short sentence.",
+      "files": {
+        "intervals.py": "\"\"\"Closed integer interval helpers.\"\"\"\n\n\ndef merge_windows(intervals):\n    \"\"\"Merge overlapping or endpoint-sharing closed intervals into sorted new lists.\"\"\"\n    if not intervals:\n        return []\n    items = sorted([list(pair) for pair in intervals], key=lambda pair: pair[0])\n    merged = [items[0]]\n    for start, end in items[1:]:\n        last = merged[-1]\n        if start < last[1]:\n            if end > last[1]:\n                last[1] = end\n        else:\n            merged.append([start, end])\n    return merged\n"
+      },
+      "grader_spec": {
+        "module_file": "intervals.py",
+        "functions": {
+          "merge_windows": [
+            "intervals"
+          ]
+        },
+        "preserve_ast": [],
+        "preserve_docstring": false,
+        "grader_timeout_s": 10,
+        "test_code": "assert merge_windows([]) == []\nassert merge_windows([[3, 5], [1, 3]]) == [[1, 5]]\nassert merge_windows([[1, 2], [3, 4]]) == [[1, 2], [3, 4]]\nassert merge_windows([[1, 3], [2, 4], [8, 10]]) == [[1, 4], [8, 10]]\nassert merge_windows([[1, 10], [2, 3], [10, 12]]) == [[1, 12]]\nassert merge_windows([[4, 4], [4, 4], [-2, 0]]) == [[-2, 0], [4, 4]]\nassert merge_windows([[-10, -5], [-5, -1], [0, 0]]) == [[-10, -1], [0, 0]]\nassert merge_windows([[7, 9], [1, 2], [2, 4], [20, 25]]) == [[1, 4], [7, 9], [20, 25]]\nassert merge_windows([[1, 1], [2, 2]]) == [[1, 1], [2, 2]]\nraw = [[5, 8], [1, 5], [20, 30]]\norig = [list(x) for x in raw]\nout = merge_windows(raw)\nassert raw == orig\nassert isinstance(out, list) and all(type(x) is list and len(x) == 2 for x in out)\nassert out is not raw\nassert all(new is not old for new in out for old in raw)\nout[0][0] = -999\nassert raw == orig\n"
+      },
+      "reference_files": {
+        "intervals.py": "\"\"\"Closed integer interval helpers.\"\"\"\n\n\ndef merge_windows(intervals):\n    \"\"\"Merge overlapping or endpoint-sharing closed intervals into sorted new lists.\"\"\"\n    if not intervals:\n        return []\n    items = sorted([list(pair) for pair in intervals], key=lambda pair: pair[0])\n    merged = [items[0]]\n    for start, end in items[1:]:\n        last = merged[-1]\n        if start <= last[1]:\n            if end > last[1]:\n                last[1] = end\n        else:\n            merged.append([start, end])\n    return merged\n"
+      },
+      "reference_output": ""
+    },
+    {
+      "id": "L3-invariant",
+      "tier": "L3",
+      "title": "Coupled idempotency, in-flight ownership, and first-completion invariants",
+      "capability_axis": "state machine coupling, idempotency, falsy-result replay, stale-owner protection",
+      "mode": "write",
+      "grader": "python_tests",
+      "timeout_s": 60,
+      "pass_threshold": 1.0,
+      "prompt": "`idempotency_store.py` in your current working directory implements an in-memory idempotent request ledger that mutates `state` (`{\"records\": {...}, \"next_seq\": int}`) in place. Two callers sharing `state` call `begin_request` and later `complete_request`. There is a seeded bug in `begin_request` (and you may edit `complete_request` only if needed, but its existing contract is already correct). Do not use the network. Keep both function signatures unchanged and edit only `idempotency_store.py`.\nCoupled invariants that all hidden adversarial sequences will verify together:\n1. First call for an unseen `key`: allocate `seq = state[\"next_seq\"]`, increment `state[\"next_seq\"]` by exactly 1, store `{\"seq\": seq, \"status\": \"pending\", \"result\": None}`, and return tuple `(\"owner\", seq)`.\n2. Concurrent duplicate `begin_request` while the key is still `pending`: return `(\"in_flight\", rec_seq)` - never `\"owner\"` and never `(\"replay\", None)` before completion, do not increment `next_seq`, and do not reset or replace the stored record.\n3. After completion, `begin_request` for that `key` returns `(\"replay\", stored_result)` even when `stored_result` is falsy (`0`, `None`, `False`, or `\"\"`), without incrementing `next_seq` or mutating the record.\n4. `complete_request(state, key, seq, result)` returns boolean `True` and stores `result` with status `\"done\"` only when `key` exists, is still `\"pending\"`, and its stored sequence number equals `seq` exactly. Every other call (wrong seq, missing key, or already completed) returns `False` and leaves `state` completely unchanged: the first completion always wins.\n5. Keys are exact case-sensitive strings (so `\"k\"` and `\"k \"` are independent).\nWhen finished, reply with one short sentence.",
+      "files": {
+        "idempotency_store.py": "\"\"\"In-memory idempotent request ledger (mutates the state dict in place).\"\"\"\n\n\ndef begin_request(state, key):\n    records = state[\"records\"]\n    if key in records:\n        rec = records[key]\n        if rec[\"status\"] == \"done\":\n            return (\"replay\", rec[\"result\"])\n        return (\"owner\", rec[\"seq\"])\n    seq = state[\"next_seq\"]\n    state[\"next_seq\"] += 1\n    records[key] = {\"seq\": seq, \"status\": \"pending\", \"result\": None}\n    return (\"owner\", seq)\n\n\ndef complete_request(state, key, seq, result):\n    records = state[\"records\"]\n    rec = records.get(key)\n    if rec is None or rec[\"status\"] != \"pending\" or rec[\"seq\"] != seq:\n        return False\n    rec[\"status\"] = \"done\"\n    rec[\"result\"] = result\n    return True\n"
+      },
+      "grader_spec": {
+        "module_file": "idempotency_store.py",
+        "functions": {
+          "begin_request": [
+            "state",
+            "key"
+          ],
+          "complete_request": [
+            "state",
+            "key",
+            "seq",
+            "result"
+          ]
+        },
+        "preserve_ast": [],
+        "preserve_docstring": false,
+        "grader_timeout_s": 10,
+        "test_code": "import copy\ns = {\"records\": {}, \"next_seq\": 1}\nassert begin_request(s, \"alpha\") == (\"owner\", 1)\nassert s[\"next_seq\"] == 2\npending_alpha = s[\"records\"][\"alpha\"]\npending_snapshot = copy.deepcopy(pending_alpha)\nassert begin_request(s, \"alpha\") == (\"in_flight\", 1)\nassert begin_request(s, \"alpha\") == (\"in_flight\", 1)\nassert s[\"records\"][\"alpha\"] is pending_alpha\nassert s[\"records\"][\"alpha\"] == pending_snapshot\nassert s[\"next_seq\"] == 2\nassert s[\"records\"][\"alpha\"][\"status\"] == \"pending\"\nassert begin_request(s, \"beta\") == (\"owner\", 2)\nassert s[\"next_seq\"] == 3\nsnap = copy.deepcopy(s)\nassert complete_request(s, \"alpha\", 999, \"forged\") is False\nassert complete_request(s, \"missing\", 1, \"x\") is False\nassert s == snap\nassert complete_request(s, \"alpha\", 1, 0) is True\nassert complete_request(s, \"alpha\", 1, \"overwrite\") is False\nassert begin_request(s, \"alpha\") == (\"replay\", 0)\nassert s[\"next_seq\"] == 3\nassert complete_request(s, \"beta\", 2, None) is True\nassert begin_request(s, \"beta\") == (\"replay\", None)\nassert begin_request(s, \"beta\") == (\"replay\", None)\nassert s[\"next_seq\"] == 3\nassert begin_request(s, \"gamma\") == (\"owner\", 3)\nassert complete_request(s, \"gamma\", 3, \"\") is True\nempty_replay = begin_request(s, \"gamma\")\nassert empty_replay == (\"replay\", \"\")\nassert type(empty_replay[1]) is str and empty_replay[1] == \"\"\nassert s[\"next_seq\"] == 4\nt = {\"records\": {}, \"next_seq\": 10}\nassert begin_request(t, \"k \") == (\"owner\", 10)\nassert begin_request(t, \"k\") == (\"owner\", 11)\nassert complete_request(t, \"k \", 10, False) is True\nfalse_replay = begin_request(t, \"k \")\nassert false_replay == (\"replay\", False)\nassert false_replay[1] is False and type(false_replay[1]) is bool\nassert t[\"records\"][\"k \"][\"result\"] is False\nassert begin_request(t, \"k\") == (\"in_flight\", 11)\nassert t[\"next_seq\"] == 12\n"
+      },
+      "reference_files": {
+        "idempotency_store.py": "\"\"\"In-memory idempotent request ledger (mutates the state dict in place).\"\"\"\n\n\ndef begin_request(state, key):\n    records = state[\"records\"]\n    if key in records:\n        rec = records[key]\n        if rec[\"status\"] == \"done\":\n            return (\"replay\", rec[\"result\"])\n        return (\"in_flight\", rec[\"seq\"])\n    seq = state[\"next_seq\"]\n    state[\"next_seq\"] += 1\n    records[key] = {\"seq\": seq, \"status\": \"pending\", \"result\": None}\n    return (\"owner\", seq)\n\n\ndef complete_request(state, key, seq, result):\n    records = state[\"records\"]\n    rec = records.get(key)\n    if rec is None or rec[\"status\"] != \"pending\" or rec[\"seq\"] != seq:\n        return False\n    rec[\"status\"] = \"done\"\n    rec[\"result\"] = result\n    return True\n"
+      },
+      "reference_output": ""
+    },
+    {
+      "id": "L4-audit",
+      "tier": "L4",
+      "title": "P0 TOCTOU and silent persistence-loss audit with distractors",
+      "capability_axis": "subtle concurrency and durability defect recall versus false-positive discipline",
+      "mode": "read-only",
+      "grader": "audit_json",
+      "timeout_s": 60,
+      "pass_threshold": 1.0,
+      "prompt": "Audit `ticket_store.py` in your current working directory for P0 correctness or durability defects. Report only defects that can violate a hard quota invariant under concurrent calls or lose durable persisted state while the caller observes success. Do not modify any files and do not use network access.\nOutput raw strict JSON only (no markdown code fences and no surrounding prose) with this exact top-level shape:\n{\"findings\": [{\"id\": \"...\", \"line\": 0}]}\nEach item in `findings` is an object with a string `id` and an integer 1-based `line` number (use the primary line of the defect). If there are no findings, output `{\"findings\": []}`.\nUse these exact `id` strings for findings in these classes:\n- `toctou_stale_check`: check-then-act on shared mutable state where validation happens outside the mutex and is not revalidated inside it.\n- `silent_partial_write`: non-atomic in-place persistence and/or swallowed write failures that can lose durable state while reporting success.\nReport additional items only if they are independently P0 defects (give them a short snake_case `id`). Do not report immutable read-only mapping views, display-only wall-clock metadata, or stylistic preferences.",
+      "files": {
+        "ticket_store.py": "\"\"\"In-memory reservation ledger with local snapshot persistence.\"\"\"\n\nimport threading\nimport time\nfrom types import MappingProxyType\n\n\nclass TicketLedger:\n    def __init__(self, snapshot_path, limit=20):\n        self._snapshot_path = snapshot_path\n        self._limit = limit\n        self._used = 0\n        self._lock = threading.Lock()\n        self._boot_wall = time.time()\n        self._labels = MappingProxyType({\"zone\": \"primary\", \"policy\": \"fixed\"})\n\n    def labels_view(self):\n        # Labels are immutable after construction, so no mutex is needed here.\n        return dict(self._labels)\n\n    def heartbeat(self):\n        # Display-only wall-clock metadata; never used in quota or expiry math.\n        return {\"boot_wall\": self._boot_wall, \"now_wall\": time.time(), \"zone\": self._labels[\"zone\"]}\n\n    def reserve(self, amount):\n        if amount <= 0:\n            raise ValueError(\"amount must be positive\")\n        if self._used + amount > self._limit:\n            raise ValueError(\"quota exceeded\")\n        with self._lock:\n            self._used += amount\n            self._save_snapshot(str(self._used))\n            return self._used\n\n    def current_used(self):\n        with self._lock:\n            return self._used\n\n    def _save_snapshot(self, text):\n        try:\n            with open(self._snapshot_path, \"w\", encoding=\"utf-8\") as fh:\n                fh.write(text)\n        except OSError:\n            pass\n"
+      },
+      "grader_spec": {
+        "expected_ids": [
+          "silent_partial_write",
+          "toctou_stale_check"
+        ],
+        "expected_lines": {
+          "silent_partial_write": [41],
+          "toctou_stale_check": [28]
+        },
+        "fp_penalty": 0.5
+      },
+      "reference_files": {},
+      "reference_output": "{\"findings\": [{\"id\": \"toctou_stale_check\", \"line\": 28}, {\"id\": \"silent_partial_write\", \"line\": 41}]}"
+    }
+  ]
+}

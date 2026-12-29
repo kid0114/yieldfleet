@@ -17,6 +17,7 @@
 #   yf gate <on|off|ask|auto|deny> | fleet <subcommand...>
 #   aw list [--json]
 #   aw discover [--json] [--all]
+#   aw benchmark [list|status|run|record-hint ...]   Opt-in local capability micro-benchmarks (alias: bench)
 #   aw budget [--refresh|--markdown|--json|pick|set|wake ...]
 #   aw propose [--list|--approve kind:id|--dismiss kind:id|--kind role|specialty --id slug --label label] [--json]
 #   aw inspect <executor_run_id> [--json]
@@ -68,6 +69,9 @@ case "$1" in
     ;;
   discover)
     exec "$PYTHON_BIN" "$FLEET_ROOT/scripts/agent-discover.py" "${@:2}"
+    ;;
+  benchmark|bench)
+    exec "$PYTHON_BIN" "$FLEET_ROOT/scripts/agent-benchmark.py" "${@:2}"
     ;;
   plan)
     exec "$PYTHON_BIN" "$FLEET_ROOT/scripts/agent-routing.py" plan "${@:2}"

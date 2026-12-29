@@ -101,9 +101,9 @@ DEFAULT_FX_RATES = {
     'GBP': 0.773, 'JPY': 161.3, 'SGD': 1.296, 'TWD': 33.07,
 }
 POLICY_VERSION = '1.0.0'
-QUALITY_DELTA = {'L1': None, 'L2': 0.08, 'L3': 0.08, 'L4': 0.05}
-BURN_MIN = {'L1': 0.58, 'L2': 0.68, 'L3': 0.75, 'L4': 0.80}
-BAD_OUTCOME_MULTIPLIER = {'L1': 1.00, 'L2': 1.00, 'L3': 1.50, 'L4': 2.00}
+QUALITY_DELTA = {'L0': None, 'L1': None, 'L2': 0.08, 'L3': 0.08, 'L4': 0.05}
+BURN_MIN = {'L0': 0.50, 'L1': 0.58, 'L2': 0.68, 'L3': 0.75, 'L4': 0.80}
+BAD_OUTCOME_MULTIPLIER = {'L0': 0.50, 'L1': 1.00, 'L2': 1.00, 'L3': 1.50, 'L4': 2.00}
 EFFORT_ORDER = ('', 'none', 'off', 'minimal', 'low', 'med', 'medium', 'high', 'xhigh', 'max')
 
 
@@ -1625,7 +1625,7 @@ def _duration_calibration(rows, role, cfg, agents, profiles, reg_mod, registry):
 
 def _run_complexity(row, roles_cfg):
     explicit = row.get('complexity_tier')
-    if explicit in fleet_metrics.COMPLEXITY_TIERS:
+    if explicit in fleet_metrics.ALL_COMPLEXITY_TIERS:
         return explicit
     role = normalize_role(row.get('role'))[0]
     owns_count = row.get('owns_count')
@@ -1633,6 +1633,86 @@ def _run_complexity(row, roles_cfg):
         owns_count = len(row['owns'])
     return fleet_metrics.derive_complexity_tier(
         roles_cfg.get(role), role=role, specialty=row.get('specialty', ''), owns_count=owns_count)
+
+
+def _load_benchmark_pack_version():
+    """Missing/unreadable optional packs must not prevent ordinary routing."""
+    try:
+        with open(os.path.join(SCRIPT_DIR, '..', 'defaults', 'benchmark_probes.json'),
+                  encoding='utf-8') as stream:
+            pack = json.load(stream)
+        version = pack.get('pack_version') if isinstance(pack, dict) else None
+        return version if isinstance(version, str) and version else None
+    except (OSError, ValueError):
+        return None
+
+
+def _bench_model(value):
+    return value.strip().lower() if isinstance(value, str) else ''
+
+
+def _bench_thinking(value):
+    effort = value.strip().lower() if isinstance(value, str) else ''
+    # Unknown/default is generic, never an explicit no-thinking arm.
+    return None if effort in ('', 'default') else ('none' if effort == 'off' else effort)
+
+
+def _micro_bench_hint(hints, aid, model, thinking):
+    prefix = (aid, _bench_model(model))
+    return hints.get((*prefix, _bench_thinking(thinking))) or hints.get((*prefix, None))
+
+
+def _load_micro_bench_hints(budget_mod, pack_version=None):
+    """One lock-safe read; newest compatible record per model and exact/generic arm.
+
+    Match known pack versions exactly. A corrupt line cannot erase good records.
+    Use the writer's advisory lock; contention or unsafe paths fail open to no hint.
+    """
+    try:
+        budget_dir_fn = getattr(budget_mod, '_budget_dir', None)
+        if not callable(budget_dir_fn):
+            return {}
+        budget_dir = budget_dir_fn()
+        if not isinstance(budget_dir, str) or not budget_dir:
+            return {}
+        path = os.path.join(budget_dir, 'benchmarks.jsonl')
+        if os.path.islink(path) or not os.path.isfile(path):
+            return {}
+        lock_path = os.path.join(budget_dir, '.benchmarks.lock')
+        if os.path.islink(lock_path):
+            return {}
+        lock_fd = fleet_compat.open_regular_nofollow(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            try:
+                fd = fleet_compat.open_regular_nofollow(path)
+                with os.fdopen(fd, encoding='utf-8', errors='replace') as stream:
+                    raw_lines = stream.readlines()
+            finally:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+        hints, orders = {}, {}
+        for idx, line in enumerate(raw_lines):
+            try:
+                rec = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(rec, dict) or rec.get('ev') != 'micro_bench':
+                continue
+            if pack_version is not None and rec.get('pack_version') != pack_version:
+                continue
+            aid = rec.get('agent_id')
+            if not isinstance(aid, str) or not aid:
+                continue
+            key = (aid, _bench_model(rec.get('model')), _bench_thinking(rec.get('thinking')))
+            ts = rec.get('ts')
+            order = (float(ts) if _finite_number(ts) else 0.0, idx)
+            if key not in orders or order >= orders[key]:
+                hints[key], orders[key] = rec, order
+        return hints
+    except (OSError, ValueError):
+        return {}
 
 
 def _exact_arm_index(grouped, registry, roles_cfg):
@@ -2896,7 +2976,10 @@ def prepare_routing_inputs(budget_mod, reg_mod, *, policy=None, conv_id=None, no
     _seed_pacing_helper(budget_mod)
     snap = view.get_snapshot(refresh=False, now=cur)
     ev = view.evaluate_budget(snap, now=cur, **({'conv_id': conv_id} if conv_id is not None else {}))
+    pack_version = _load_benchmark_pack_version()
     return dict(now=cur, reg_data=registry, policy=policy, snapshot=snap, budget_ev=ev,
+                pack_version=pack_version,
+                micro_bench_hints=_load_micro_bench_hints(budget_mod, pack_version),
                 runs=budget_mod.load_runs(limit=None, days=None, now=cur),
                 outcomes=budget_mod.load_outcomes(), prices=budget_mod.load_prices(),
                 live_fx=live_fx, observed_30d_api_usd=observed_30d_api_usd,
@@ -2912,9 +2995,9 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
     policy, conv_id, FX and observed spend; validate_json=False skips the output check for
     callers that validate their own final payload.
     """
-    if complexity_tier not in ('', 'all', *fleet_metrics.COMPLEXITY_TIERS):
+    if complexity_tier not in ('', 'all', *fleet_metrics.ALL_COMPLEXITY_TIERS):
         raise ValueError('Invalid complexity_tier')
-    tier_filter = complexity_tier if complexity_tier in fleet_metrics.COMPLEXITY_TIERS else ''
+    tier_filter = complexity_tier if complexity_tier in fleet_metrics.ALL_COMPLEXITY_TIERS else ''
     if now is None:
         now = time.time() if _prepared is None else _prepared['now']
     cur = now
@@ -2961,7 +3044,8 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
     # A rolling 30-day window; role aliases map only to their own action role.
     # Unknown/empty roles remain separate, as does unknown thinking effort.
     runs = [row for row in runs if _number(row.get('ts')) and cur - 30 * 86400 <= row['ts'] <= cur]
-    runs = [row for row in runs if not fleet_metrics.is_observation_only(row)]
+    runs = [row for row in runs if not fleet_metrics.is_observation_only(row)
+            and row.get('run_kind') != 'micro_bench' and row.get('synthetic') is not True]
     if tier_filter:
         runs = [row for row in runs if _run_complexity(row, roles_cfg) == tier_filter]
     grouped, seen_runs = {}, set()
@@ -3238,6 +3322,7 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
             role, cfg, agents, resolved_profiles, reg_mod, registry)
         for role, cfg in roles_cfg.items()
     }
+    micro_bench_hints = prepared.get('micro_bench_hints') or {}
 
     def build_candidates(role, override, min_tier=None, floor_blocked=False):
         # Build from this evaluation's immutable registry/budget/ledger snapshot.
@@ -3283,6 +3368,7 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
                              authority_match=bool(selected_specialty and selected_specialty in agent_authorities),
                              authority_source='static' if selected_specialty and selected_specialty in agent_authorities else None,
                              baseline_source=profile.get('_profile_source'),
+                             micro_bench_score=None,
                              **overlay)
             structural_reasons = ['complexity_floor'] if floor_blocked else []
             if aid in denied_set:
@@ -3329,6 +3415,27 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
                                  exact_local_rows=exact_local, price_donor_rows=price_donors,
                                  price_donor_source=price_source, sibling_quality_rows=sibling_quality_rows,
                                  **calibration)
+            bench_score = None
+            if micro_bench_hints and evidence.get('local_rated_count') == 0:
+                hint_rec = _micro_bench_hint(micro_bench_hints, aid, agent.get('model'), thinking)
+                scores_map = hint_rec.get('scores_by_tier') if isinstance(hint_rec, dict) else None
+                raw_score = scores_map.get(execution_tier) if isinstance(scores_map, dict) else None
+                if _finite_number(raw_score) and 0.0 <= float(raw_score) <= 1.0:
+                    bench_score = float(raw_score)
+                    raw_pw = hint_rec.get('prior_weight', 2.0)
+                    hint_pw = float(raw_pw) if _finite_number(raw_pw) else 2.0
+                    k_bench = max(0.5, min(3.0, hint_pw))
+                    prior_p_nudged = ((PRIOR_WEIGHT * prior_p + k_bench * bench_score)
+                                      / (PRIOR_WEIGHT + k_bench))
+                    evidence = _evidence(
+                        rows, outcomes, tier, _role_effort_prior(profile, role, thinking, inherit),
+                        profile['prior_api_eq_usd'] * qw_scale, prior_clean=prior_p_nudged,
+                        timeout_model=defaults['timeout_model'], now=cur,
+                        donor_rows=donor_rows, donor_source=donor_source, target_effort=thinking,
+                        duration_donor_rows=duration_donors, duration_donor_source=duration_source,
+                        exact_local_rows=exact_local, price_donor_rows=price_donors,
+                        price_donor_source=price_source, sibling_quality_rows=sibling_quality_rows,
+                        **calibration)
             pool_econ = pool_econ_map[pool]
             billing = agent.get('billing_mode') or pool_econ['billing_mode']
             if isinstance(billing, dict):
@@ -3353,7 +3460,9 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
                              recovery_probe=bool(evidence.get('health_state') == 'half_open'
                                                  and evidence.get('recovery_probe_eligible')),
                              recovery_probe_active=bool(evidence.get('health_state') == 'half_open'
-                                                        and not evidence.get('recovery_probe_eligible')))
+                                                        and not evidence.get('recovery_probe_eligible')),
+                             micro_bench_score=bench_score,
+                             evidence_group=_evidence_group(evidence.get('local_rated_count', 0)))
             candidate['estimated_window_usage'] = estimate_window_usage(candidate)
             # Earned specialty authority: a model with no static authority but a strong,
             # healthy track record on this role must not be frozen out of --specialty routing.
@@ -3395,7 +3504,14 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
         # the slice's allocation band (L3 -> Tier 3+, L4 -> Tier 4 only) and marks a
         # role inapplicable when the slice sits below the role's own complexity floor.
         role_floor = fleet_metrics.resolve_complexity(cfg, role=role)['floor']
-        if tier_filter:
+        if tier_filter == fleet_metrics.LOOKUP_TIER:
+            min_tier_val = cfg.get('min_tier')
+            valid_min_one = (isinstance(min_tier_val, int) and not isinstance(min_tier_val, bool)
+                             and min_tier_val == 1)
+            tier_applicable = (role == 'scout' or (role not in fleet_metrics._ROLE_COMPLEXITY_DEFAULTS
+                                                  and valid_min_one))
+            effective_min_tier = max(cfg['min_tier'], fleet_metrics._ALLOCATION_BANDS['L0'][0])
+        elif tier_filter:
             tier_applicable = fleet_metrics._TIER_RANK[tier_filter] >= fleet_metrics._TIER_RANK[role_floor]
             effective_min_tier = max(cfg['min_tier'], fleet_metrics._ALLOCATION_BANDS[tier_filter][0])
         else:
@@ -3939,9 +4055,9 @@ def pick_quota_fallback(budget_mod, reg_mod, *, failed_agent="", failed_pool="",
     including a configured cooldown_fallback; no qualifying pair means handoff.
     """
     tier_arg = complexity_tier or ''
-    if tier_arg not in ('', 'all', *fleet_metrics.COMPLEXITY_TIERS):
+    if tier_arg not in ('', 'all', *fleet_metrics.ALL_COMPLEXITY_TIERS):
         return {"ok": False, "reason": "routing evaluation failed: Invalid complexity_tier", "focus_relaxed": False}
-    tier_arg = tier_arg if tier_arg in fleet_metrics.COMPLEXITY_TIERS else ''
+    tier_arg = tier_arg if tier_arg in fleet_metrics.ALL_COMPLEXITY_TIERS else ''
     cur = time.time() if now is None else now
     mode_n = str(mode or "read-only").strip().lower()
     if mode_n not in ("read-only", "write"):
@@ -10252,6 +10368,271 @@ def run_self_tests():
             check('ladder: per-tier JSON validation is skipped while the final payload is still checked',
                   skipped == 0 and validated == 1 and ladder_checks == (0, 1))
 
+        # Additive L0 Lookup tier and weak micro_bench prior hints (strictly isolated temp dirs).
+        l0_budget_dir = os.path.join(td, 'l0_micro_bench_budget')
+        os.makedirs(l0_budget_dir, exist_ok=True)
+        l0_bench_path = os.path.join(l0_budget_dir, 'benchmarks.jsonl')
+        l0_rows = []
+        l0_snap = copy.deepcopy(snap)
+        l0_prices = copy.deepcopy(prices)
+
+        def _l0_budget():
+            return SimpleNamespace(
+                get_snapshot=lambda **kw: copy.deepcopy(l0_snap),
+                evaluate_budget=lambda s, **kw: dict(pools=s['pools'], gate_pool=None, stale=False),
+                load_runs=lambda **kw: copy.deepcopy(l0_rows),
+                load_outcomes=lambda: {},
+                load_prices=lambda: copy.deepcopy(l0_prices),
+                _budget_dir=lambda: l0_budget_dir)
+
+        def _l0_cand(result, pair):
+            view = result['roles']['scout']
+            return next(c for c in list(view['candidates']) + list(view['gated_out'])
+                        if c['pair_id'] == pair)
+
+        def _l0_scout_eval(bmod):
+            return evaluate_routing(bmod, reg, complexity_tier='L0', only_roles=['scout'],
+                                    policy=copy.deepcopy(base), now=now)
+
+        def _write_bench(records):
+            with open(l0_bench_path, 'w', encoding='utf-8') as _bf:
+                for _r in records:
+                    _bf.write((_r if isinstance(_r, str) else json.dumps(_r)) + '\n')
+
+        def _bench_rec(aid='haiku', thinking='high', score=0.96, tier='L0', ts=None, pw=2.0):
+            return {'ev': 'micro_bench', 'agent_id': aid, 'model': registry['agents'][aid]['model'], 'thinking': thinking,
+                    'pack_version': _load_benchmark_pack_version(), 'ts': now - 10 if ts is None else ts, 'max_tier': 'L1',
+                    'recommended_role_tiers': {'scout': 'L0'},
+                    'scores_by_tier': {tier: score} if tier is not None else {},
+                    'latency_s': {'L0': 2.0}, 'passed': 10, 'total': 10,
+                    'prior_weight': pw, 'status': 'calibrated_hint'}
+
+        check('L0 policy tables and defaults/routing.json decision_policy expose L0 without altering L1-L4',
+              QUALITY_DELTA.get('L0') is None and BURN_MIN.get('L0') == 0.50
+              and BAD_OUTCOME_MULTIPLIER.get('L0') == 0.50
+              and QUALITY_DELTA['L1'] is None and BURN_MIN['L1'] == 0.58 and BAD_OUTCOME_MULTIPLIER['L4'] == 2.0
+              and fleet_metrics.COMPLEXITY_TIERS == ('L1', 'L2', 'L3', 'L4')
+              and fleet_metrics.ALL_COMPLEXITY_TIERS == ('L0', 'L1', 'L2', 'L3', 'L4')
+              and _defaults()['decision_policy']['quality_delta']['L0'] is None
+              and _defaults()['decision_policy']['burn_min']['L0'] == 0.50
+              and _defaults()['decision_policy']['bad_outcome_multiplier']['L0'] == 0.50)
+
+        l0_b = _l0_budget()
+        l0_plan = plan_for_role(l0_b, reg, 'scout', complexity_tier='L0', now=now)
+        check('L0 scout plan succeeds and prefers lightweight Tier-1 model cleanly',
+              l0_plan['ok'] is True and l0_plan['status'] == 'ready'
+              and l0_plan['complexity_tier'] == 'L0'
+              and l0_plan['winner']['tier'] == 1
+              and l0_plan['winner']['micro_bench_score'] is None
+              and '--complexity-tier L0' in (l0_plan['suggested_cmd'] or ''))
+
+        def _plan_floor_err(role_name):
+            try:
+                plan_for_role(l0_b, reg, role_name, complexity_tier='L0', now=now)
+            except ValueError as _exc:
+                return str(_exc)
+            return None
+
+        check('L0 explicit plan/eval rejects non-scout canonical roles under floor',
+              _plan_floor_err('project-coding') == "complexity_tier 'L0' is below role 'project-coding' floor 'L2'"
+              and _plan_floor_err('review') == "complexity_tier 'L0' is below role 'review' floor 'L3'"
+              and _plan_floor_err('fast-task') == "complexity_tier 'L0' is below role 'fast-task' floor 'L1'")
+        l0_all_eval = evaluate_routing(l0_b, reg, complexity_tier='L0', policy=copy.deepcopy(base), now=now)
+        check('evaluate_routing L0 marks scout applicable and non-scout canonical roles inapplicable',
+              l0_all_eval.get('complexity_tier') == 'L0'
+              and l0_all_eval['roles']['scout']['tier_applicable'] is True
+              and all(l0_all_eval['roles'][r]['tier_applicable'] is False and l0_all_eval['roles'][r]['winner']['pair_id'] is None
+                      for r in ('fast-task', 'project-coding', 'review', 'advisor')))
+
+        lad_l0_check = build_dispatch_ladder(l0_b, reg, now=now)
+        check('build_dispatch_ladder keeps exact 4x5 L1-L4 grid contract without L0',
+              [t['id'] for t in lad_l0_check['tiers']] == ['L1', 'L2', 'L3', 'L4']
+              and set(lad_l0_check['grid']) == {'L1', 'L2', 'L3', 'L4'}
+              and all(set(lad_l0_check['grid'][t]) == set(ROLES) and len(lad_l0_check['grid'][t]) == 5
+                      for t in ('L1', 'L2', 'L3', 'L4')))
+        fb_l0 = pick_quota_fallback(l0_b, reg, role='scout', complexity_tier='L0', now=now)
+        check('fallback accepts L0 for scout and gates invalid tiers cleanly',
+              fb_l0.get('ok') is True and fb_l0.get('complexity_tier') == 'L0'
+              and fb_l0.get('min_tier') == 1 and fb_l0.get('tier') == 1
+              and pick_quota_fallback(l0_b, reg, role='scout', complexity_tier='L5', now=now).get('ok') is False)
+        import io as _l0_io
+        from contextlib import redirect_stdout as _l0_redir_out, redirect_stderr as _l0_redir_err
+        _l0_cli_buf = _l0_io.StringIO()
+        with patch.object(sys, 'argv', ['agent-routing.py', 'plan', '--role', 'scout',
+                                        '--complexity-tier', 'L0', '--json']), _l0_redir_out(_l0_cli_buf):
+            _l0_cli_rc = main()
+        _l0_cli_bad_rc = None
+        with patch.object(sys, 'argv', ['agent-routing.py', 'fallback', '--complexity-tier', 'L5']), \
+                _l0_redir_out(_l0_io.StringIO()), _l0_redir_err(_l0_io.StringIO()):
+            try:
+                main()
+            except SystemExit as _l0_se:
+                _l0_cli_bad_rc = _l0_se.code
+        check('CLI plan/fallback --complexity-tier accept L0 and still reject L5',
+              _l0_cli_rc == 0 and json.loads(_l0_cli_buf.getvalue())['complexity_tier'] == 'L0'
+              and _l0_cli_bad_rc == 2)
+
+        check('micro_bench loader fails open to {} on absent file, missing _budget_dir and malformed file',
+              _load_micro_bench_hints(l0_b) == {}
+              and _load_micro_bench_hints(budget) == {})
+        _base_no_file_c = _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')
+        _base_prior_p = _base_no_file_c['p_mean']
+        check('absent benchmarks.jsonl keeps exact starter prior and micro_bench_score None',
+              _base_no_file_c['micro_bench_score'] is None
+              and _base_no_file_c['local_rated_count'] == 0
+              and math.isclose(_base_prior_p, TIER_PRIORS[1], rel_tol=0, abs_tol=0.01))
+        _write_bench(['{not-valid-json', '{"broken":'])
+        check('malformed benchmarks.jsonl fails open to {} and leaves p_mean untouched',
+              _load_micro_bench_hints(l0_b) == {}
+              and _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')['p_mean'] == _base_prior_p)
+
+        _write_bench([_bench_rec(ts=now - 50, score=0.10), _bench_rec(ts=now - 10, score=0.96),
+                      _bench_rec(thinking='low', ts=now - 5, score=0.55)])
+        _hints_multi = _load_micro_bench_hints(l0_b)
+        _c_up = _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')
+        _expected_up = (PRIOR_WEIGHT * _base_prior_p + 2.0 * 0.96) / (PRIOR_WEIGHT + 2.0)
+        check('micro_bench loader picks latest exact arm without falling back to a different effort',
+              _micro_bench_hint(_hints_multi, 'haiku', registry['agents']['haiku']['model'], 'high')['scores_by_tier']['L0'] == 0.96
+              and _micro_bench_hint(_hints_multi, 'haiku', registry['agents']['haiku']['model'], 'medium') is None
+              and _micro_bench_hint(_hints_multi, 'haiku', registry['agents']['haiku']['model'], 'low')['scores_by_tier']['L0'] == 0.55)
+        check('micro_bench high score nudges unrated starter p_mean up with exact weak blend formula',
+              _c_up['micro_bench_score'] == 0.96 and _c_up['p_mean'] > _base_prior_p
+              and math.isclose(_c_up['p_mean'], _expected_up, rel_tol=0, abs_tol=1e-12)
+              and _c_up['local_rated_count'] == 0 and _c_up['clean_count'] == 0
+              and _c_up['evidence_group'] == 'estimated' and _c_up['evidence'] == 'prior'
+              and _c_up['quality_n_eff'] == PRIOR_WEIGHT and _c_up['p_lower'] < _c_up['p_mean']
+              and _c_up['p_safe'] <= _c_up['p_mean'])
+
+        for _pw, _k_exp in ((99.0, 3.0), (0.05, 0.5)):
+            _write_bench([_bench_rec(score=0.20, pw=_pw)])
+            _c_dn = _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')
+            _expected_dn = (PRIOR_WEIGHT * _base_prior_p + _k_exp * 0.20) / (PRIOR_WEIGHT + _k_exp)
+            check(f'micro_bench low score nudges p_mean down with clamped k_bench for prior_weight={_pw}',
+                  _c_dn['micro_bench_score'] == 0.20 and _c_dn['p_mean'] < _base_prior_p
+                  and math.isclose(_c_dn['p_mean'], _expected_dn, rel_tol=0, abs_tol=1e-12)
+                  and _c_dn['evidence_group'] == 'estimated')
+
+        for _bad_score in (True, '0.99', -0.1, 1.2, None):
+            _write_bench([_bench_rec(score=_bad_score)])
+            _c_bad = _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')
+            check(f'non-numeric or out-of-range micro_bench score {_bad_score!r} is ignored',
+                  _c_bad['micro_bench_score'] is None and _c_bad['p_mean'] == _base_prior_p)
+        _write_bench([_bench_rec(score=0.99, tier='L1')])
+        check('micro_bench score for a different complexity_tier is not applied',
+              _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')['micro_bench_score'] is None
+              and _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')['p_mean'] == _base_prior_p)
+
+        _write_bench([_bench_rec(score=0.99)])
+        l0_rows.append(dict(run_id='l0-local-rated-1', agent_id='haiku', thinking='high', role='scout',
+                           ts=now - 1, exit_class='ok', exit_code=0, outcome='clean',
+                           outcome_source='user', duration_s=12, complexity_tier='L0', adapter='claude'))
+        _c_rated_with_hint = _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')
+        os.unlink(l0_bench_path)
+        _c_rated_no_hint = _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')
+        check('micro_bench hint stops affecting p_mean once local ratings exist',
+              _c_rated_with_hint['local_rated_count'] == 1
+              and _c_rated_with_hint['micro_bench_score'] is None
+              and math.isclose(_c_rated_with_hint['p_mean'], _c_rated_no_hint['p_mean'], rel_tol=0, abs_tol=1e-12)
+              and not math.isclose(_c_rated_with_hint['p_mean'], _base_prior_p, rel_tol=0, abs_tol=1e-6))
+
+        # Round-1 audit: pack/model/arm compatibility and safe snapshot loading.
+        l0_rows.clear()
+        bench_model = registry['agents']['haiku']['model']
+        current_pack = _load_benchmark_pack_version()
+        generic = dict(_bench_rec(thinking='', score=0.25, ts=now))
+        exact = dict(_bench_rec(score=0.91, ts=now - 20), model='  ' + bench_model.upper() + '  ')
+        _write_bench([generic, exact, '{torn-json', _bench_rec(score=0.12, ts=now - 40),
+                      dict(_bench_rec(score=0.01, ts=now + 1), model='other-model'),
+                      dict(_bench_rec(score=0.02, ts=now + 2), model=None),
+                      dict(_bench_rec(score=0.03, ts=now + 3), pack_version='other-pack'),
+                      dict(_bench_rec(score=0.04, ts=now + 4), pack_version=None)])
+        compat_hints = _load_micro_bench_hints(l0_b, current_pack)
+        check('benchmark exact arm wins over newer generic, mismatched model/pack, and malformed lines',
+              _micro_bench_hint(compat_hints, 'haiku', bench_model, ' HIGH ')['scores_by_tier']['L0'] == 0.91
+              and _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')['micro_bench_score'] == 0.91)
+        check('benchmark generic is used only when no compatible exact arm exists',
+              _micro_bench_hint(compat_hints, 'haiku', bench_model, 'medium')['scores_by_tier']['L0'] == 0.25)
+        _write_bench([dict(exact, ts=now), dict(generic, ts=now - 50)])
+        check('older generic cannot shadow newer exact arm',
+              _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')['micro_bench_score'] == 0.91)
+        _write_bench([dict(_bench_rec(thinking='none', score=0.85)),
+                      dict(_bench_rec(thinking='default', score=0.30, ts=now)),
+                      {k: v for k, v in _bench_rec(score=0.40, ts=now + 1).items() if k != 'thinking'}])
+        arm_hints = _load_micro_bench_hints(l0_b, current_pack)
+        check('missing/default thinking is generic and never collides with the real none arm',
+              _micro_bench_hint(arm_hints, 'haiku', bench_model, 'none')['scores_by_tier']['L0'] == 0.85
+              and _micro_bench_hint(arm_hints, 'haiku', bench_model, 'off')['scores_by_tier']['L0'] == 0.85
+              and _micro_bench_hint(arm_hints, 'haiku', bench_model, 'high')['scores_by_tier']['L0'] == 0.40)
+        incompatible_records = [dict(_bench_rec(), pack_version='2026.12-v2'),
+                                {k: v for k, v in _bench_rec().items() if k != 'pack_version'}]
+        _write_bench(incompatible_records)
+        check('known benchmark pack requires exact version and rejects missing pack version',
+              _load_micro_bench_hints(l0_b, '2026.12-v1') == {})
+        with patch('builtins.open', side_effect=FileNotFoundError):
+            check('missing optional benchmark pack fails open to None', _load_benchmark_pack_version() is None)
+        _write_bench([dict(_bench_rec(), model='other-model'),
+                      {k: v for k, v in _bench_rec().items() if k != 'model'}])
+        check('candidate model rejects missing and mismatched benchmark models',
+              _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')['micro_bench_score'] is None)
+        _write_bench(['{bad-line', _bench_rec(), '{another-bad-line'])
+        check('malformed benchmark lines do not discard valid lines',
+              _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')['micro_bench_score'] == 0.96)
+        with patch(__name__ + '._load_micro_bench_hints', wraps=_load_micro_bench_hints) as hint_reads, \
+                patch(__name__ + '._load_benchmark_pack_version', wraps=_load_benchmark_pack_version) as pack_reads:
+            build_dispatch_ladder(l0_b, reg, now=now)
+            check('dispatch ladder reads benchmark ledger and pack once per prepared snapshot',
+                  hint_reads.call_count == pack_reads.call_count == 1)
+        prepared_bench = prepare_routing_inputs(l0_b, reg, policy=base, now=now)
+        _write_bench([_bench_rec(score=0.10)])
+        frozen_bench = evaluate_routing(l0_b, reg, complexity_tier='L0', only_roles=['scout'],
+                                        _prepared=prepared_bench)
+        check('prepared benchmark snapshot remains immutable after ledger changes',
+              prepared_bench['pack_version'] == current_pack
+              and _l0_cand(frozen_bench, 'haiku:high')['micro_bench_score'] == 0.96)
+        real_bench_path = l0_bench_path + '.real'
+        os.rename(l0_bench_path, real_bench_path)
+        try:
+            os.symlink(real_bench_path, l0_bench_path)
+            check('benchmark ledger symlinks are refused', _load_micro_bench_hints(l0_b, current_pack) == {})
+        finally:
+            if os.path.islink(l0_bench_path):
+                os.unlink(l0_bench_path)
+            os.rename(real_bench_path, l0_bench_path)
+        os.unlink(l0_bench_path)
+        lock_path = os.path.join(l0_budget_dir, '.benchmarks.lock')
+        _write_bench([_bench_rec()])
+        lock_fd = fleet_compat.open_regular_nofollow(lock_path, os.O_RDWR)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            check('benchmark reader respects the writer advisory lock and fails open under contention',
+                  _load_micro_bench_hints(l0_b, current_pack) == {})
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+        os.unlink(l0_bench_path)
+
+        # Both tags are excluded before every aggregation, including rated arms.
+        for rated in (False, True):
+            ordinary_rows = [dict(run_id='ordinary-' + aid, agent_id=aid, model=registry['agents'][aid]['model'],
+                                  thinking='high', role='scout', ts=now - 100, exit_class='ok', exit_code=0,
+                                  outcome='clean', outcome_source='user', duration_s=12, cost_api_eq=0.01,
+                                  complexity_tier='L0') for aid in ('haiku', 'sonnet')] if rated else []
+            l0_rows[:] = ordinary_rows
+            ordinary = _l0_scout_eval(l0_b)
+            for tag in ({'run_kind': 'micro_bench'}, {'synthetic': True}):
+                l0_rows[:] = ordinary_rows + [
+                    dict(run_id=f'synthetic-{aid}-{i}', agent_id=aid, model=registry['agents'][aid]['model'],
+                         thinking='high', role='scout', ts=now - i, exit_class='ok' if i < 12 else 'error',
+                         exit_code=0 if i < 12 else 1, outcome='clean' if i < 12 else 'fail',
+                         outcome_source='user', duration_s=10000, cost_api_eq=100,
+                         complexity_tier='L0', **tag)
+                    for aid in ('haiku', 'sonnet') for i in range(16)]
+                with_synthetic = _l0_scout_eval(l0_b)
+                check(f'synthetic {tag} does not change p_mean, duration, pricing, or health (rated={rated})',
+                      all(_l0_cand(ordinary, aid + ':high') == _l0_cand(with_synthetic, aid + ':high')
+                          and _l0_cand(ordinary, aid + ':high')['local_rated_count'] == int(rated)
+                          for aid in ('haiku', 'sonnet')))
+        l0_rows.clear()
         check('all routing self-tests make zero network/subprocess calls', all(not guard.called for guard in guards))
     for name, ok in tests:
         print(f"[{'PASS' if ok else 'FAIL'}] {name}")
@@ -10290,7 +10671,7 @@ def main():
     plan.add_argument('--specialty')
     plan.add_argument('--no-burn', action='store_true')
     plan.add_argument('--conv-id')
-    plan.add_argument('--complexity-tier', choices=fleet_metrics.COMPLEXITY_TIERS, default='')
+    plan.add_argument('--complexity-tier', choices=fleet_metrics.ALL_COMPLEXITY_TIERS, default='')
     plan.add_argument('--owns-count', type=int, default=None)
     plan.add_argument('--json', action='store_true')
     fb = sub.add_parser('fallback', help='Pick quota fallback agent excluding failed pool')
@@ -10304,7 +10685,7 @@ def main():
     fb.add_argument('--stateful', action='store_true')
     fb.add_argument('--no-burn', action='store_true')
     fb.add_argument('--exclude-pool', action='append', default=[])
-    fb.add_argument('--complexity-tier', choices=fleet_metrics.COMPLEXITY_TIERS, default='')
+    fb.add_argument('--complexity-tier', choices=fleet_metrics.ALL_COMPLEXITY_TIERS, default='')
     fb.add_argument('--json', action='store_true')
     args = parser.parse_args()
     if args.self_test:
