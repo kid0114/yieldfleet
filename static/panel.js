@@ -17446,9 +17446,10 @@
 
   function calStatsHtml(record) {
     const seconds = Object.values(calObj(record.latency_s) || {}).filter(finite);
+    const totalSec = finite(record.total_latency_s) ? record.total_latency_s : (seconds.length ? seconds.reduce((a, b) => a + b, 0) : null);
     const cost = record.cost_api_eq;
     return [finite(record.passed) && finite(record.total) ? tr(`${record.passed}/${record.total} passed`, `通过 ${record.passed}/${record.total}`) : "",
-      seconds.length ? `${seconds.reduce((a, b) => a + b, 0).toFixed(1)}s` : "",
+      totalSec !== null ? tr(`total ${totalSec.toFixed(1)}s`, `总耗时 ${totalSec.toFixed(1)}s`) : "",
       finite(cost) ? (cost > 0 && cost < 0.01 ? "<$0.01" : `$${cost.toFixed(2)}`) : tr("cost unknown", "成本未知")]
       .filter(Boolean).map(part => `<span class="tabular">${esc(part)}</span>`).join("");
   }

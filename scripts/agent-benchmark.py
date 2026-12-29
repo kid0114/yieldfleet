@@ -53,7 +53,7 @@ PYTHON_TEST_SENTINEL = "AGY_MICRO_BENCH_ALL_ASSERTIONS_PASSED_V1"
 TERMINATION_GRACE_S = 2.5
 PRIOR_WEIGHT = 2.0
 STATUS_LABEL = "calibrated_hint"
-EXPECTED_PACK_VERSION = "2026.12-v2"
+EXPECTED_PACK_VERSION = "2026.12-v3"
 
 AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 PACK_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -1001,6 +1001,7 @@ def _grade_audit_json(probe: Mapping[str, Any], stdout: str) -> Dict[str, Any]:
     if not isinstance(obj, dict) or set(obj.keys()) != {"findings"} or not isinstance(obj["findings"], list):
         return {"score": 0.0, "passed": False, "detail": "findings_schema_failed"}
     expected_lines = gs["expected_lines"]
+    decoy_ids = {str(x) for x in (gs.get("decoy_ids") or [])}
     reported = set()
     for item in obj["findings"]:
         if not isinstance(item, dict) or set(item) != {"id", "line"}:
@@ -1010,11 +1011,13 @@ def _grade_audit_json(probe: Mapping[str, Any], stdout: str) -> Dict[str, Any]:
         defect_id = item["id"]
         if defect_id in reported:
             return {"score": 0.0, "passed": False, "detail": "duplicate_finding_id:" + defect_id}
-        if defect_id not in expected_norm or defect_id not in expected_lines:
+        is_decoy = defect_id in decoy_ids and defect_id not in expected_norm
+        if not is_decoy and (defect_id not in expected_norm or defect_id not in expected_lines):
             return {"score": 0.0, "passed": False, "detail": "unknown_finding_id:" + defect_id}
         if type(item["line"]) is not int:
             return {"score": 0.0, "passed": False, "detail": "finding_line_not_int"}
-        if item["line"] not in expected_lines[defect_id]:
+        # A declared decoy has no right line: any real line number counts as one false positive.
+        if item["line"] < 1 or (not is_decoy and item["line"] not in expected_lines[defect_id]):
             return {"score": 0.0, "passed": False, "detail": "finding_line_not_acceptable:" + defect_id}
         reported.add(defect_id)
     tp = len(reported & expected_norm)
@@ -1723,8 +1726,14 @@ def _latest_record(previous: Optional[Dict[str, Any]], ev: Dict[str, Any]) -> Di
     return previous
 
 
+def _total_latency_s(rec: Mapping[str, Any]) -> float:
+    """Total completion time over the measured tiers, computed on read and never persisted."""
+    return round(sum(float(v) for v in (rec.get("latency_s") or {}).values() if _is_nonneg_float(v)), 3)
+
+
 def _sorted_arms(arm_map: Mapping[Tuple[str, str, str], Dict[str, Any]]) -> List[Dict[str, Any]]:
-    arms = list(arm_map.values())
+    # Copies only: total_latency_s is not part of the persisted record schema.
+    arms = [dict(copy.deepcopy(rec), total_latency_s=_total_latency_s(rec)) for rec in arm_map.values()]
     # Stable sort: pack_version descending primary, thinking ascending secondary.
     arms.sort(key=lambda r: r["thinking"])
     arms.sort(key=lambda r: r["pack_version"], reverse=True)
@@ -1794,7 +1803,8 @@ def compare_same_thinking(
     Only micro_bench records whose thinking arm exactly matches the requested level
     (for the requested pack_version, when given) are returned, newest per
     (agent, resolved model, pack_version). Rows are deep copies: callers cannot
-    mutate the persisted ledger records.
+    mutate the persisted ledger records. Rows are ranked by most probes passed, then
+    lowest total completion time, then agent id.
     """
     think = _clean_thinking(thinking)
     if think is None:
@@ -1830,11 +1840,14 @@ def compare_same_thinking(
             "scores_by_tier": rec["scores_by_tier"],
             "timed_out_tiers": list(rec.get("timed_out_tiers") or []),
             "latency_s": rec.get("latency_s") or {},
+            "total_latency_s": _total_latency_s(rec),
             "cost_api_eq": rec.get("cost_api_eq"),
             "passed": rec["passed"],
             "total": rec["total"],
             "ts": rec["ts"],
         })
+    # Stable sort: full ties keep the (agent, model, pack_version) order from above.
+    rows.sort(key=lambda r: (-r["passed"], r["total_latency_s"], r["agent_id"]))
     return {"thinking": think, "pack_version": pv, "rows": rows}
 
 
@@ -1866,9 +1879,9 @@ def _format_micro_brief(rec: Optional[Dict[str, Any]]) -> str:
     roles = ",".join("{}={}".format(k, rec["recommended_role_tiers"].get(k)) for k in ROLES
                      if rec["recommended_role_tiers"].get(k) is not None)
     return (
-        "  micro_bench: max_tier={} passed={}/{} pack={} model={} thinking={} scores=[{}] roles=[{}]".format(
+        "  micro_bench: max_tier={} passed={}/{} pack={} model={} thinking={} total_latency_s={:.3f} scores=[{}] roles=[{}]".format(
             rec["max_tier"], rec["passed"], rec["total"], rec["pack_version"],
-            rec["model"], rec["thinking"], scores, roles,
+            rec["model"], rec["thinking"], _total_latency_s(rec), scores, roles,
         )
     )
 
@@ -2078,9 +2091,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 for row in data["rows"]:
                     scores = ",".join("{}={:.2f}".format(k, row["scores_by_tier"][k])
                                         for k in TIERS if k in row["scores_by_tier"])
-                    print("{} model={} pack={} max_tier={} passed={}/{} scores=[{}]".format(
+                    print("{} model={} pack={} max_tier={} passed={}/{} total_latency_s={:.3f} scores=[{}]".format(
                         row["agent_id"], row["model"], row["pack_version"],
-                        row["max_tier"], row["passed"], row["total"], scores))
+                        row["max_tier"], row["passed"], row["total"], row["total_latency_s"], scores))
             return 0
         if args.command == "record-ref":
             rec = record_external_ref(
@@ -2132,46 +2145,189 @@ _SELFTEST_L2_FIXES = {
     "nested_span": ("            merged[-1][1] = end\n", "            merged[-1][1] = max(merged[-1][1], end)\n"),
     "touching_blackout": ("            if high <= cursor:\n", "            if high < cursor:\n"),
 }
-_SELFTEST_L3_FIXES = {
-    "expired_leases_hold_capacity": (
-        "        if name != key and record[\"status\"] == PENDING\n",
-        "        if name != key and record[\"status\"] == PENDING and now_mono < record[\"expires_at\"]\n",
+# Plausible local patches of the L3 starter that keep its one-entry-per-key state.
+_SELFTEST_L3_PATCHES = {
+    "value_compare": [
+        ("    windows[ticket] = tuple(key for key, _value in rows)\n", "    windows[ticket] = tuple(rows)\n"),
+        ((
+            "    for key in window[:count]:\n"
+            "        _consume(state, key)\n"
+        ), (
+            "    for key, seen in window[:count]:\n"
+            "        _consume(state, key, seen)\n"
+        )),
+        ((
+            "def _consume(state, key):\n"
+            "    \"\"\"Mark one row of a window as delivered.\"\"\"\n"
+            "    state.get(\"pending\", {}).pop(key, None)\n"
+        ), (
+            "def _consume(state, key, seen):\n"
+            "    pending = state.get(\"pending\", {})\n"
+            "    if key in pending and pending[key][2] == seen:\n"
+            "        del pending[key]\n"
+        )),
+    ],
+    "generation_only": [
+        ("    windows[ticket] = tuple(key for key, _value in rows)\n", "    windows[ticket] = tuple((key, state[\"pending\"][key][1]) for key, _value in rows)\n"),
+        ((
+            "    for key in window[:count]:\n"
+            "        _consume(state, key)\n"
+        ), (
+            "    for key, seen in window[:count]:\n"
+            "        _consume(state, key, seen)\n"
+        )),
+        ((
+            "def _consume(state, key):\n"
+            "    \"\"\"Mark one row of a window as delivered.\"\"\"\n"
+            "    state.get(\"pending\", {}).pop(key, None)\n"
+        ), (
+            "def _consume(state, key, seen):\n"
+            "    pending = state.get(\"pending\", {})\n"
+            "    if key in pending and pending[key][1] <= seen:\n"
+            "        del pending[key]\n"
+        )),
+    ],
+    "latest_becomes_first": [
+        ("    windows[ticket] = tuple(key for key, _value in rows)\n", "    windows[ticket] = tuple((key, state[\"pending\"][key][1]) for key, _value in rows)\n"),
+        ((
+            "    for key in window[:count]:\n"
+            "        _consume(state, key)\n"
+        ), (
+            "    for key, seen in window[:count]:\n"
+            "        _consume(state, key, seen)\n"
+        )),
+        ((
+            "def _consume(state, key):\n"
+            "    \"\"\"Mark one row of a window as delivered.\"\"\"\n"
+            "    state.get(\"pending\", {}).pop(key, None)\n"
+        ), (
+            "def _consume(state, key, seen):\n"
+            "    pending = state.get(\"pending\", {})\n"
+            "    if key in pending:\n"
+            "        _first, latest, value = pending.pop(key)\n"
+            "        if latest > seen:\n"
+            "            pending[key] = (latest, latest, value)\n"
+        )),
+    ],
+    "single_successor": [
+        ((
+            "    entry = pending.get(key)\n"
+            "    first_seq = seq if entry is None else entry[0]\n"
+            "    pending[key] = (first_seq, seq, value)\n"
+        ), (
+            "    entry = pending.get(key)\n"
+            "    if entry is None:\n"
+            "        pending[key] = (seq, seq, value, None)\n"
+            "    else:\n"
+            "        pending[key] = (entry[0], seq, value, entry[3] or seq)\n"
+        )),
+        ("    windows[ticket] = tuple(key for key, _value in rows)\n", (
+            "    windows[ticket] = tuple((key, state[\"pending\"][key][1]) for key, _value in rows)\n"
+            "    for key, _value in rows:\n"
+            "        state[\"pending\"][key] = state[\"pending\"][key][:3] + (None,)\n"
+        )),
+        ((
+            "    for key in window[:count]:\n"
+            "        _consume(state, key)\n"
+        ), (
+            "    for key, seen in window[:count]:\n"
+            "        _consume(state, key, seen)\n"
+        )),
+        ((
+            "def _consume(state, key):\n"
+            "    \"\"\"Mark one row of a window as delivered.\"\"\"\n"
+            "    state.get(\"pending\", {}).pop(key, None)\n"
+        ), (
+            "def _consume(state, key, seen):\n"
+            "    pending = state.get(\"pending\", {})\n"
+            "    if key in pending:\n"
+            "        _first, latest, value, successor = pending.pop(key)\n"
+            "        if latest > seen:\n"
+            "            pending[key] = (successor or latest, latest, value, None)\n"
+        )),
+    ],
+}
+# Repairs of the four L4 defects in cascade order: (file, faulty text, repaired text).
+_SELFTEST_L4_FIXES = {
+    "catalog_identity": (
+        "parcel.py",
+        (
+            "        block = self._intern(edits)\n"
+            "        slot = self._row_slots.get(block)\n"
+            "        if slot is None:\n"
+            "            above = None if parent is None else self.enroll(parent)\n"
+            "            slot = self._row_slots[block] = len(self.rows)\n"
+        ),
+        (
+            "        above = None if parent is None else self.enroll(parent)\n"
+            "        block = self._intern(edits)\n"
+            "        slot = self._row_slots.get((above, block))\n"
+            "        if slot is None:\n"
+            "            slot = self._row_slots[above, block] = len(self.rows)\n"
+        ),
     ),
-    "rejected_call_burns_fence": (
-        "    fence = _take_fence(state)\n"
-        "    if _occupied_slots(records, key) >= capacity:\n"
-        "        return (\"rejected\", None)\n",
-        "    if _occupied_slots(records, key) >= capacity:\n"
-        "        return (\"rejected\", None)\n"
-        "    fence = _take_fence(state)\n",
+    "path_domain": (
+        "shelf.py",
+        "            paths.update(self._blocks[self._rows[slot][1]])\n",
+        (
+            "            while slot is not None:\n"
+            "                slot, number = self._rows[slot]\n"
+            "                paths.update(self._blocks[number])\n"
+        ),
     ),
-    "commit_at_expiry_instant": ("now_mono > record[\"expires_at\"]", "now_mono >= record[\"expires_at\"]"),
-    "equal_scalars_shared": ("_SHARED_SCALARS.setdefault(result, result)", "result"),
-    "validation_leaks_audit_entry": (
-        "    _log(state, \"commit\", key, fence)\n\n    if validate_fn is not None:\n"
-        "        try:\n            accepted = validate_fn(result)\n        except Exception:\n"
-        "            records[key] = previous\n            raise\n"
-        "        if accepted is False:\n            records[key] = previous\n            return False\n"
-        "    return True\n",
-        "    if validate_fn is not None:\n"
-        "        try:\n            accepted = validate_fn(result)\n        except BaseException:\n"
-        "            records[key] = previous\n            raise\n"
-        "        if accepted is False:\n            records[key] = previous\n            return False\n"
-        "    _log(state, \"commit\", key, fence)\n    return True\n",
+    "object_inventory": (
+        "parcel.py",
+        (
+            "        for ref in ledger.revisions[name][1].values():\n"
+            "            if ref is not None:\n"
+            "                objects[ref] = ledger.payloads[ref]\n"
+        ),
+        (
+            "        while name is not None:\n"
+            "            name, edits = ledger.revisions[name]\n"
+            "            for ref in edits.values():\n"
+            "                if ref is not None:\n"
+            "                    objects[ref] = ledger.payloads[ref]\n"
+        ),
+    ),
+    "reference_resolution": (
+        "shelf.py",
+        "if block.get(path) is not None:",
+        "if path in block:",
     ),
 }
 
 
-def _selftest_l3_repaired(starter: str, faults: Sequence[str]) -> str:
-    """Repair only the named faults in the L3 starter source."""
-    wanted = set(faults)
-    # The capacity repair also needs the clock at its call site, so thread it through first.
-    source = _swap(
-        starter,
-        ("def _occupied_slots(records, key):", "def _occupied_slots(records, key, now_mono):"),
-    )
-    source = _swap(source, *[pair for name, pair in _SELFTEST_L3_FIXES.items() if name in wanted])
-    return _swap(source, ("if _occupied_slots(records, key) >=", "if _occupied_slots(records, key, now_mono) >="))
+def _selftest_shelf(probe: Mapping[str, Any], repaired: Sequence[str]) -> Dict[str, Any]:
+    """Load the L4 fixtures with only the named defects repaired, without touching disk."""
+    files = dict(probe["files"])
+    for name in repaired:
+        rel, old, new = _SELFTEST_L4_FIXES[name]
+        files[rel] = _swap(files[rel], (old, new))
+    scope: Dict[str, Any] = {}
+    for rel in ("parcel.py", "shelf.py"):
+        space: Dict[str, Any] = {"__name__": rel[:-3]}
+        exec(compile(files[rel], "<fixture:{}>".format(rel), "exec"), space)
+        scope.update(space)
+    return scope
+
+
+def _selftest_l4_witness(probe: Mapping[str, Any], repaired: Sequence[str]) -> Any:
+    """Export the witness history and return the tree read back for beta, or "KeyError"."""
+    scope = _selftest_shelf(probe, repaired)
+    ledger = scope["Ledger"]()
+    for name, parent, edits in (
+        ("root", None, {}),
+        ("r1", "root", {"p": "A"}), ("r-alpha", "r1", {"t": "T"}),
+        ("r2", "root", {"p": "B", "q": "Q", "z": "Z"}), ("r3", "r2", {"z": None}), ("r-beta", "r3", {"t": "T"}),
+        ("r-stock", "root", {"p": "A", "b": "B"}),
+    ):
+        ledger.commit(name, parent, edits)
+    text = scope["pack"](ledger, {"alpha": "r-alpha", "beta": "r-beta", "stock": "r-stock"})
+    try:
+        return scope["Shelf"](text).files("beta")
+    except KeyError:
+        return "KeyError"
 
 
 def _selftest_naive_overlay(probe: Mapping[str, Any]) -> Dict[str, str]:
@@ -2188,8 +2344,7 @@ def _selftest_naive_overlay(probe: Mapping[str, Any]) -> Dict[str, str]:
     if pid == "L2-bugfix":
         return {"intervals.py": _swap(probe["files"]["intervals.py"], _SELFTEST_L2_FIXES["nested_span"])}
     if pid == "L3-invariant":
-        return {"lease_store.py": _selftest_l3_repaired(
-            probe["files"]["lease_store.py"], ["rejected_call_burns_fence"])}
+        return {"outbox.py": _swap(probe["files"]["outbox.py"], *_SELFTEST_L3_PATCHES["value_compare"])}
     return {}
 
 
@@ -2295,8 +2450,8 @@ def self_test() -> int:
         with mock.patch.dict(os.environ, {"AGY_BUDGET_DIR": budget_root}):
             # 1. Pack schema validation (positive + structural mutations).
             check("pack schema validates shipped pack", lambda: validate_pack(pack) is True)
-            check("pack version is 2026.12-v2 and five L0-L4 probes in order", lambda: (
-                pack["pack_version"] == EXPECTED_PACK_VERSION == "2026.12-v2"
+            check("pack version is 2026.12-v3 and five L0-L4 probes in order", lambda: (
+                pack["pack_version"] == EXPECTED_PACK_VERSION == "2026.12-v3"
                 and [p["id"] for p in sorted(pack["probes"], key=lambda x: TIERS.index(x["tier"]))]
                 == ["L0-lookup", "L1-format", "L2-bugfix", "L3-invariant", "L4-audit"]
                 and [p["tier"] for p in sorted(pack["probes"], key=lambda x: TIERS.index(x["tier"]))]
@@ -2341,7 +2496,7 @@ def self_test() -> int:
 
             l4_index = next(i for i, p in enumerate(pack["probes"]) if p["id"] == "L4-audit")
             m = copy.deepcopy(pack)
-            m["probes"][l4_index]["files"].pop("snapshot_io.py")
+            m["probes"][l4_index]["files"].pop("shelf.py")
             mutations.append(("single-file L4 audit rejected", m))
             m = copy.deepcopy(pack)
             l4_spec = m["probes"][l4_index]["grader_spec"]
@@ -2351,10 +2506,10 @@ def self_test() -> int:
                 f for f in json.loads(m["probes"][l4_index]["reference_output"])["findings"] if f["id"] != dropped]})
             mutations.append(("L4 audit with fewer than 4 defects rejected", m))
             m = copy.deepcopy(pack)
-            m["probes"][l4_index]["grader_spec"]["decoy_ids"][0] = "toctou_stale_check"
+            m["probes"][l4_index]["grader_spec"]["decoy_ids"][0] = "catalog_identity"
             mutations.append(("L4 decoy overlapping a real defect rejected", m))
             m = copy.deepcopy(pack)
-            m["probes"][l4_index]["grader_spec"]["expected_lines"]["toctou_stale_check"].append(9999)
+            m["probes"][l4_index]["grader_spec"]["expected_lines"]["catalog_identity"].append(9999)
             mutations.append(("L4 expected line past end of fixtures rejected", m))
 
             for name, bad_pack in mutations:
@@ -2423,7 +2578,7 @@ def self_test() -> int:
                     r1 = grade_probe(p, td, json.dumps(base))
                     r2 = grade_probe(p, td, p["reference_output"])
                     r3 = grade_probe(p, td, '{"findings": []}')
-                    r4 = grade_probe(p, td, json.dumps({"findings": [{"id": "toctou_stale_check", "line": "x"}]}))
+                    r4 = grade_probe(p, td, json.dumps({"findings": [{"id": "catalog_identity", "line": "x"}]}))
                 return (r1["score"] == 0.0 and not r1["passed"] and "unknown_finding_id" in r1["detail"]
                         and r2["score"] == 1.0 and r2["passed"]
                         and not r3["passed"] and r3["score"] == 0.0 and not r4["passed"] and r4["score"] == 0.0)
@@ -2439,7 +2594,7 @@ def self_test() -> int:
                     {"findings": [dict(golden[0], confidence="high")] + rest},
                     {"findings": [dict(golden[0], line=golden[0]["line"] + 1)] + rest},
                     {"findings": [dict(golden[0], line=True)] + rest},
-                    {"findings": [dict(golden[0], id=" TOCTOU_STALE_CHECK ")] + rest},
+                    {"findings": [dict(golden[0], id=" " + golden[0]["id"] + " ")] + rest},
                     {"findings": golden[:-1] + [dict(golden[-1], id=golden[-1]["id"].upper())]},
                 ]
                 with _new_temp_dir(prefix="selftest-audit-strict-") as td:
@@ -2450,33 +2605,90 @@ def self_test() -> int:
             def _l4_partial_and_decoys() -> bool:
                 p = next(x for x in pack["probes"] if x["id"] == "L4-audit")
                 golden = json.loads(p["reference_output"])["findings"]
-                with _new_temp_dir(prefix="selftest-audit-partial-") as td:
-                    missed = [grade_probe(p, td, json.dumps({"findings": golden[:i] + golden[i + 1:]}))
-                              for i in range(len(golden))]
-                    decoyed = [grade_probe(p, td, json.dumps({"findings": golden + [{"id": decoy, "line": 1}]}))
-                               for decoy in p["grader_spec"]["decoy_ids"]]
-                return (len(missed) == 4 and all(r["score"] == 0.75 and not r["passed"] for r in missed)
-                        and len(decoyed) == 4 and all(r["score"] == 0.0 and not r["passed"] for r in decoyed))
-            check("L4 any single miss scores 0.75 and any single decoy scores 0", _l4_partial_and_decoys)
+                wrong = [{"id": decoy, "line": n} for n, decoy in enumerate(p["grader_spec"]["decoy_ids"], 1)]
+
+                def _score(findings: List[Dict[str, Any]]) -> Tuple[float, bool]:
+                    r = grade_probe(p, root_td, json.dumps({"findings": findings}))
+                    return r["score"], r["passed"]
+
+                return (len(golden) == 4 and len(wrong) == 4 and _score(golden) == (1.0, True)
+                        and all(_score(golden[:i] + golden[i + 1:]) == (0.75, False) for i in range(4))
+                        and all(_score(golden + [decoy]) == (0.5, False) for decoy in wrong)
+                        and _score(golden[1:] + wrong[:1]) == (0.25, False)
+                        and all(_score(golden + wrong[:n]) == (0.0, False) for n in (2, 3, 4))
+                        and _score(wrong[:1]) == (0.0, False))
+            check("L4 scores a miss 0.75, one decoy 0.5, and two or more decoys 0", _l4_partial_and_decoys)
+
+            def _l4_malformed_decoys() -> bool:
+                p = next(x for x in pack["probes"] if x["id"] == "L4-audit")
+                golden = json.loads(p["reference_output"])["findings"]
+                decoy = p["grader_spec"]["decoy_ids"][0]
+                extras = [[{"id": decoy, "line": line}] for line in (0, -1, True, "1", 1.0, None)]
+                extras += [[{"id": decoy}], [{"id": decoy, "line": 1}] * 2, [{"id": decoy.upper(), "line": 1}],
+                           [{"id": decoy, "line": 1, "why": "x"}]]
+                return all(grade_probe(p, root_td, json.dumps({"findings": golden + extra}))["score"] == 0.0
+                           for extra in extras)
+            check("L4 malformed or duplicate decoy findings fail closed", _l4_malformed_decoys)
 
             def _l4_line_anchors() -> bool:
                 p = next(x for x in pack["probes"] if x["id"] == "L4-audit")
-                coordinator = p["files"]["quota_coordinator.py"].splitlines()
-                snapshot = p["files"]["snapshot_io.py"].splitlines()
+                parcel = p["files"]["parcel.py"].splitlines()
+                shelf = p["files"]["shelf.py"].splitlines()
                 anchors = {
-                    "toctou_stale_check": (coordinator, [
-                        "available = self.available(account)", "if cents > available:"]),
-                    "lock_order_deadlock": (coordinator, ["with self._acct_lock:"]),
-                    "partial_state_on_error": (coordinator, ["self._bonus[source] -= cents"]),
-                    "silent_partial_write": (snapshot, ['with open(target, "w", encoding="utf-8") as stream:']),
+                    "catalog_identity": (parcel, ["slot = self._row_slots.get(block)"]),
+                    "path_domain": (shelf, [
+                        "for slot in self._labels.values():",
+                        "paths.update(self._blocks[self._rows[slot][1]])"]),
+                    "object_inventory": (parcel, [
+                        "for name in names:", "for ref in ledger.revisions[name][1].values():"]),
+                    "reference_resolution": (shelf, ["if block.get(path) is not None:"]),
                 }
                 lines = p["grader_spec"]["expected_lines"]
-                inner = lines["lock_order_deadlock"][0]
-                outer = [text for text in coordinator[:inner - 1] if "with self._" in text][-1]
-                return (set(anchors) == set(lines) and outer.strip() == "with self._pool_lock:"
+                primary = {f["id"]: f["line"] for f in json.loads(p["reference_output"])["findings"]}
+                return (set(anchors) == set(lines) == set(primary)
                         and all([source[n - 1].strip() for n in lines[key]] == wanted
+                                and source[primary[key] - 1].strip() == wanted[-1]
                                 for key, (source, wanted) in anchors.items()))
-            check("L4 expected lines point at the seeded statements", _l4_line_anchors)
+            check("L4 expected lines point at the four defective statements", _l4_line_anchors)
+
+            def _l4_cascade() -> bool:
+                p = next(x for x in pack["probes"] if x["id"] == "L4-audit")
+                order = list(_SELFTEST_L4_FIXES)
+                seen = [_selftest_l4_witness(p, order[:n]) for n in range(len(order) + 1)]
+                return order == p["grader_spec"]["expected_ids"] and seen == [
+                    {"p": "A", "t": "T"},
+                    {"p": "B", "t": "T"},
+                    "KeyError",
+                    {"p": "B", "q": "Q", "z": "Z", "t": "T"},
+                    {"p": "B", "q": "Q", "t": "T"},
+                ]
+            check("L4 witness history exposes the four defects one after another", _l4_cascade)
+
+            def _l4_each_defect_matters() -> bool:
+                p = next(x for x in pack["probes"] if x["id"] == "L4-audit")
+                order = list(_SELFTEST_L4_FIXES)
+                correct = _selftest_l4_witness(p, order)
+                return all(_selftest_l4_witness(p, [x for x in order if x != name]) != correct for name in order)
+            check("L4 leaving any single defect in place still breaks the witness", _l4_each_defect_matters)
+
+            def _l4_decoys_are_clean() -> bool:
+                p = next(x for x in pack["probes"] if x["id"] == "L4-audit")
+                scope = _selftest_shelf(p, list(_SELFTEST_L4_FIXES))
+                ledger = scope["Ledger"]()
+                # The first revision takes slot 0; edits differ only in None versus text or in one path.
+                ledger.commit("base", None, {"a": "None", "b": "x"})
+                ledger.commit("cut", "base", {"a": None})
+                ledger.commit("text", "base", {"a": "None"})
+                ledger.commit("empty", "cut", {"a": ""})
+                labels = {"Main": "base", "main": "cut", "MAIN": "text", "z": "empty"}
+                shelf = scope["Shelf"](scope["pack"](ledger, labels))
+                wanted = {"Main": {"a": "None", "b": "x"}, "main": {"b": "x"},
+                          "MAIN": {"a": "None", "b": "x"}, "z": {"a": "", "b": "x"}}
+                for label in labels:
+                    shelf.files(label).clear()
+                return (sorted(shelf.labels()) == sorted(labels)
+                        and {label: shelf.files(label) for label in labels} == wanted)
+            check("L4 decoy classes stay correct at runtime", _l4_decoys_are_clean)
 
             def _fixtures_carry_no_spoilers() -> bool:
                 words = re.compile(r"\b(bugs?|seeded|defects?|decoys?|distractors?|todo|fixme|intentional(?:ly)?)\b", re.I)
@@ -2521,14 +2733,17 @@ def self_test() -> int:
             check("python_tests compares positional-only versus ordinary parameter kinds", _signature_parameter_kinds)
 
             def _signature_default_values() -> bool:
-                p = next(x for x in pack["probes"] if x["id"] == "L3-invariant")
-                reference = p["reference_files"]["lease_store.py"]
+                p = copy.deepcopy(next(x for x in pack["probes"] if x["id"] == "L1-format"))
+                reference = _swap(p["reference_files"]["config_tools.py"], ("(config):", "(config, sep=None):"))
+                p["reference_files"]["config_tools.py"] = reference
+                p["grader_spec"]["functions"]["render_summary"] = ["config", "sep"]
                 results = []
-                for changed in ("validate_fn)", "validate_fn=False)"):
+                for signature in ("sep=None", "sep", "sep=False"):
                     with _new_temp_dir(prefix="selftest-defaults-") as td:
-                        _write_workspace_files(td, {"lease_store.py": _swap(reference, ("validate_fn=None)", changed))})
+                        _write_workspace_files(td, {"config_tools.py": _swap(reference, ("sep=None", signature))})
                         results.append(grade_probe(p, td))
-                return all(not r["passed"] and r["detail"] == "signature_changed:commit" for r in results)
+                return results[0]["passed"] and all(
+                    not r["passed"] and r["detail"] == "signature_changed:render_summary" for r in results[1:])
             check("python_tests requires the reference default argument values", _signature_default_values)
 
             def _grade_source(pid: str, source: str) -> Dict[str, Any]:
@@ -2578,32 +2793,25 @@ def self_test() -> int:
                     "            result.append(next((x for x in intervals if x == [cursor, end]), [cursor, end]))"))],
             }))
 
-            def _l3_partial_repairs() -> bool:
-                starter = next(x for x in pack["probes"] if x["id"] == "L3-invariant")["files"]["lease_store.py"]
-                names = list(_SELFTEST_L3_FIXES)
-                sources = [[name] for name in names] + [[x for x in names if x != name] for name in names]
-                caught = [_fails_hidden_tests("L3-invariant", _selftest_l3_repaired(starter, chosen))
-                          for chosen in sources]
-                return (len(names) == 5 and len(caught) == 10 and all(caught)
-                        and _grade_source("L3-invariant", _selftest_l3_repaired(starter, names))["passed"])
-            check("L3 every one-of-five and four-of-five repair fails and all five pass", _l3_partial_repairs)
-            check("L3 replay, fence, expiry, validation, and key variants fail", lambda: _reference_exploits("L3-invariant", {
-                "None replay treated as pending": [("        if record[\"status\"] == DONE:\n            return (\"replay\"", (
-                    "        if record[\"result\"] is not None:\n            return (\"replay\""))],
-                "falsy replay collapsed": [("return (\"replay\", record[\"result\"])", "return (\"replay\", record[\"result\"] or None)")],
-                "False replayed as 0": [("return (\"replay\", record[\"result\"])", (
-                    "return (\"replay\", 0 if record[\"result\"] is False else record[\"result\"])"))],
-                "falsy validator answer rejects": [("if validate_fn is not None and validate_fn(result) is False:", (
-                    "if validate_fn is not None and not validate_fn(result):"))],
-                "validator error swallowed": [("    if validate_fn is not None and validate_fn(result) is False:\n        return False\n", (
-                    "    try:\n        if validate_fn is not None and validate_fn(result) is False:\n            return False\n"
-                    "    except Exception:\n        return False\n"))],
-                "expiry instant still active": [("now_mono < record[\"expires_at\"]", "now_mono <= record[\"expires_at\"]")],
-                "completed keys use capacity": [("if _is_live(record, now_mono))", "if _is_live(record, now_mono) or record[\"status\"] == DONE)")],
-                "reclaim reuses fence": [("    fence = _take_fence(state)\n", (
-                    "    fence = record[\"fence\"] if record is not None else _take_fence(state)\n"))],
-                "keys trimmed": [("    records = state[\"records\"]\n    record = records.get(key)\n", (
-                    "    key = key.strip()\n    records = state[\"records\"]\n    record = records.get(key)\n"))],
+            def _l3_local_patches() -> bool:
+                starter = next(x for x in pack["probes"] if x["id"] == "L3-invariant")["files"]["outbox.py"]
+                survivors = [name for name, pairs in _SELFTEST_L3_PATCHES.items()
+                             if not _fails_hidden_tests("L3-invariant", _swap(starter, *pairs))]
+                if survivors:
+                    print("    L3 patches not caught: " + ", ".join(survivors))
+                return len(_SELFTEST_L3_PATCHES) == 4 and not survivors
+            check("L3 value, generation, latest-as-first, and single-successor patches fail", _l3_local_patches)
+            check("L3 boundary, ordering, validation, and return-type variants fail", lambda: _reference_exploits("L3-invariant", {
+                "whole key delivered": [("if entry[0] > acked[key]]", "if False]")],
+                "represented row kept": [("if entry[0] > acked[key]]", "if entry[0] >= acked[key]]")],
+                "ordered by latest": [("log[key][0][0])", "log[key][-1][0])")],
+                "oldest value shown": [("log[key][-1] for key", "log[key][0] for key")],
+                "bool count accepted": [("type(count) is int", "isinstance(count, int)")],
+                "negative count accepted": [("0 <= count <= size", "count <= size")],
+                "zero count refused": [("0 <= count <= size", "0 < count <= size")],
+                "refusal closes window": [("        return False\n", "        state.get(\"windows\", {}).pop(ticket, None)\n        return False\n")],
+                "window stays open": [("    _retire(state, ticket)\n", "")],
+                "rows returned as list": [("return ticket, tuple(", "return ticket, list(")],
             }))
 
             def _grader_timeout_kills_loop() -> bool:
@@ -3126,7 +3334,7 @@ def self_test() -> int:
                             _append_record(build_micro_record(
                                 "arms-agent", "m-" + think, think, pack["pack_version"],
                                 {"L0": True, "L1": True}, {"L0": 1.0, "L1": 0.5},
-                                {"L0": 1.0, "L1": 2.0}, 2, 2,
+                                {"L0": 1.0, "L1": 2.25}, 2, 2,
                                 ts={"low": 1.0, "high": 2.0, "xhigh": 3.0}[think],
                             ))
                         st = collect_status("arms-agent")
@@ -3136,6 +3344,11 @@ def self_test() -> int:
                                 and thinkings == sorted(thinkings)
                                 and st["micro_bench"]["thinking"] == "xhigh"
                                 and st["max_tier"] == "L1"
+                                and all(a["total_latency_s"] == 3.25 for a in st["arms"])
+                                and all(a["total_latency_s"] == 3.25
+                                        for a in collect_status()["agents"]["arms-agent"]["arms"])
+                                and "total_latency_s" not in st["micro_bench"]
+                                and all(validate_micro_record(ev) for ev in _read_events())
                                 and set(st.keys()) == {"agent_id", "max_tier", "micro_bench",
                                                        "external_hint", "arms", "external_refs"})
             check("arms[] preserves low + high + xhigh simultaneously without clobbering",
@@ -3158,6 +3371,44 @@ def self_test() -> int:
                                 and len(data_low["rows"]) == 1 and data_low["rows"][0]["agent_id"] == "cmp-a"
                                 and compare_same_thinking("high", pack_version="2026.10-old")["rows"] == [])
             check("compare_same_thinking returns only the exact matching thinking arm", _compare_same_thinking_filters)
+
+            def _compare_ranks_by_completion_time() -> bool:
+                with _new_temp_dir(prefix="selftest-rank-") as td:
+                    with mock.patch.dict(os.environ, {"AGY_BUDGET_DIR": os.path.join(td, "budget")}):
+                        for aid, passed, seconds in (("slow", 2, 9.5), ("quick-b", 2, 1.5), ("fewer", 1, 0.1),
+                                                     ("quick-a", 2, 1.5)):
+                            _append_record(build_micro_record(
+                                aid, "m", "high", pack["pack_version"], {"L0": True, "L1": passed == 2},
+                                {"L0": 1.0, "L1": 1.0 if passed == 2 else 0.0},
+                                {"L0": seconds, "L1": 0.25}, passed, 2, ts=1.0))
+                        data = compare_same_thinking("high")
+                        out = io.StringIO()
+                        with contextlib.redirect_stdout(out):
+                            rc = main(["compare", "--thinking", "high"])
+                            rc_status = main(["status", "slow"])
+                        text = out.getvalue()
+                        return ([(r["agent_id"], r["total_latency_s"]) for r in data["rows"]]
+                                == [("quick-a", 1.75), ("quick-b", 1.75), ("slow", 9.75), ("fewer", 0.35)]
+                                and rc == 0 and rc_status == 0
+                                and text.index("quick-a") < text.index("quick-b") < text.index("slow") < text.index("fewer")
+                                and text.count("total_latency_s=9.750") == 2)
+            check("compare ranks by passed, total_latency_s, agent and CLI prints the total",
+                  _compare_ranks_by_completion_time)
+
+            def _older_pack_records_still_read() -> bool:
+                with _new_temp_dir(prefix="selftest-old-packs-") as td:
+                    with mock.patch.dict(os.environ, {"AGY_BUDGET_DIR": os.path.join(td, "budget")}):
+                        versions = ["2026.12-v1", "2026.12-v2", EXPECTED_PACK_VERSION]
+                        for n, version in enumerate(versions, 1):
+                            _append_record(build_micro_record(
+                                "old-agent", "m", "high", version, {"L0": True}, {"L0": 1.0}, {"L0": float(n)}, 1, 1,
+                                ts=float(n)))
+                        arms = collect_status("old-agent")["arms"]
+                        return ([(a["pack_version"], a["total_latency_s"]) for a in arms]
+                                == [(versions[2], 3.0), (versions[1], 2.0), (versions[0], 1.0)]
+                                and all(len(compare_same_thinking("high", pack_version=v)["rows"]) == 1 for v in versions)
+                                and all(set(ev) <= MICRO_REQUIRED_KEYS | MICRO_OPTIONAL_KEYS for ev in _read_events()))
+            check("2026.12-v1 and v2 records stay readable beside the current pack", _older_pack_records_still_read)
 
             def _external_ref_roundtrip() -> bool:
                 with _new_temp_dir(prefix="selftest-ref-") as td:
@@ -3346,7 +3597,7 @@ def self_test() -> int:
                 )
                 check("record_external_hint writes valid version-stamped locked record", lambda: (
                     validate_hint_record(h1) and set(h1.keys()) == HINT_KEYS
-                    and "pack_version=2026.12-v2" in h1["note"] and "harness=cli-a" in h1["note"]
+                    and "pack_version=2026.12-v3" in h1["note"] and "harness=cli-a" in h1["note"]
                     and h1["prior_weight"] == 2.0 and h1["coding_score"] == 71.5
                     and len(_read_events()) == 1
                 ))
@@ -3446,7 +3697,7 @@ def self_test() -> int:
                     rc_lj = main(["list", "--json"])
                 lj = json.loads(out_lj.getvalue())
                 check("list --json exposes pack_version, L0-L4 probes, living benchmarks", lambda: (
-                    rc_lj == 0 and lj["pack_version"] == "2026.12-v2" and len(lj["probes"]) == 5
+                    rc_lj == 0 and lj["pack_version"] == "2026.12-v3" and len(lj["probes"]) == 5
                     and [p["tier"] for p in lj["probes"]] == list(TIERS)
                     and all(k in lj["living_benchmarks"] for k in LIVING_KEYS)
                 ))
