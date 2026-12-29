@@ -8297,6 +8297,7 @@ def run_self_tests() -> int:
                         "provider       model          context  max-out  thinking  images\n"
                         "openai-codex   gpt-6-astra    272K     128K     yes       yes\n"
                         "openai-codex   gpt-6.3-astra  272K     128K     yes       yes\n"
+                        "openai-codex   gpt-6.4-astra  272K     128K     yes       yes\n"
                         "openai-codex   gpt-6.1-sol    500K     128K     yes       yes\n"
                     ),
                     "omp": "",
@@ -8314,12 +8315,12 @@ def run_self_tests() -> int:
             c_d1, d_d1 = http_req(f"{base}/api/agents/discover", method="POST", body={}, headers={"Origin": base})
             c_d2, d_d2 = http_req(f"{base}/api/agents/discover")
             tests.append((
-                "GET/POST /api/agents/discover stays idle until POST scan, enforces Origin, and returns UI schema",
+                "U08: GET/POST /api/agents/discover stays idle until POST scan, enforces Origin, and returns UI schema",
                 c_d0 == 200 and d_d0["scanned_at"] is None and d_d0["harnesses"] == [] and calls_before == 0
                 and c_d_csrf == 403
                 and c_d1 == 200 and isinstance(d_d1["harnesses"], list) and len(d_d1["harnesses"]) == 5
                 and isinstance(d_d1["scanned_at"], (int, float))
-                and any(u["agent_id"] == "astra" and u["suggested_model"] == "openai-codex/gpt-6.3-astra" for u in d_d1["upgrades"])
+                and any(u["agent_id"] == "astra" and u["suggested_model"] == "openai-codex/gpt-6.4-astra" for u in d_d1["upgrades"])
                 and any(m["model"] == "gemini-4-carbon" and m["suggested_pool"] == "agy" for m in d_d1["new_models"])
                 and any(m["model"] == "claude-opus-5-5" and m["suggested_pool"] == "agy-3p" for m in d_d1["new_models"])
                 and c_d2 == 200 and disc_calls[0] == 1 and len(d_d2["upgrades"]) == len(d_d1["upgrades"]),

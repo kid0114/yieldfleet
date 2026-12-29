@@ -13,6 +13,7 @@ import math
 import re
 import shlex
 import sys
+import time
 
 CANONICAL_ROLES = ('scout', 'fast-task', 'project-coding', 'review', 'advisor')
 ROLE_ALIASES = {'write': 'project-coding', 'audit': 'review', 'brainstorm': 'advisor', 'research': 'scout'}
@@ -100,8 +101,13 @@ def is_active_clip(exit_class):
 
 
 def classify_exit_kind(run):
-    """An explicit exit diagnosis takes precedence over the wrapper's code."""
+    """Classify infrastructure/neutral exits before agent-attributable failures."""
     exit_class = str(run.get('exit_class') or '')
+    if (run.get('quota_hit') is True or run.get('exit_code') in (75, 130, 143)
+            or exit_class in {'quota', 'quota_429', 'auth', 'auth_error', 'install',
+                              'missing_cli', 'network', 'cancelled', 'canceled', 'killed',
+                              'interrupted'}):
+        return 'neutral'
     if is_active_clip(exit_class):
         return 'active_clip'
     if exit_class in HARD_FAILURES:
@@ -110,13 +116,30 @@ def classify_exit_kind(run):
         return 'running'
     if exit_class == 'ok':
         return 'ok'
-    if exit_class in ('cancelled', 'canceled', 'killed', 'quota'):
-        return 'neutral'
     if not exit_class:
         code = run.get('exit_code')
         if isinstance(code, int) and not isinstance(code, bool):
             return 'ok' if code == 0 else 'hard_failure'
     return 'unknown'
+
+
+def classify_infra_scope(run):
+    """Return the neutral availability scope, or None for non-infra exits."""
+    if classify_exit_kind(run) != 'neutral':
+        return None
+    exit_class = str(run.get('exit_class') or '')
+    if run.get('quota_hit') is True or run.get('exit_code') == 75 or exit_class in ('quota', 'quota_429'):
+        return 'pool_quota'
+    if exit_class in ('auth', 'auth_error'):
+        return 'auth'
+    if exit_class in ('install', 'missing_cli'):
+        return 'install'
+    if exit_class == 'network':
+        return 'network'
+    if (run.get('exit_code') in (130, 143)
+            or exit_class in ('cancelled', 'canceled', 'killed', 'interrupted')):
+        return 'cancelled'
+    return None
 
 
 def trusted_outcome(run, outcomes=None):
@@ -149,6 +172,104 @@ def execution_fact(run):
     if run.get('exit_class') == 'timeout_stalled':
         return 'timeout_stalled'
     return {'active_clip': 'timeout_clipped', 'unknown': 'unknown_exit'}.get(kind, 'exec_failed')
+
+
+def _health_dimension(events, now, window_sec):
+    """Replay applicable (timestamp, bad) events without mutable health state."""
+    state = 'healthy'
+    expiry_ts = None
+    rolling = []
+    consecutive_success = 0
+    for ts, bad in events:
+        # The rolling window always contains the latest five applicable rows,
+        # including rows observed while degraded; neutral rows never enter it.
+        rolling = (rolling + [(ts, bad)])[-5:]
+        consecutive_success = 0 if bad else consecutive_success + 1
+        if state == 'degraded' and ts >= expiry_ts:
+            state = 'half_open'
+        if state == 'healthy':
+            if len(rolling) >= 5 and sum(item_bad for _, item_bad in rolling) >= 3:
+                trigger_ts = max(item_ts for item_ts, item_bad in rolling if item_bad)
+                expiry_ts = trigger_ts + window_sec
+                state = 'degraded'
+                # Two newest successes are early healing, including when the
+                # fifth observation completes an already-qualified window.
+                if consecutive_success >= 2:
+                    state, expiry_ts = 'healthy', None
+                elif ts >= expiry_ts:
+                    state = 'half_open'
+                    if not bad:
+                        state, expiry_ts = 'healthy', None
+        elif state == 'degraded':
+            if consecutive_success >= 2:
+                state, expiry_ts = 'healthy', None
+        else:  # half_open: exactly one applicable result settles the probe
+            if bad:
+                state, expiry_ts = 'degraded', ts + window_sec
+            else:
+                state, expiry_ts = 'healthy', None
+    if state == 'degraded' and now >= expiry_ts:
+        state = 'half_open'
+    elif state == 'half_open' and now < expiry_ts:
+        state = 'degraded'
+    cooldown = (max(0.0, expiry_ts - now) / 3600.0
+                if state == 'degraded' and expiry_ts is not None else 0.0)
+    return state, cooldown
+
+
+def evaluate_agent_health(rows, outcomes=None, now=None, window_sec=86400.0,
+                          trusted_only_quality=False):
+    """Reduce independent execution and rated-artifact health from ledger facts.
+
+    Rolling degradation requires five applicable observations and three failures.
+    Two consecutive successes heal early. Expiry permits a half-open probe; one
+    applicable success heals it and one attributable failure starts a fresh 24h.
+    """
+    cur = time.time() if now is None else float(now)
+    window = float(window_sec)
+    if not math.isfinite(cur) or not math.isfinite(window) or window <= 0:
+        raise ValueError('now and window_sec must be finite; window_sec must be positive')
+    execution, quality = [], []
+    for index, row in enumerate(rows or []):
+        if not isinstance(row, Mapping) or is_observation_only(row):
+            continue
+        ts = row.get('ts')
+        if (not isinstance(ts, (int, float)) or isinstance(ts, bool)
+                or not math.isfinite(ts)):
+            continue
+        event = (float(ts), index)
+        fact = execution_fact(row)
+        if fact in ('ok', 'ok_extended'):
+            execution.append((event, False))
+            label, _, trusted = trusted_outcome(row, outcomes)
+            if (label in OUTCOME_LABELS[:-1]
+                    and (not trusted_only_quality or trusted)):
+                quality.append((event, label != 'clean'))
+        elif classify_exit_kind(row) == 'hard_failure':
+            execution.append((event, True))
+    execution.sort(key=lambda item: item[0])
+    quality.sort(key=lambda item: item[0])
+    exec_events = [(ts, bad) for (ts, _), bad in execution]
+    qual_events = [(ts, bad) for (ts, _), bad in quality]
+    exec_state, exec_cooldown = _health_dimension(exec_events, cur, window)
+    qual_state, qual_cooldown = _health_dimension(qual_events, cur, window)
+    degraded = exec_state == 'degraded' or qual_state == 'degraded'
+    half_open = not degraded and (exec_state == 'half_open' or qual_state == 'half_open')
+    health_state = 'degraded' if degraded else ('half_open' if half_open else 'healthy')
+    return {
+        'exec_degraded': exec_state == 'degraded',
+        'qual_degraded': qual_state == 'degraded',
+        'degraded': degraded,
+        'exec_state': exec_state,
+        'qual_state': qual_state,
+        'health_state': health_state,
+        'recovery_probe_eligible': half_open,
+        'cooldown_hours_left': round(max(exec_cooldown, qual_cooldown), 2),
+        'exec_recent_n': len(exec_events[-5:]),
+        'exec_recent_bad': sum(bad for _, bad in exec_events[-5:]),
+        'qual_recent_n': len(qual_events[-5:]),
+        'qual_recent_bad': sum(bad for _, bad in qual_events[-5:]),
+    }
 
 
 def is_quality_eligible(run, outcome_rec=None) -> bool:
@@ -634,6 +755,78 @@ def run_self_tests():
     for value in HARD_FAILURES:
         check(f'hard failure {value}', classify_exit_kind(dict(exit_class=value, exit_code=0)) == 'hard_failure')
     check('neutral diagnoses override nonzero codes', all(classify_exit_kind(dict(exit_class=v, exit_code=1)) == 'neutral' for v in ('killed', 'quota', 'cancelled', 'canceled')))
+    check('E02: quota_hit plus generic hard failure is pool-neutral',
+          classify_exit_kind(dict(exit_class='timeout_stalled', exit_code=1, quota_hit=True)) == 'neutral'
+          and classify_infra_scope(dict(exit_class='error', quota_hit=True)) == 'pool_quota'
+          and execution_fact(dict(exit_class='error', quota_hit=True)) == 'neutral')
+    check('E03: exit 75 is pool-neutral before nonzero fallback',
+          classify_exit_kind(dict(exit_code=75)) == 'neutral'
+          and classify_infra_scope(dict(exit_code=75)) == 'pool_quota'
+          and execution_fact(dict(exit_code=75)) == 'neutral')
+    infra_scopes = {'auth': 'auth', 'auth_error': 'auth', 'install': 'install',
+                    'missing_cli': 'install', 'network': 'network', 'cancelled': 'cancelled',
+                    'canceled': 'cancelled', 'killed': 'cancelled', 'interrupted': 'cancelled',
+                    'quota_429': 'pool_quota'}
+    check('E04: auth/install/network/cancellation are neutral with exact scope',
+          all(classify_exit_kind(dict(exit_class=kind, exit_code=1)) == 'neutral'
+              and classify_infra_scope(dict(exit_class=kind, exit_code=1)) == scope
+              for kind, scope in infra_scopes.items())
+          and classify_infra_scope(dict(exit_class='ok')) is None
+          and classify_infra_scope(dict(exit_class='error', exit_code=130)) == 'cancelled')
+    health_now = 1800000000.0
+    def health_row(index, exit_class='ok', **extra):
+        return dict(run_id=f'health_{index}', ts=health_now - 1000 + index,
+                    exit_class=exit_class, exit_code=0 if exit_class == 'ok' else 1, **extra)
+    e05_rows = [health_row(i) for i in range(18)] + [health_row(18, 'error'), health_row(19, 'error')]
+    e05_health = evaluate_agent_health(e05_rows, now=health_now)
+    check('E05: eighteen unrated OK plus two errors never trigger a 24h ban',
+          not e05_health['degraded'] and e05_health['health_state'] == 'healthy'
+          and e05_health['exec_recent_n'] == 5 and e05_health['exec_recent_bad'] == 2
+          and e05_health['qual_recent_n'] == 0)
+    e06_rows = [health_row(30 + i) for i in range(5)]
+    e06_outcomes = {row['run_id']: {'label': label, 'source': 'user'}
+                    for row, label in zip(e06_rows, ('fail', 'rework', 'clean', 'takeover', 'clean'))}
+    e06_health = evaluate_agent_health(e06_rows, e06_outcomes, now=health_now)
+    check('E06: bad rated OK artifacts degrade quality only',
+          not e06_health['exec_degraded'] and e06_health['qual_degraded']
+          and e06_health['exec_recent_bad'] == 0 and e06_health['qual_recent_bad'] == 3)
+    e07_rows = [health_row(40), health_row(41), health_row(42, 'error'),
+                health_row(43, 'error'), health_row(44, 'error')]
+    e07_degraded = evaluate_agent_health(e07_rows, now=health_now)
+    e07_half_open = evaluate_agent_health(e07_rows, now=health_now + 86401)
+    probe_ts = health_now - 1000 + 44 + 86400 + 1
+    e07_success = evaluate_agent_health(e07_rows + [dict(health_row(45), ts=probe_ts)], now=probe_ts)
+    e07_failure = evaluate_agent_health(e07_rows + [dict(health_row(45, 'error'), ts=probe_ts)], now=probe_ts)
+    e07_neutral = evaluate_agent_health(e07_rows + [dict(health_row(45, 'network'), ts=probe_ts)], now=probe_ts)
+    check('E07: anchored 24h expiry enters half_open and permits one probe',
+          e07_degraded['exec_degraded'] and e07_degraded['cooldown_hours_left'] > 23
+          and e07_half_open['health_state'] == 'half_open' and not e07_half_open['degraded']
+          and e07_half_open['recovery_probe_eligible']
+          and e07_success['health_state'] == 'healthy' and e07_failure['health_state'] == 'degraded'
+          and 23.9 < e07_failure['cooldown_hours_left'] <= 24
+          and e07_neutral['health_state'] == 'half_open' and e07_neutral['recovery_probe_eligible'])
+    e07_early = evaluate_agent_health(e07_rows + [health_row(45), health_row(46)], now=health_now)
+    check('two consecutive applicable successes heal degradation early',
+          e07_early['health_state'] == 'healthy' and not e07_early['degraded'])
+    e09_probe = dict(health_row(45), ts=probe_ts)
+    e09_health = evaluate_agent_health(e07_rows + [e09_probe], now=probe_ts)
+    e09_qual = evaluate_agent_health(e06_rows + [health_row(55)], e06_outcomes, now=health_now)
+    qual_probe_ts = health_now + 86401
+    unrated_qual_probe = dict(health_row(56), ts=qual_probe_ts)
+    e09_qual_half_open = evaluate_agent_health(
+        e06_rows + [unrated_qual_probe], e06_outcomes, now=qual_probe_ts)
+    clean_qual_probe = dict(health_row(57), ts=qual_probe_ts)
+    clean_qual_outcomes = dict(e06_outcomes)
+    clean_qual_outcomes[clean_qual_probe['run_id']] = {'label': 'clean', 'source': 'user'}
+    e09_qual_healed = evaluate_agent_health(
+        e06_rows + [clean_qual_probe], clean_qual_outcomes, now=qual_probe_ts)
+    check('E09: unrated OK heals execution only and never invents quality recovery',
+          e09_health['exec_state'] == 'healthy' and e09_health['qual_recent_n'] == 0
+          and e09_qual['qual_degraded'] and e09_qual['qual_state'] == 'degraded'
+          and e09_qual['qual_recent_n'] == 5
+          and e09_qual_half_open['qual_state'] == 'half_open'
+          and e09_qual_half_open['health_state'] == 'half_open'
+          and e09_qual_healed['qual_state'] == 'healthy')
     check('running start, ok and fallback code semantics', classify_exit_kind(dict(ev='start')) == 'running' and classify_exit_kind(dict(exit_class='ok', exit_code=1)) == 'ok' and classify_exit_kind(dict(exit_code=0)) == 'ok' and classify_exit_kind(dict(exit_code=-15)) == 'hard_failure' and classify_exit_kind(dict(exit_class='lost', exit_code=1)) == 'unknown' and classify_exit_kind(dict(exit_code=True)) == 'unknown')
     run = dict(run_id='r1', outcome='clean', outcome_source='user')
     check('copied ledger trusted outcome', trusted_outcome(run) == ('clean', 'user', True))

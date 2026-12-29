@@ -124,6 +124,57 @@ def _sha256_text(text: str) -> str:
 # 1. Pure Ledger-Derived 24h Degraded Auto-Exclusion
 # ---------------------------------------------------------------------------
 
+def _runtime_health_rows(runs, agent_id, role, model_identity="", reg_mod=None):
+    canon_role = normalize_role(role)
+    norm_id = reg_mod.normalize_model_identity if reg_mod and hasattr(reg_mod, "normalize_model_identity") else (
+        lambda m, a="": str(m or "").strip().lower()
+    )
+    target_mid = norm_id(model_identity, "") if model_identity else ""
+    scoped = []
+    for row in runs:
+        if fleet_metrics.is_observation_only(row) or row.get("agent_id") != agent_id:
+            continue
+        if normalize_role(row.get("role")) != canon_role:
+            continue
+        if target_mid:
+            row_mid = norm_id(row.get("model") or "", row.get("adapter") or "")
+            if row_mid and row_mid != target_mid:
+                continue
+        scoped.append(row)
+    return scoped
+
+
+def has_active_recovery_probe(rows) -> bool:
+    """Return whether a matching active run already occupies the half-open probe.
+
+    Rows must be scoped to the same agent/role/model. Any active matching run is
+    a probe in HALF_OPEN; delegate ledger rows need no special marker.
+    """
+    return any(row.get("status") == "running" or row.get("ev") == "start"
+               or fleet_metrics.classify_exit_kind(row) == "running" for row in rows)
+
+
+def evaluate_runtime_health(
+    runs: List[Dict[str, Any]],
+    outcomes: Dict[str, Dict[str, Any]],
+    agent_id: str,
+    role: str,
+    model_identity: str = "",
+    *,
+    now: Optional[float] = None,
+    reg_mod=None,
+) -> Dict[str, Any]:
+    """Evaluate shared health plus the runtime's single half-open probe guard."""
+    scoped = _runtime_health_rows(runs, agent_id, role, model_identity, reg_mod)
+    health = fleet_metrics.evaluate_agent_health(
+        scoped, outcomes, now=now, window_sec=DEGRADED_WINDOW_SEC,
+        trusted_only_quality=True)
+    active_probe = health["health_state"] == "half_open" and has_active_recovery_probe(scoped)
+    health["recovery_probe_active"] = active_probe
+    health["recovery_probe_eligible"] = bool(health["recovery_probe_eligible"] and not active_probe)
+    return health
+
+
 def is_auto_degraded(
     runs: List[Dict[str, Any]],
     outcomes: Dict[str, Dict[str, Any]],
@@ -134,67 +185,10 @@ def is_auto_degraded(
     now: Optional[float] = None,
     reg_mod=None,
 ) -> Tuple[bool, float]:
-    """Pure check over ledger + outcomes: >=2 bad in latest 5 informative runs within 24h.
-
-    Never writes state files. Keyed on (agent_id, canonical_role) filtered to current model_identity.
-    Returns (degraded: bool, cooldown_hours_left: float).
-    """
-    cur = time.time() if now is None else float(now)
-    canon_role = normalize_role(role)
-    norm_id = reg_mod.normalize_model_identity if reg_mod and hasattr(reg_mod, "normalize_model_identity") else (
-        lambda m, a="": str(m or "").strip().lower()
-    )
-    target_mid = norm_id(model_identity, "") if model_identity else ""
-
-    informative: List[Tuple[float, bool]] = []
-    for row in runs:
-        if fleet_metrics.is_observation_only(row):
-            continue
-        if row.get("agent_id") != agent_id:
-            continue
-        if normalize_role(row.get("role")) != canon_role:
-            continue
-        if row.get("status") == "running" or row.get("ev") == "start":
-            continue
-        if row.get("quota_hit") or row.get("exit_code") == 75:
-            continue
-        if target_mid:
-            row_mid = norm_id(row.get("model") or "", row.get("adapter") or "")
-            if row_mid and row_mid != target_mid:
-                continue
-        ts = row.get("ts")
-        if not isinstance(ts, (int, float)) or isinstance(ts, bool):
-            continue
-        label, _, trusted = fleet_metrics.trusted_outcome(row, outcomes)
-        exit_class = str(row.get("exit_class") or "")
-        exit_kind = fleet_metrics.classify_exit_kind(row)
-
-        if trusted:
-            informative.append((float(ts), label in BAD_LABELS))
-            continue
-        # Neutral exits (killed/canceled/cancelled/quota), active clips, in-flight and unknown diagnoses
-        # carry no quality evidence even with a nonzero wrapper exit code: never auto-degrade on them.
-        if exit_kind in ("active_clip", "neutral", "running", "unknown") and exit_class not in HARD_FAIL_CLASSES:
-            continue
-        # Genuine hard execution failure is bad; unrated ok exit is neutral (not quality proof).
-        if exit_kind == "hard_failure" or exit_class in HARD_FAIL_CLASSES:
-            informative.append((float(ts), True))
-
-    informative.sort(key=lambda item: item[0], reverse=True)
-    recent = informative[:5]
-    # Two failures must both fall inside the 24h window (a week-old failure plus a fresh one is not enough).
-    bad_ts = sorted((ts for ts, is_bad in recent if is_bad and (cur - ts) <= DEGRADED_WINDOW_SEC), reverse=True)
-    if len(bad_ts) < 2:
-        return (False, 0.0)
-    age_s = cur - bad_ts[0]
-    if age_s < 0 or age_s >= DEGRADED_WINDOW_SEC:
-        return (False, 0.0)
-    # Eligibility returns as soon as fewer than two bad runs remain inside the 24h window, i.e. when the
-    # SECOND-most-recent qualifying failure ages out - not when the newest one does.
-    remaining_s = bad_ts[1] + DEGRADED_WINDOW_SEC - cur
-    if remaining_s <= 0:
-        return (False, 0.0)
-    return (True, round(remaining_s / 3600.0, 2))
+    """Backward-compatible tuple view of the shared execution/quality reducer."""
+    health = evaluate_runtime_health(
+        runs, outcomes, agent_id, role, model_identity, now=now, reg_mod=reg_mod)
+    return health["degraded"], health["cooldown_hours_left"]
 
 
 # ---------------------------------------------------------------------------
@@ -1169,6 +1163,15 @@ def cmd_run(
     routes = reg_data.get("routes") or {}
 
     degraded_skipped: List[str] = []
+    recovery_probe = False
+
+    def admission_health(aid, model):
+        deg, hrs = is_auto_degraded(
+            runs, outcomes, aid, role, model or "", now=now, reg_mod=reg_mod)
+        health = None if deg else evaluate_runtime_health(
+            runs, outcomes, aid, role, model or "", now=now, reg_mod=reg_mod)
+        return deg, hrs, health
+
     pinned_meta = _read_session_pin(args.session)
     chosen_agent = args.agent or (pinned_meta.get("agent_id") if pinned_meta else None) or plan.get("agent_id")
     pinned_thinking = (pinned_meta.get("thinking") or None) if (pinned_meta and pinned_meta.get("agent_id")) else None
@@ -1176,9 +1179,12 @@ def cmd_run(
 
     if not args.agent and not (pinned_meta and pinned_meta.get("agent_id")) and chosen_agent:
         acfg = agents.get(chosen_agent) or {}
-        deg, hrs = is_auto_degraded(runs, outcomes, chosen_agent, role, acfg.get("model") or "", now=now, reg_mod=reg_mod)
-        if deg:
-            degraded_skipped.append(f"{chosen_agent} ({hrs}h)")
+        deg, hrs, health = admission_health(chosen_agent, acfg.get("model") or "")
+        recovery_probe = bool(health and health["recovery_probe_eligible"])
+        probe_busy = bool(health and health["health_state"] == "half_open"
+                          and not health["recovery_probe_eligible"])
+        if deg or probe_busy:
+            degraded_skipped.append(f"{chosen_agent} ({hrs}h{' probe-active' if probe_busy else ''})")
             # Same capability floor as the primary plan: explicit --complexity-tier or an owns/damage
             # escalation re-gates the replacement (L4 -> Tier 4 only), so a degraded flagship never
             # silently downgrades to a lower-tier executor.
@@ -1206,12 +1212,15 @@ def cmd_run(
                 c = by_pid.get(pid)
                 if not c:
                     continue
-                c_deg, c_hrs = is_auto_degraded(runs, outcomes, c["agent_id"], role, c.get("model_identity") or "", now=now, reg_mod=reg_mod)
-                if not c_deg:
+                c_deg, c_hrs, c_health = admission_health(c["agent_id"], c.get("model_identity") or "")
+                c_probe_busy = bool(c_health and c_health["health_state"] == "half_open"
+                                    and not c_health["recovery_probe_eligible"])
+                if not c_deg and not c_probe_busy:
                     replacement = c
+                    recovery_probe = bool(c_health and c_health["recovery_probe_eligible"])
                     break
                 if c["agent_id"] != chosen_agent:
-                    degraded_skipped.append(f"{c['agent_id']} ({c_hrs}h)")
+                    degraded_skipped.append(f"{c['agent_id']} ({c_hrs}h{' probe-active' if c_probe_busy else ''})")
             if replacement is None:
                 print(f"agent-runtime: all eligible executors for '{role}' are 24h-degraded: {', '.join(degraded_skipped)}", file=sys.stderr)
                 return 3
@@ -1219,7 +1228,11 @@ def cmd_run(
             chosen_thinking = replacement.get("thinking") or ""
     elif chosen_agent:
         acfg = agents.get(chosen_agent) or {}
-        deg, hrs = is_auto_degraded(runs, outcomes, chosen_agent, role, acfg.get("model") or "", now=now, reg_mod=reg_mod)
+        deg, hrs, health = admission_health(chosen_agent, acfg.get("model") or "")
+        recovery_probe = bool(health and health["recovery_probe_eligible"])
+        if health and health["health_state"] == "half_open" and not health["recovery_probe_eligible"]:
+            print(f"agent-runtime: explicit agent '{chosen_agent}' already has an active recovery probe on '{role}'", file=sys.stderr)
+            return 3
         if deg:
             print(f"agent-runtime: WARNING explicit agent '{chosen_agent}' is 24h-degraded on '{role}' ({hrs}h left)", file=sys.stderr)
 
@@ -1348,6 +1361,7 @@ def cmd_run(
                 "planned_inspector": (plan.get("inspector") or {}).get("pair_id") if isinstance(plan.get("inspector"), dict) else None,
                 "label": args.label or "",
                 "exit_code": rc,
+                "recovery_probe": recovery_probe,
             },
         )
     except Exception:
@@ -1364,6 +1378,7 @@ def cmd_run(
             "planned_inspector": insp_pair,
             "inspection_required": bool(plan.get("inspection_required")),
             "degraded_skipped": degraded_skipped,
+            "recovery_probe": recovery_probe,
             "exit_code": rc,
             "quota_handoff": rc == 75,
             "failed_over": failed_over,
@@ -1384,6 +1399,7 @@ def cmd_run(
         "exit_code": rc,
         "quota_handoff": rc == 75,
         "failed_over": failed_over,
+        "recovery_probe": recovery_probe,
         "inspection_required": bool(plan.get("inspection_required")),
         "planned_inspector": insp_pair,
         "artifact_patch": budget_mod._run_artifact(run_id, "artifact.patch"),
@@ -1620,10 +1636,9 @@ def run_self_tests() -> int:
     deg1, hrs1 = is_auto_degraded(runs, outcomes, "spark", "project-coding", "muse-spark-1.3", now=now)
     deg_old, _ = is_auto_degraded(runs, outcomes, "spark", "project-coding", "muse-spark-1.3", now=now + 90000)
     deg_new_model, _ = is_auto_degraded(runs, outcomes, "spark", "project-coding", "muse-spark-2.0", now=now)
-    # Bad runs sit at -1h (rework) and -30m (fail): eligibility returns when the OLDER one ages out in 23h.
-    check("is_auto_degraded triggers on 2 bad in last 5 within 24h and ignores quota/active-clip/unrated-ok",
-          deg1 is True and 22.9 < hrs1 <= 23.1)
-    check("is_auto_degraded expires cleanly after 24h and isolates upgraded model identities",
+    check("is_auto_degraded requires five applicable rows and three failures; two rated bad artifacts are insufficient",
+          deg1 is False and hrs1 == 0.0)
+    check("is_auto_degraded remains healthy after 24h and isolates upgraded model identities",
           deg_old is False and deg_new_model is False)
 
     # 1b. All three real active clip classes are neutral; hard failures still degrade.
@@ -1655,10 +1670,9 @@ def run_self_tests() -> int:
     single_hard_res = is_auto_degraded(
         deg_rows("hard_one", ["error"], 1, first_age=3000) + deg_rows("clip_one", clip_classes, 142, first_age=600),
         {}, "spark", "project-coding", "muse-spark-1.3", now=now)
-    check("is_auto_degraded still degrades on timeout_stalled and error; clips neither count as bad nor displace them",
-          all(res[0] is True and 23.0 < res[1] <= 24.0 for res in hard_results.values())
-          and interleaved_res[0] is True and 23.0 < interleaved_res[1] <= 24.0
-          and single_hard_res == (False, 0.0))
+    check("two timeout_stalled/error rows alone cannot degrade; clips remain excluded",
+          all(res == (False, 0.0) for res in hard_results.values())
+          and interleaved_res == (False, 0.0) and single_hard_res == (False, 0.0))
 
     # 1c. Neutral exits (killed/canceled/cancelled/quota) with nonzero wrapper codes never degrade an agent,
     # whether or not a copied ledger "auto-exit fail" label is present; trusted user ratings still count.
@@ -1681,8 +1695,8 @@ def run_self_tests() -> int:
     user_fail_neutral = is_auto_degraded(
         neutral_rows[:2], {r["run_id"]: {"label": "fail", "source": "user"} for r in neutral_rows[:2]},
         "spark", "project-coding", "muse-spark-1.3", now=now)
-    check("is_auto_degraded still honors explicit trusted user fail ratings on neutral exits",
-          user_fail_neutral[0] is True and 23.0 < user_fail_neutral[1] <= 24.0)
+    check("trusted ratings on neutral exits remain outside artifact-quality health",
+          user_fail_neutral == (False, 0.0))
 
     # 1d. 24h window needs two failures *inside* 24h: a week-old failure plus one fresh failure is not degraded.
     week_old = deg_rows("week_old", ["error"], 1, first_age=7 * 86400)
@@ -1696,8 +1710,8 @@ def run_self_tests() -> int:
                                   {}, "spark", "project-coding", "muse-spark-1.3", now=now)
     check("is_auto_degraded ignores 1 failure 7d ago + 1 failure 1h ago (needs 2 failures within 24h)",
           stale_pair == (False, 0.0) and trusted_stale_pair == (False, 0.0))
-    check("is_auto_degraded still degrades once two failures fall inside 24h despite an older failure",
-          fresh_pair[0] is True and 21.9 < fresh_pair[1] <= 22.1)
+    check("three total execution failures still do not meet the five-observation minimum",
+          fresh_pair == (False, 0.0))
 
     # 1e. Cooldown remaining tracks the SECOND-most-recent failure: eligibility recovers the moment the older
     # of the two ages out of the 24h window, not when the newest one does.
@@ -1707,10 +1721,9 @@ def run_self_tests() -> int:
     spread_after = is_auto_degraded(spread_rows, {}, "spark", "project-coding", "muse-spark-1.3", now=now + 3601)
     triple_rows = spread_rows + deg_rows("spread_mid", ["error"], 1, first_age=12 * 3600)
     triple_res = is_auto_degraded(triple_rows, {}, "spark", "project-coding", "muse-spark-1.3", now=now)
-    check("is_auto_degraded reports ~1h cooldown for failures 23h and 1h ago (older failure ages out first), "
-          "recovers right after, and keys a third failure off the 2nd-most-recent",
-          spread_res[0] is True and 0.9 < spread_res[1] <= 1.1 and spread_after == (False, 0.0)
-          and triple_res[0] is True and 11.9 < triple_res[1] <= 12.1)
+    check("two or three failures without five applicable observations never start a cooldown",
+          spread_res == (False, 0.0) and spread_after == (False, 0.0)
+          and triple_res == (False, 0.0))
 
     # 1f. Observation-only native rows never degrade, even as hard failures / trusted fails.
     native_bad = [
@@ -1727,6 +1740,56 @@ def run_self_tests() -> int:
     check("runtime degradation ignores native failures",
           is_auto_degraded(native_bad, native_outcomes, "spark", "project-coding", "muse-spark-1.3", now=now) == (False, 0.0)
           and is_auto_degraded(runs + native_bad, {**outcomes, **native_outcomes}, "spark", "project-coding", "muse-spark-1.3", now=now) == (deg1, hrs1))
+
+    # 1g. Frozen five-run/three-failure reducer, early healing and HALF_OPEN probes.
+    def frozen_rows(prefix, classes):
+        return [{"run_id": f"{prefix}_{i}", "agent_id": "spark", "role": "project-coding",
+                 "model": "muse-spark-1.3", "ts": now - 1000 + i, "exit_class": cls,
+                 "exit_code": 0 if cls == "ok" else 1} for i, cls in enumerate(classes)]
+
+    frozen = frozen_rows("frozen", ["ok", "ok", "error", "error", "error"])
+    frozen_health = evaluate_runtime_health(frozen, {}, "spark", "project-coding", "muse-spark-1.3", now=now)
+    frozen_repeat = evaluate_runtime_health(frozen, {}, "spark", "project-coding", "muse-spark-1.3", now=now + 3600)
+    check("shared runtime reducer triggers only on 3 bad among 5 applicable executions and anchors cooldown",
+          frozen_health["exec_degraded"] and not frozen_health["qual_degraded"]
+          and frozen_health["exec_recent_n"] == 5 and frozen_health["exec_recent_bad"] == 3
+          and 23 < frozen_health["cooldown_hours_left"] <= 24
+          and frozen_repeat["cooldown_hours_left"] < frozen_health["cooldown_hours_left"])
+    early_rows = frozen + frozen_rows("early", ["ok", "ok"])
+    for i, row in enumerate(early_rows[-2:]):
+        row["ts"] = now - 100 + i
+    check("two consecutive unrated OK executions heal execution degradation early",
+          evaluate_runtime_health(early_rows, {}, "spark", "project-coding", "muse-spark-1.3", now=now)["health_state"] == "healthy")
+    expired = now + 86401
+    half_open = evaluate_runtime_health(frozen, {}, "spark", "project-coding", "muse-spark-1.3", now=expired)
+    success_probe = dict(frozen_rows("probe_ok", ["ok"])[0], ts=expired)
+    failed_probe = dict(frozen_rows("probe_bad", ["error"])[0], ts=expired)
+    neutral_probe = dict(frozen_rows("probe_neutral", ["network"])[0], ts=expired)
+    healed = evaluate_runtime_health(frozen + [success_probe], {}, "spark", "project-coding", "muse-spark-1.3", now=expired)
+    refailed = evaluate_runtime_health(frozen + [failed_probe], {}, "spark", "project-coding", "muse-spark-1.3", now=expired)
+    infra_probe = evaluate_runtime_health(frozen + [neutral_probe], {}, "spark", "project-coding", "muse-spark-1.3", now=expired)
+    check("E07: post-expiry runtime health is half_open; success heals, failure re-degrades, infra stays neutral",
+          half_open["health_state"] == "half_open" and half_open["recovery_probe_eligible"]
+          and not half_open["degraded"] and healed["health_state"] == "healthy"
+          and refailed["health_state"] == "degraded" and refailed["cooldown_hours_left"] == 24.0
+          and infra_probe["health_state"] == "half_open" and infra_probe["recovery_probe_eligible"])
+    active_probe = dict(success_probe, ev="start", exit_class="running", exit_code=None, status="running")
+    busy = evaluate_runtime_health(frozen + [active_probe], {}, "spark", "project-coding", "muse-spark-1.3", now=expired)
+    check("E08: concurrent HALF_OPEN requests admit at most one active recovery probe",
+          half_open["recovery_probe_eligible"] and busy["recovery_probe_active"]
+          and not busy["recovery_probe_eligible"]
+          and sum((half_open["recovery_probe_eligible"], busy["recovery_probe_eligible"])) == 1)
+    quality_rows = frozen_rows("qual", ["ok"] * 5)
+    quality_outcomes = {row["run_id"]: {"label": label, "source": "user"}
+                        for row, label in zip(quality_rows, ("fail", "rework", "clean", "takeover", "fail"))}
+    quality_health = evaluate_runtime_health(quality_rows, quality_outcomes, "spark", "project-coding", "muse-spark-1.3", now=now)
+    unrated_new = dict(frozen_rows("unrated_quality_probe", ["ok"])[0], ts=now)
+    quality_after_unrated = evaluate_runtime_health(
+        quality_rows + [unrated_new], quality_outcomes, "spark", "project-coding", "muse-spark-1.3", now=now)
+    check("E06/E09: rated bad OK affects quality only; an unrated OK cannot heal quality or invent a rating",
+          quality_health["qual_degraded"] and not quality_health["exec_degraded"]
+          and quality_after_unrated["qual_degraded"] and quality_after_unrated["qual_recent_n"] == 5
+          and quality_after_unrated["exec_recent_bad"] == 0)
 
     # 2. parse_inspector_verdict tests
     v_last = parse_inspector_verdict('Example:\n```json\n{"verdict":"rework","findings":[]}\n```\nFinal:\n```json\n{"verdict":"rework","findings":[{"severity":"major","location":"a.py:12","summary":"race"}]}\n```')

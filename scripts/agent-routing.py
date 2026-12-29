@@ -1265,19 +1265,14 @@ def _runtime_budget(candidate, role, override, cfg=None):
                      timeout_risk_at_budget=_survival(model, budget), expected_occupied_s=occupied)
 
 
-def _evidence(rows, outcomes, tier, prior_dur, prior_api, prior_clean=None, timeout_model=None):
+def _evidence(rows, outcomes, tier, prior_dur, prior_api, prior_clean=None, timeout_model=None, now=None):
     rows = [row for row in rows if not fleet_metrics.is_observation_only(row)]
     total = len(rows)
     rows = [row for row in rows if _exit_kind(row) != 'running']
-    rated = [row for row in rows if _label(row, outcomes) in ('clean', 'rework', 'takeover', 'fail')]
-    clean = sum(_label(row, outcomes) == 'clean' for row in rated)
-    unrated_rows = [row for row in rows if _label(row, outcomes) not in ('clean', 'rework', 'takeover', 'fail')]
+    rated_labels = ('clean', 'rework', 'takeover', 'fail')
+    rated = [row for row in rows if _label(row, outcomes) in rated_labels]
+    unrated_rows = [row for row in rows if _label(row, outcomes) not in rated_labels]
     unrated_bad = sum(_bad_exit(row) for row in unrated_rows)
-    # Unrated successes are runtime evidence, not quality evidence: they cannot
-    # displace rated bad outcomes or hard failures from the recent-five window.
-    recent = sorted((row for row in rows if _label(row, outcomes) in ('clean', 'rework', 'takeover', 'fail')
-                     or _bad_exit(row)), key=lambda row: row.get('ts', 0), reverse=True)[:5]
-    bad = [_label(row, outcomes) in ('fail', 'rework', 'takeover') or _bad_exit(row) for row in recent]
     trusted_rated_n = sum(fleet_metrics.trusted_outcome(row, outcomes)[2] for row in rated)
     costs = [row.get('cost_api_eq') for row in rows if _number(row.get('cost_api_eq'))]
     api = _median(costs)
@@ -1287,32 +1282,38 @@ def _evidence(rows, outcomes, tier, prior_dur, prior_api, prior_clean=None, time
     clustered_n = sum(1 for r in rows if isinstance(r.get('parent_conv_id'), str)
                       and str(r.get('parent_conv_id')).strip())
     base_prior = max(0.35, min(0.98, prior_clean if _number(prior_clean) else TIER_PRIORS.get(tier, TIER_PRIORS[1])))
-    # Execution reliability and artifact quality have separate evidence. Hard
-    # failures count only as execution failures, even with an auto-exit label.
+    # Execution, artifact quality, and infrastructure are strictly partitioned.
+    # In particular active clips and neutral exits never become rated artifacts.
     exec_ok = sum(fleet_metrics.execution_fact(row) in ('ok', 'ok_extended') for row in rows)
     exec_fail = sum(_bad_exit(row) for row in rows)
-    rated_art = [row for row in rated if not _bad_exit(row)]
-    rated_ok_art = sum(fleet_metrics.execution_fact(row) in ('ok', 'ok_extended') for row in rated_art)
+    rated_art = [row for row in rated if fleet_metrics.execution_fact(row) in ('ok', 'ok_extended')]
+    rated_ok_art = len(rated_art)
     art_clean = sum(_label(row, outcomes) == 'clean' for row in rated_art)
+    unrated_ok = sum(fleet_metrics.execution_fact(row) in ('ok', 'ok_extended') for row in unrated_rows)
     p_exec_prior, p_art_prior = base_prior ** 0.35, base_prior ** 0.65
     p_exec = (K0 * p_exec_prior + exec_ok) / (K0 + exec_ok + exec_fail)
     p_art = (K0 * p_art_prior + art_clean) / (K0 + len(rated_art))
     p_clean = base_prior if exec_ok == 0 and exec_fail == 0 and not rated_art else p_exec * p_art
     runtime = _runtime_evidence(rows, prior_dur, timeout_model or
                                 dict(prior_weight=K0, target_tail_probability=0.10))
+    health = fleet_metrics.evaluate_agent_health(rows, outcomes, now=now)
+    health_payload = dict(health)
+    health_cooldown = health_payload.pop('cooldown_hours_left')
     return dict(
-        n=n, in_flight_n=total - n, rated_n=rn, trusted_rated_n=trusted_rated_n, clean_count=clean,
+        n=n, local_run_count=n, in_flight_n=total - n, rated_n=rn,
+        local_rated_count=len(rated_art), trusted_rated_n=trusted_rated_n, clean_count=art_clean,
         conv_n=len(conv_ids), unclustered_n=n - clustered_n,
-        fail_or_rework_count=sum(_label(row, outcomes) in ('fail', 'rework') for row in rated),
-        bad_rated_count=sum(_label(row, outcomes) in ('fail', 'rework', 'takeover') for row in rated),
-        unrated_bad_count=unrated_bad, recent_n=len(recent), recent_bad=sum(bad),
-        degraded=len(recent) >= 2 and sum(bad) >= 2,
+        fail_or_rework_count=sum(_label(row, outcomes) in ('fail', 'rework') for row in rated_art),
+        bad_rated_count=sum(_label(row, outcomes) in ('fail', 'rework', 'takeover') for row in rated_art),
+        unrated_bad_count=unrated_bad, recent_n=health['exec_recent_n'],
+        recent_bad=health['exec_recent_bad'], health_cooldown_hours_left=health_cooldown, **health_payload,
         active_timeout_count=sum(_exit_kind(row) == 'active_clip' for row in rows),
-        hard_failure_count=exec_fail,
+        hard_failure_count=exec_fail, exec_ok_count=exec_ok, unrated_ok_count=unrated_ok,
         unknown_exit_count=sum(_exit_kind(row) == 'unknown' for row in rows),
         evidence='prior' if n == 0 else ('low_n' if n < 20 else 'established'),
-        clean_rate=clean / rn if rn else None, api_eq_p50_usd=api, priced_n=len(costs),
-        p_clean=p_clean, p_exec=p_exec, p_artifact_clean=p_art, exec_ok_count=exec_ok,
+        clean_rate=art_clean / len(rated_art) if rated_art else None,
+        api_eq_p50_usd=api, priced_n=len(costs),
+        p_clean=p_clean, p_exec=p_exec, p_artifact_clean=p_art,
         quality_coverage=rated_ok_art / exec_ok if exec_ok else None, **runtime,
         base_api_eq_usd=(K0 * prior_api + len(costs) * api) / (K0 + len(costs)) if api is not None else prior_api,
     )
@@ -2511,7 +2512,7 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
             prior_p = max(0.35, min(0.98, TIER_PRIORS.get(tier, TIER_PRIORS[1]) + q_delta))
             evidence = _evidence(rows, outcomes, tier, _prior_duration(profile, role, inherit) * dur_scale,
                                  profile['prior_api_eq_usd'] * qw_scale, prior_clean=prior_p,
-                                 timeout_model=defaults['timeout_model'])
+                                 timeout_model=defaults['timeout_model'], now=cur)
             pool_econ = pool_econ_map[pool]
             billing = agent.get('billing_mode') or pool_econ['billing_mode']
             if isinstance(billing, dict):
@@ -3557,6 +3558,20 @@ def run_self_tests():
         check('A2: two hard failures preserve the failure penalty',
               math.isclose(q_failed['p_clean'], 0.615)
               and q_failed['exec_ok_count'] == 0 and q_failed['quality_coverage'] is None)
+        check('E10: unrated execution evidence exposes runs and zero applicable ratings',
+              q_unrated['local_run_count'] == 100 and q_unrated['local_rated_count'] == 0
+              and q_unrated['unrated_ok_count'] == 98 and q_unrated['exec_ok_count'] == 98
+              and q_unrated['n'] == 100 and q_unrated['rated_n'] == 0)
+        infra_rows = [run(exit_class='error', exit_code=1, quota_hit=True),
+                      run(exit_code=75), run(exit_class='auth', exit_code=1),
+                      run(exit_class='install', exit_code=1), run(exit_class='network', exit_code=1),
+                      run(exit_class='cancelled', exit_code=1)]
+        infra_evidence = _evidence(infra_rows, {}, 2, 120, 0.08)
+        check('E02/E03/E04: infrastructure-neutral rows receive zero execution or artifact penalty',
+              infra_evidence['p_clean'] == 0.82 and infra_evidence['p_exec'] == 0.82 ** 0.35
+              and infra_evidence['exec_ok_count'] == infra_evidence['hard_failure_count'] == 0
+              and infra_evidence['local_rated_count'] == infra_evidence['unrated_bad_count'] == 0
+              and not infra_evidence['degraded'])
         for label in ('rework', 'fail'):
             q_bad = quality(10, label=label)
             check('A2: successful executions with ten ' + label + ' artifacts penalize artifact quality',
@@ -3596,14 +3611,16 @@ def run_self_tests():
         successful_ratings[1].update(outcome='clean', outcome_source='inspector')
         full_coverage = _evidence(successful_ratings + compatible_ratings, {}, 2, 120, 0.08)
         no_coverage = _evidence(compatible_ratings, {}, 2, 120, 0.08)
-        check('audit #3: trusted clipped/neutral ratings retain artifact evidence without inflating OK coverage',
+        check('E01: clipped/neutral ratings never enter rated_art or OK coverage',
               partial_coverage['quality_coverage'] == 0.5 and full_coverage['quality_coverage'] == 1.0
               and no_coverage['quality_coverage'] is None
               and partial_coverage['exec_ok_count'] == full_coverage['exec_ok_count'] == 2
               and partial_coverage['rated_n'] == 3 and full_coverage['rated_n'] == 4
-              and no_coverage['rated_n'] == 2
-              and math.isclose(partial_coverage['p_artifact_clean'], (6 * 0.82 ** 0.65 + 2) / 9)
-              and math.isclose(no_coverage['p_artifact_clean'], (6 * 0.82 ** 0.65 + 1) / 8))
+              and no_coverage['rated_n'] == 2 and no_coverage['local_rated_count'] == 0
+              and partial_coverage['local_rated_count'] == 1 and full_coverage['local_rated_count'] == 2
+              and math.isclose(partial_coverage['p_artifact_clean'], (6 * 0.82 ** 0.65 + 1) / 7)
+              and math.isclose(full_coverage['p_artifact_clean'], (6 * 0.82 ** 0.65 + 2) / 8)
+              and math.isclose(no_coverage['p_artifact_clean'], 0.82 ** 0.65))
         ignored_exits = [run(exit_class=diagnosis, exit_code=142, outcome='fail', outcome_source='auto-exit')
                          for diagnosis in ('timeout_working', 'timeout_generating', 'timeout_in_tool',
                                            'cancelled', 'canceled', 'killed', 'quota', 'unknown')]
@@ -3625,7 +3642,8 @@ def run_self_tests():
               _label(unknown_auto, {}) == _label(dict(unknown_auto, outcome=None), unknown_override) == 'unrated'
               and _evidence([unknown_auto], unknown_override, 2, 120, 0.08)['p_clean'] == 0.82
               and trusted_unknown['rated_n'] == trusted_unknown['trusted_rated_n'] == 1
-              and trusted_unknown['p_clean'] < 0.82 and trusted_unknown['hard_failure_count'] == 0)
+              and trusted_unknown['local_rated_count'] == 0 and trusted_unknown['p_clean'] == 0.82
+              and trusted_unknown['hard_failure_count'] == 0)
 
         # A4: isolated overlays exercise shared-account safety and burn calibration.
         def overlay(primary, alias=None, *, focused=False, simulate=False):
@@ -4960,11 +4978,10 @@ def run_self_tests():
         outcomes[rows[0]['run_id']] = {'label': 'clean', 'source': 'user'}
         outcomes[rows[1]['run_id']] = {'label': 'rework', 'source': 'user'}
         user_clips = candidate(evaluate(), 'scout', 'haiku:high')
-        check('active clips retain explicit user quality ratings only',
-              user_clips['rated_n'] == 2 and user_clips['clean_count'] == 1
-              and user_clips['recent_n'] == 2 and user_clips['recent_bad'] == 1
-              and math.isclose(user_clips['p_clean'], haiku_prior['p_clean'] ** 0.35
-                               * (6 * haiku_prior['p_clean'] ** 0.65 + 1) / 8))
+        check('E01: rated active clips retain legacy label counts but never become artifact evidence',
+              user_clips['rated_n'] == 2 and user_clips['clean_count'] == 0
+              and user_clips['local_rated_count'] == 0 and user_clips['recent_n'] == 0
+              and user_clips['recent_bad'] == 0 and user_clips['p_clean'] == haiku_prior['p_clean'])
         outcomes[rows[0]['run_id']] = {'label': 'fail'}
         check('sourceless active-clip labels cannot masquerade as user ratings', _label(rows[0], outcomes) == 'unrated')
         # Neutral exits (killed/canceled/cancelled/quota) with nonzero codes never degrade or auto-fail quality labels.
@@ -5002,25 +5019,27 @@ def run_self_tests():
               and one_hard['hard_failure_count'] == 1)
         rows.clear()
         outcomes.clear()
-        rows.extend([run(exit_class='error', exit_code=1), run(exit_class='timeout_stalled', exit_code=142)])
+        rows.extend([run(exit_class='error', exit_code=1), run(exit_class='error', exit_code=1),
+                     run(exit_class='timeout_stalled', exit_code=142),
+                     run(exit_class='ok'), run(exit_class='ok')])
         for diagnosis in ('timeout_working', 'timeout_in_tool', 'timeout_generating', 'cancelled', 'quota', 'unknown', 'lost', ''):
             row = run(exit_class=diagnosis, exit_code=142 if diagnosis else None)
             row['ts'] = now  # All these neutral/unknown exits are newer than the hard failures.
             rows.append(row)
         degraded = candidate(evaluate(), 'scout', 'haiku:high')
-        check('unrated active, cancelled, quota and unknown exits do not displace recent hard failures',
-              degraded['degraded'] and degraded['recent_n'] == degraded['recent_bad'] == 2
-              and degraded['hard_failure_count'] == degraded['unrated_bad_count'] == 2
-              and degraded['unknown_exit_count'] == 3 and math.isclose(degraded['p_clean'], 6 * haiku_prior['p_clean'] / 8))
+        check('unrated active, cancelled, quota and unknown exits do not enter the execution-health window',
+              degraded['degraded'] and degraded['recent_n'] == 5 and degraded['recent_bad'] == 3
+              and degraded['hard_failure_count'] == degraded['unrated_bad_count'] == 3
+              and degraded['unknown_exit_count'] == 3 and degraded['p_clean'] < haiku_prior['p_clean'])
         check('exit diagnoses take precedence over nonzero wrapper codes; legacy codes still work',
               not _bad_exit(dict(exit_class='quota', exit_code=75))
               and not _bad_exit(dict(exit_class='timeout_generating', exit_code=142))
               and not _bad_exit(dict(exit_class='unknown', exit_code=1))
               and _bad_exit(dict(exit_code=1)) and _bad_exit(dict(exit_code=-15)))
         explicit_bad = [dict(run_id=str(i), exit_class='timeout_working', ts=i) for i in range(2)]
-        check('two explicit user fail/rework ratings still degrade active clips',
-              _evidence(explicit_bad, {'0': {'label': 'fail', 'source': 'user'},
-                                       '1': {'label': 'rework', 'source': 'user'}}, 1, 20, 0.08)['degraded'])
+        check('E01: explicit user fail/rework ratings on active clips still cannot degrade artifact quality',
+              not _evidence(explicit_bad, {'0': {'label': 'fail', 'source': 'user'},
+                                           '1': {'label': 'rework', 'source': 'user'}}, 1, 20, 0.08)['degraded'])
         rows.clear()
         for run_role in ('project-coding', 'write', 'review', 'audit', 'advisor', 'brainstorm', 'unknown', '', None):
             rows.append(run('sol', role=run_role, exit_class='ok', duration_s=40))
@@ -5132,9 +5151,13 @@ def run_self_tests():
         check('sub-default thinking on T2+ roles lowers quality prior', sol_lo['p_clean'] < sol_hi['p_clean'] and sol_lo['qw'] < sol_hi['qw'])
         rows.clear()
         outcomes.clear()
-        rows.extend([run(exit_class='timeout_stalled', exit_code=142), run(exit_class='error')])
+        rows.extend([run(exit_class='timeout_stalled', exit_code=142),
+                     run(exit_class='error'), run(exit_class='error'),
+                     run(exit_class='ok'), run(exit_class='ok')])
         bad = candidate(evaluate(), 'scout', 'haiku:high')
-        check('rolling errors demote quality and disable exploration', bad['degraded'] and bad['recent_bad'] == 2 and bad['p_clean'] < c['p_clean'] and not bad['is_trial'])
+        check('three execution failures in five applicable runs demote health and disable exploration',
+              bad['degraded'] and bad['exec_degraded'] and not bad['qual_degraded']
+              and bad['recent_bad'] == 3 and bad['p_clean'] < c['p_clean'] and not bad['is_trial'])
         check('degraded multipliers apply only to rework/quality, not timeout segments',
               math.isclose(bad['ec']['rework'], (1 - bad['timeout_risk_at_budget']) * (1 - bad['p_clean']) * (bad['escalation_target_base_cost'] + ROLES['scout']['bad_outcome_usd']) * 1.5)
               and math.isclose(bad['loss']['quality'], (1 - _survival(bad['duration_model'], min(bad['effective_deadline_s'], bad['effective_timeout_s']))) * (1 - bad['p_clean']) * 28 * 1.35)
@@ -5345,8 +5368,9 @@ def run_self_tests():
         quality_rows = [dict(run_id='q' + str(i), ts=i, exit_class='ok') for i in range(9)]
         quality_outcomes = {'q0': {'label': 'takeover', 'source': 'inspector'},
                             'q1': {'label': 'rework', 'source': 'user'},
-                            'q2': {'label': 'fail', 'source': 'auto-exit'}, 'q3': 'clean'}
-        quality = _evidence(quality_rows, quality_outcomes, 2, 40, 0.12)
+                            'q2': {'label': 'fail', 'source': 'auto-exit'}, 'q3': 'clean',
+                            'q4': {'label': 'takeover', 'source': 'auto-exit'}}
+        quality = _evidence(quality_rows, quality_outcomes, 2, 40, 0.12, now=8)
         clustered_rows = [dict(exit_class='ok', parent_conv_id=pcid)
                           for pcid in ('conv-a', ' conv-a ', 'conv-b', None, '', '  ', 42)]
         clustered_rows += [dict(exit_class='ok'),
@@ -5359,18 +5383,20 @@ def run_self_tests():
         empty_evidence = _evidence([], {}, 2, 40, 0.12)
         check('empty evidence has zero conversation and unclustered counts',
               empty_evidence['conv_n'] == empty_evidence['unclustered_n'] == 0)
-        check('takeover is a bad rated outcome; newer unrated ok exits cannot clear degradation',
-              quality['degraded'] and quality['recent_n'] == 4 and quality['recent_bad'] == 3
-              and quality['bad_rated_count'] == 3 and quality['fail_or_rework_count'] == 2)
+        check('E06: five rated OK artifacts with three bad outcomes degrade quality only',
+              quality['degraded'] and quality['qual_degraded'] and not quality['exec_degraded']
+              and quality['hard_failure_count'] == 0 and quality['exec_ok_count'] == 9
+              and quality['qual_recent_n'] == 5 and quality['qual_recent_bad'] == 4
+              and quality['bad_rated_count'] == 4 and quality['fail_or_rework_count'] == 2)
         check('trusted rated evidence accepts only user and inspector, excluding auto-exit and sourceless legacy strings',
-              quality['rated_n'] == 4 and quality['trusted_rated_n'] == 2)
+              quality['rated_n'] == 5 and quality['trusted_rated_n'] == 2)
         clip = dict(run_id='clip_inspector', exit_class='timeout_working')
         check('active clips accept inspector quality labels as trusted evidence',
               _label(clip, {'clip_inspector': {'label': 'takeover', 'source': 'inspector'}}) == 'takeover'
               and _evidence([clip], {'clip_inspector': {'label': 'takeover', 'source': 'inspector'}}, 2, 40, 0.12)['trusted_rated_n'] == 1)
         hard_rows = [dict(run_id='h' + str(i), ts=i, exit_class='error' if i < 2 else 'ok') for i in range(10)]
-        check('unrated ok exits also cannot displace unrated hard failures',
-              _evidence(hard_rows, {}, 2, 40, 0.12)['degraded'])
+        check('E05: unrated OK executions count as successes and displace two old hard failures',
+              not _evidence(hard_rows, {}, 2, 40, 0.12)['degraded'])
         focus = ('session', ['muse'], now + 3600)
         burn_pin = _merge(base, {'role_overrides': {'project-coding': {'pin': 'wonder:off'}}})
         focused_plan = evaluate(burn_pin)
@@ -5474,7 +5500,8 @@ def run_self_tests():
         snap.update(copy.deepcopy(original_snap))
         for aid, profile in profiles.items():
             if profile['roles'].get('review'):
-                rows.extend(run(aid, role='review', outcome='takeover', exit_class='ok') for _ in range(2))
+                rows.extend(run(aid, role='review', outcome='takeover' if i < 3 else 'clean',
+                                exit_class='ok') for i in range(5))
         check('degraded reviewers are not eligible independent inspectors',
               evaluate(burn_pin)['roles']['project-coding']['inspector']['status'] == 'blocked')
         rows.clear()
@@ -5543,13 +5570,13 @@ def run_self_tests():
         registry['agents']['astra']['model'] = 'openai-codex/gpt-6-astra'
         persist_registry()
         rows.extend(run('astra', role='review', model=' OpenAI-Codex / GPT-6-Astra ',
-                        exit_class='error', outcome='fail') for _ in range(2))
+                        exit_class='error', outcome='fail') for _ in range(5))
         old_astra = candidate(evaluate(), 'review', 'astra:high')
         registry['agents']['astra']['model'] = 'openai-codex/gpt-6.3-astra'
         persist_registry()
         upgraded_astra = candidate(evaluate(), 'review', 'astra:high')
         check('upgrading a registered model isolates old failures, ratings and degradation',
-              old_astra['n'] == old_astra['rated_n'] == old_astra['hard_failure_count'] == 2 and old_astra['degraded']
+              old_astra['n'] == old_astra['rated_n'] == old_astra['hard_failure_count'] == 5 and old_astra['degraded']
               and upgraded_astra['model_identity'] == 'openai-codex/gpt-6.3-astra'
               and upgraded_astra['n'] == upgraded_astra['rated_n'] == upgraded_astra['hard_failure_count'] == 0
               and not upgraded_astra['degraded'] and upgraded_astra['p_clean'] == candidate(result, 'review', 'astra:high')['p_clean'])
@@ -7456,7 +7483,7 @@ def run_self_tests():
                 check(f'earned authority: {why} stays unpromoted', not weak['authority_match']
                       and weak['authority_source'] is None)
             degraded_rows = sol_rows(12, 12)
-            for bad_run in degraded_rows[:2]:  # newest rows (ts = now - seq)
+            for bad_run in degraded_rows[:3]:  # newest rows (ts = now - seq)
                 bad_run['exit_class'], bad_run['exit_code'] = 'error', 1
                 outcomes[bad_run['run_id']] = {'label': 'fail', 'source': 'user'}
             rows[rows_before:] = degraded_rows
