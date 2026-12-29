@@ -177,8 +177,9 @@ def has_active_recovery_probe(rows) -> bool:
     Rows must be scoped to the same agent/role/model. Any active matching run is
     a probe in HALF_OPEN; delegate ledger rows need no special marker.
     """
-    return any(row.get("status") == "running" or row.get("ev") == "start"
-               or fleet_metrics.classify_exit_kind(row) == "running" for row in rows)
+    return any((row.get("status") == "running" or row.get("ev") == "start"
+                or fleet_metrics.classify_exit_kind(row) == "running")
+               and row.get("exit_class") != "lost" and row.get("status") != "lost" for row in rows)
 
 
 def evaluate_runtime_health(
@@ -1088,6 +1089,7 @@ def _record_sticky_result(sticky: Dict[str, Any], workspace: str, role: str, mod
         "workspace": workspace,
         "role": role,
         "agent_id": chosen_agent,
+        "conv_id": str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip(),
         "model": meta.get("model") or model or "",
         "branch": cur_branch,
         "last_ts": time.time(),
@@ -1119,18 +1121,173 @@ def _record_sticky_result(sticky: Dict[str, Any], workspace: str, role: str, mod
 RESERVATION_HEARTBEAT_SEC = 60.0
 
 
+def _resolve_pin(reg_mod, registry, spec, *, model_override=None):
+    aid, route, acfg, model = reg_mod._lookup_agent(
+        registry, spec, model_override=model_override,
+        kimi_route=os.environ.get("AGY_KIMI_ROUTE") or "pi",
+        gpt_primary=os.environ.get("AGY_GPT_PRIMARY") or "pi")
+    return aid, acfg, model
+
+
 def _admit_agent(budget_mod, agents: Dict[str, Any], agent_id: str, timeout_s: Any, *, allow_overflow: bool,
-                 estimated_usage: Any = None, policy: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Reserve the agent's canonical billing pool. An unregistered agent is left for the delegate to refuse."""
-    acfg = agents.get(agent_id) or {}
+                 estimated_usage: Any = None, policy: Optional[Dict[str, Any]] = None,
+                 reg_mod=None, registry=None, recovery_probe=False, role="", owner_pid=None) -> Dict[str, Any]:
+    """Resolve aliases before any billing/admission lookup; unknown identities fail closed."""
+    if reg_mod is not None:
+        agent_id, acfg, _ = _resolve_pin(reg_mod, registry, agent_id)
+    else:
+        acfg = agents.get(agent_id) or {}
     pool = str(acfg.get("pool") or "").strip()
     if not pool:
-        return {"admitted": True, "reservation_id": None, "canonical_pool_id": "", "reason": "", "detail": ""}
+        raise ValueError(f"no billing pool for agent '{agent_id}'")
     plan_billing = ((policy or {}).get("pool_economics") or {}).get(pool) or {}
     billing = acfg.get("billing_mode") or plan_billing.get("billing_mode") or budget_mod._billing_mode(pool)
     return budget_mod.acquire_pool_admission(
         pool, agent_id=agent_id, hard_timeout_s=timeout_s, estimated_usage=estimated_usage,
-        allow_overflow=allow_overflow, metered=billing == "api_key")
+        allow_overflow=allow_overflow, metered=billing == "api_key", owner_pid=owner_pid,
+        recovery_probe=recovery_probe, probe_agent_id=agent_id, probe_role=role)
+
+
+def _emit_pin_notice(args, agent_id, admission):
+    notice = format_explicit_pin_notice(
+        agent_id, admission["canonical_pool_id"], admission.get("guard_state", "NORMAL"),
+        admission.get("pool_lambda", 1.0), json_mode=bool(getattr(args, "json", False)),
+        quiet=bool(getattr(args, "quiet", False)), fleet_only=bool(getattr(args, "fleet_only", False)),
+        is_resume=bool(getattr(args, "is_resume", False) or getattr(args, "session", None)))
+    if notice:
+        print(notice, file=sys.stderr)
+
+
+def _effective_budget(budget_mod, reg_mod, routing_mod, registry, now):
+    """Use the same cache-only budget adapter as the routing engine."""
+    view = (budget_mod if callable(getattr(budget_mod, "evaluate_budget", None))
+            else routing_mod._LegacyReadOnlyBudget(budget_mod, reg_mod, registry))
+    return view.evaluate_budget(view.get_snapshot(refresh=False, now=now), now=now)
+
+def _find_warm_sticky_agent(budget_mod, reg_mod, registry, runs, outcomes, workspace, role,
+                            specialty, owns, module, now, workflow_id, policy=None, complexity_tier=""):
+    """Find the scoped module's healthy warm identity without first choosing a fresh agent."""
+    if role not in STICKY_ELIGIBLE_ROLES:
+        return None
+    module_key = _derive_module_key(role, specialty, owns, module)
+    root = os.environ.get("AGY_SESSION_STORE_DIR") or os.path.join(budget_mod._budget_dir(), "sessions")
+    scope = str(os.environ.get("AGY_STICKY_SCOPE") or "conversation").strip().lower()
+    conv = "" if scope == "workspace" else str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    agents, routes = registry.get("agents") or {}, registry.get("routes") or {}
+    routing = _load_sibling("agent-routing.py", "rt_warm_routing")
+    ev = _effective_budget(budget_mod, reg_mod, routing, registry, now)
+    policy = policy or {}
+    cfg = routing.role_table(policy)[role]
+    resolved, eval_tier = routing.routing_complexity(
+        policy, role, specialty=specialty or None, owns_count=len(owns) or None,
+        complexity_tier=complexity_tier)
+    min_tier = max(cfg["min_tier"], fleet_metrics._ALLOCATION_BANDS[eval_tier][0] if eval_tier else 0)
+    catalog = dict(routing._defaults()["specialty_catalog"], **(policy.get("custom_specialties") or {}))
+    required = list(cfg.get("requires") or []) + list((catalog.get(specialty) or {}).get("requires") or [])
+    profiles = routing._defaults()["agent_profiles"]
+    adapter_caps = getattr(reg_mod, "ADAPTER_CAPS", getattr(reg_mod, "ADAPTER_CAPABILITIES", {}))
+    found = []
+    try:
+        slots = os.scandir(root)
+    except FileNotFoundError:
+        return None
+    with slots:
+        for entry in slots:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            try:
+                with open(os.path.join(entry.path, "slot.json"), encoding="utf-8") as stream:
+                    slot = json.load(stream)
+                aid = slot.get("agent_id")
+                if (slot.get("workspace") != workspace or slot.get("module_key") != module_key
+                        or slot.get("role") != role or aid not in agents):
+                    continue
+                key = (f"{workspace}\0{conv}\0{module_key}\0{role}\0{aid}" if conv
+                       else f"{workspace}\0{module_key}\0{role}\0{aid}")
+                if entry.name != hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]:
+                    continue
+                pool = (ev.get("pools") or {}).get(agents[aid].get("pool")) or {}
+                if aid in (policy.get("deny_agents") or []) or pool.get("state") == "COOLDOWN":
+                    continue
+                if any(isinstance(pool.get(key), (int, float)) and pool[key] <= budget_mod.HARD_FLOOR_PCT
+                       for key in ("weekly_eff_rem_pct", "window_5h_eff_rem_pct")):
+                    continue
+                adapter = (routes.get(agents[aid].get("route")) or {}).get("adapter", "")
+                profile = routing._resolve_effective_profile(
+                    aid, agents[aid], agents, profiles, adapter, adapter_caps, policy.get("agent_profiles"))
+                tier = (profile.get("roles") or {}).get(role, (profile.get("roles") or {}).get(cfg.get("inherit_from"), 0))
+                caps = dict(profile.get("capabilities") or {})
+                caps["readonly_verified"] = (adapter_caps.get(adapter) or {}).get("readonly_verified") is True
+                if tier < min_tier or any(caps.get(cap) is not True for cap in required):
+                    continue
+                if routing.evaluate_time_windows(policy.get("time_windows") or [], aid, agents[aid].get("pool"), now=now)["blocked"]:
+                    continue
+                model = agents[aid].get("model") or ""
+                health = evaluate_runtime_health(runs, outcomes, aid, role, model, now=now, reg_mod=reg_mod)
+                if health["health_state"] != "healthy" or not _sticky_adapter_stateful(reg_mod, routes, agents, aid):
+                    continue
+                gen_dir = os.path.join(entry.path, f"gen_{int(slot.get('active_gen') or 1)}")
+                meta = _read_session_pin(gen_dir)
+                if not meta:
+                    continue
+                verdict = evaluate_session_policy(
+                    session_dir=gen_dir, meta=meta, meta_exists=True, agent=aid,
+                    mode="write" if role in ("project-coding", "fast-task") else "read-only",
+                    workspace=workspace, model=model, now=now, runs=runs, outcomes=outcomes,
+                    budget_mod=budget_mod, slot_info=slot, branch=_git_head_branch(workspace),
+                    workflow_id=workflow_id, conv_id=conv)
+                if verdict["decision"] in ("REUSE", "REUSE_WITH_WARNING"):
+                    found.append((float(slot.get("last_ts") or 0), aid, meta.get("thinking") or ""))
+            except (OSError, ValueError, TypeError):
+                continue
+    return max(found)[1:] if found else None
+
+
+def cmd_admit_pin(args, *, budget_mod=None, reg_mod=None, routing_mod=None):
+    budget_mod = budget_mod or _load_sibling("agent-budget.py", "rt_budget")
+    reg_mod = reg_mod or _load_sibling("agent-registry.py", "rt_reg")
+    routing_mod = routing_mod or _load_sibling("agent-routing.py", "rt_routing")
+    try:
+        registry = reg_mod.load_registry(reg_mod._config_path("agents.json", "AGY_AGENTS_REGISTRY", fallback=True))
+        aid, acfg, model = _resolve_pin(reg_mod, registry, args.agent, model_override=args.model)
+        with budget_mod.reservation_transaction():
+            role = normalize_role(args.role)
+            now = time.time()
+            runs, outcomes = budget_mod.load_runs(limit=None, now=now), budget_mod.load_outcomes()
+            health = evaluate_runtime_health(runs, outcomes, aid, role, model, now=now, reg_mod=reg_mod)
+            if health.get("recovery_probe_active"):
+                raise ValueError("a recovery probe is already active")
+            ev = _effective_budget(budget_mod, reg_mod, routing_mod, registry, now)
+            rec = (ev.get("pools") or {}).get(acfg["pool"]) or {}
+            profiles = routing_mod._defaults()["agent_profiles"]
+            route = (registry.get("routes") or {}).get(acfg.get("route")) or {}
+            profile = routing_mod._resolve_agent_profile(
+                aid, acfg, registry["agents"], profiles, route.get("adapter") or "",
+                getattr(reg_mod, "ADAPTER_CAPABILITIES", {}))
+            estimated = routing_mod.estimate_window_usage(dict(
+                rec, billing_mode=acfg.get("billing_mode") or budget_mod._billing_mode(acfg["pool"]),
+                qw=profile.get("qw", 1.0)))
+            admission = budget_mod.acquire_pool_admission(
+                acfg["pool"], agent_id=aid, hard_timeout_s=args.timeout, estimated_usage=estimated,
+                owner_pid=args.owner_pid, metered=(acfg.get("billing_mode") or budget_mod._billing_mode(acfg["pool"])) == "api_key",
+                recovery_probe=health["recovery_probe_eligible"], probe_agent_id=aid, probe_role=role)
+        if not admission["admitted"]:
+            print(f"agent-runtime: admission denied for {_admission_message(aid, admission)}", file=sys.stderr)
+            return 3
+        _emit_pin_notice(args, aid, admission)
+        print(json.dumps(dict(admission, agent_id=aid, estimated_window_usage=estimated)))
+        return 0
+    except (OSError, ValueError) as exc:
+        print(f"agent-runtime: admission denied for pinned={args.agent}: {exc}", file=sys.stderr)
+        return 3
+
+
+def cmd_settle_pin(args):
+    budget_mod = _load_sibling("agent-budget.py", "rt_budget")
+    usage = json.loads(args.usage) if args.usage else None
+    rec = budget_mod.settle_reservation(args.reservation_id, actual_usage=usage)
+    print(json.dumps({"reservation_id": args.reservation_id, "settled": rec is not None}))
+    return 0
 
 
 def _admission_message(agent_id: str, admission: Dict[str, Any]) -> str:
@@ -1139,17 +1296,17 @@ def _admission_message(agent_id: str, admission: Dict[str, Any]) -> str:
 
 
 def _run_admitted(budget_mod, reservation_id: Optional[str], argv: List[str], env: Dict[str, str],
-                  *, capture: bool = False) -> subprocess.CompletedProcess:
+                  *, capture: bool = False, estimated_usage=None) -> subprocess.CompletedProcess:
     """Run a delegate while its reservation is held; settle it on exit, release it if nothing started.
 
     No admission lock is held here. Reservation upkeep is best effort: a failure leaves the entry to
     orphan reconciliation and never replaces the delegate's own result.
     """
-    def upkeep(name: str, *extra) -> None:
+    def upkeep(name: str, *extra, **kwargs) -> None:
         if reservation_id is None:
             return
         try:
-            getattr(budget_mod, name)(reservation_id, *extra)
+            getattr(budget_mod, name)(reservation_id, *extra, **kwargs)
         except (OSError, ValueError) as exc:
             print(f"agent-runtime: WARNING {name} failed for {reservation_id}: {exc}", file=sys.stderr)
 
@@ -1178,7 +1335,10 @@ def _run_admitted(budget_mod, reservation_id: Optional[str], argv: List[str], en
         stop.set()
         if beat is not None:
             beat.join()
-        upkeep("release_reservation" if proc is None else "settle_reservation")
+        if proc is None:
+            upkeep("release_reservation")
+        else:
+            upkeep("settle_reservation", actual_usage=estimated_usage)
 
 
 def cmd_run(
@@ -1232,172 +1392,137 @@ def cmd_run(
         print("agent-runtime: empty prompt", file=sys.stderr)
         return 2
 
-    now = time.time()
     role = normalize_role(args.role)
     conv_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or None
-    try:
-        plan = routing_mod.plan_for_role(
-            budget_mod, reg_mod, role,
-            specialty=args.specialty or None,
-            simulate_no_burn=bool(args.no_burn),
-            conv_id=conv_id, now=now,
-            complexity_tier=complexity_tier, owns_count=owns_count,
-        )
-    except ValueError as exc:
-        print(f"agent-runtime: {exc}", file=sys.stderr)
-        return 2
-
-    effective_specialty = plan.get("specialty") or args.specialty or ""
-    runs = budget_mod.load_runs(limit=None, now=now)
-    outcomes = budget_mod.load_outcomes()
+    workspace = os.path.realpath(os.path.expanduser(args.dir or os.getcwd()))
     reg_data = reg_mod.load_registry(reg_mod._config_path("agents.json", "AGY_AGENTS_REGISTRY", fallback=True))
-    agents = reg_data.get("agents") or {}
-    routes = reg_data.get("routes") or {}
-
-    degraded_skipped: List[str] = []
-    recovery_probe = False
-    admission_decision = plan.get("decision") or {}
-
-    def admission_health(aid, model):
-        deg, hrs = is_auto_degraded(
-            runs, outcomes, aid, role, model or "", now=now, reg_mod=reg_mod)
-        health = None if deg else evaluate_runtime_health(
-            runs, outcomes, aid, role, model or "", now=now, reg_mod=reg_mod)
-        return deg, hrs, health
-
-    def ranked_candidates() -> List[Dict[str, Any]]:
-        # Same capability floor as the primary plan: explicit --complexity-tier or an owns/damage
-        # escalation re-gates the replacement (L4 -> Tier 4 only), so a degraded flagship never
-        # silently downgrades to a lower-tier executor.
-        eval_tier = complexity_tier
-        resolve_tier = getattr(routing_mod, "routing_complexity", None)
-        if callable(resolve_tier):
-            _, eval_tier = resolve_tier(
-                routing_mod.load_policy(reg_mod), role, specialty=effective_specialty or None,
-                owns_count=owns_count, complexity_tier=complexity_tier)
-        ev = routing_mod.evaluate_routing(
-            budget_mod, reg_mod, simulate_no_burn=bool(args.no_burn),
-            role_overrides={role: {"specialty": effective_specialty}} if effective_specialty else None,
-            conv_id=conv_id, now=now, only_roles=[role],
-            **({"complexity_tier": eval_tier} if eval_tier else {}),
-        )
-        r_obj = ev["roles"][role]
-        nonlocal admission_decision
-        admission_decision = r_obj["decision"]
-        # Fresh locked-admission replanning consumes decide() verbatim. There is no
-        # runtime economic sort and no expected_loss fallback branch.
-        return list(admission_decision["ordered_candidates"])
-
+    agents, routes = reg_data.get("agents") or {}, reg_data.get("routes") or {}
     pinned_meta = _read_session_pin(args.session)
-    chosen_agent = args.agent or (pinned_meta.get("agent_id") if pinned_meta else None) or plan.get("agent_id")
-    pinned_thinking = (pinned_meta.get("thinking") or None) if (pinned_meta and pinned_meta.get("agent_id")) else None
-    chosen_thinking = args.thinking or pinned_thinking or plan.get("thinking") or ""
-
-    if not args.agent and not (pinned_meta and pinned_meta.get("agent_id")) and chosen_agent:
-        acfg = agents.get(chosen_agent) or {}
-        deg, hrs, health = admission_health(chosen_agent, acfg.get("model") or "")
-        recovery_probe = bool(health and health["recovery_probe_eligible"])
-        probe_busy = bool(health and health["health_state"] == "half_open"
-                          and not health["recovery_probe_eligible"])
-        if deg or probe_busy:
-            degraded_skipped.append(f"{chosen_agent} ({hrs}h{' probe-active' if probe_busy else ''})")
+    degraded_skipped, rerouted_from = [], []
+    recovery_probe = False
+    warm = None
+    try:
+        # This is the ONLY routing/admission transaction. Reconciliation, health/session
+        # eligibility, scoring and reservation persistence all precede unlocking and spawn.
+        with budget_mod.reservation_transaction():
+            now = time.time()
+            runs, outcomes = budget_mod.load_runs(limit=None, now=now), budget_mod.load_outcomes()
+            run_policy = routing_mod.load_policy(reg_mod)
+            if role not in routing_mod.role_table(run_policy):
+                print(f"agent-runtime: unknown role '{args.role}'", file=sys.stderr)
+                return 2
+            effective_specialty = args.specialty or (
+                (run_policy.get("role_overrides") or {}).get(role) or {}).get("specialty") or ""
+            explicit = args.agent or (pinned_meta.get("agent_id") if pinned_meta else None)
+            if not explicit and not args.session and not getattr(args, "fresh", False):
+                warm = _find_warm_sticky_agent(
+                    budget_mod, reg_mod, reg_data, runs, outcomes, workspace, role, effective_specialty,
+                    args.owns or [], getattr(args, "module", None), now,
+                    _effective_workflow_id(budget_mod, workspace, workflow_flag), policy=run_policy,
+                    complexity_tier=complexity_tier)
+                if warm:
+                    explicit = warm[0]
+            # Warm lookup precedes fresh ranking; the preview remains diagnostic when pinned.
             try:
-                ranked = ranked_candidates()
+                plan = routing_mod.plan_for_role(
+                    budget_mod, reg_mod, role, specialty=args.specialty or None,
+                    simulate_no_burn=bool(args.no_burn), conv_id=conv_id, now=now,
+                    complexity_tier=complexity_tier, owns_count=owns_count, timeout_budget_s=args.timeout)
             except ValueError as exc:
                 print(f"agent-runtime: {exc}", file=sys.stderr)
                 return 2
-            replacement = None
-            for c in ranked:
-                c_deg, c_hrs, c_health = admission_health(c["agent_id"], c.get("model_identity") or "")
-                c_probe_busy = bool(c_health and c_health["health_state"] == "half_open"
-                                    and not c_health["recovery_probe_eligible"])
-                if not c_deg and not c_probe_busy:
-                    replacement = c
-                    recovery_probe = bool(c_health and c_health["recovery_probe_eligible"])
-                    break
-                if c["agent_id"] != chosen_agent:
-                    degraded_skipped.append(f"{c['agent_id']} ({c_hrs}h{' probe-active' if c_probe_busy else ''})")
-            if replacement is None:
-                print(f"agent-runtime: all eligible executors for '{role}' are 24h-degraded: {', '.join(degraded_skipped)}", file=sys.stderr)
+            effective_specialty = plan.get("specialty") or effective_specialty
+            admission_decision = plan.get("decision") or {}
+            mode = plan.get("mode") or ("write" if role in ("project-coding", "fast-task") else "read-only")
+            hard_timeout = bool(getattr(args, "hard_timeout", False))
+            timeout_is_planner = args.timeout is None and not hard_timeout
+            timeout_s = int(args.timeout if args.timeout is not None else (plan.get("hard_timeout_s") or 300))
+            auto_selected = not explicit
+            ordered = list(admission_decision.get("ordered_candidates") or [])
+            if explicit:
+                aid, acfg, _ = _resolve_pin(reg_mod, reg_data, explicit)
+                chosen_agent = aid
+                chosen_thinking = args.thinking or (warm[1] if warm else (
+                    (pinned_meta or {}).get("thinking"))) or acfg.get("default_thinking") or ""
+                chosen = next((c for c in ordered if c["agent_id"] == aid and
+                               c.get("thinking", "") == chosen_thinking), None)
+                if chosen is None:
+                    ev = _effective_budget(budget_mod, reg_mod, routing_mod, reg_data, now)
+                    rec = (ev.get("pools") or {}).get(acfg["pool"]) or {}
+                    profile = routing_mod._resolve_agent_profile(
+                        aid, acfg, agents, routing_mod._defaults()["agent_profiles"],
+                        (routes.get(acfg.get("route")) or {}).get("adapter", ""),
+                        getattr(reg_mod, "ADAPTER_CAPABILITIES", {}))
+                    chosen = dict(rec, agent_id=aid, thinking=chosen_thinking,
+                                  billing_mode=acfg.get("billing_mode") or budget_mod._billing_mode(acfg["pool"]),
+                                  qw=profile.get("qw", 1.0))
+                chosen = dict(chosen, _admission_spec=explicit)
+                ordered = [chosen]
+            if not ordered:
+                print(f"agent-runtime: no eligible executor for role '{role}'", file=sys.stderr)
                 return 3
-            chosen_agent = replacement["agent_id"]
-            chosen_thinking = replacement.get("thinking") or ""
-    elif chosen_agent:
-        acfg = agents.get(chosen_agent) or {}
-        deg, hrs, health = admission_health(chosen_agent, acfg.get("model") or "")
-        recovery_probe = bool(health and health["recovery_probe_eligible"])
-        if health and health["health_state"] == "half_open" and not health["recovery_probe_eligible"]:
-            print(f"agent-runtime: explicit agent '{chosen_agent}' already has an active recovery probe on '{role}'", file=sys.stderr)
-            return 3
-        if deg:
-            print(f"agent-runtime: WARNING explicit agent '{chosen_agent}' is 24h-degraded on '{role}' ({hrs}h left)", file=sys.stderr)
 
-    if not chosen_agent:
-        print(f"agent-runtime: no eligible executor for role '{role}' ({', '.join(plan.get('reasons') or [])})", file=sys.stderr)
-        return 3
+            def admit(candidate, overflow):
+                aid = candidate["agent_id"]
+                acfg = agents.get(aid) or {}
+                health = evaluate_runtime_health(
+                    runs, outcomes, aid, role, acfg.get("model") or "", now=now, reg_mod=reg_mod)
+                deg, hrs = health["degraded"], health["cooldown_hours_left"]
+                if (deg and auto_selected) or health.get("recovery_probe_active"):
+                    degraded_skipped.append(aid)
+                    return {"admitted": False, "canonical_pool_id": candidate.get("canonical_pool_id", ""),
+                            "reason": "degraded" if deg else "recovery_probe_active", "detail": str(hrs),
+                            "reservation_id": None}
+                probe = bool(health["recovery_probe_eligible"])
+                estimate = candidate.get("estimated_window_usage")
+                if estimate is None:
+                    estimate = routing_mod.estimate_window_usage(candidate)
+                trial = _admit_agent(
+                    budget_mod, agents, candidate.get("_admission_spec") or aid, timeout_s, allow_overflow=overflow,
+                    reg_mod=reg_mod, registry=reg_data,
+                    estimated_usage=estimate, policy=run_policy, recovery_probe=probe, role=role)
+                trial.update(recovery_probe=probe, estimated_window_usage=estimate)
+                return trial
 
-    mode = plan.get("mode") or ("write" if role in ("project-coding", "fast-task") else "read-only")
-    # A user-supplied --timeout (or --hard-timeout) stays a hard per-attempt limit; a planner-derived (or defaulted)
-    # budget without --hard-timeout is only the dynamic BASE, so agent-delegate.sh gets --planner-budget.
-    hard_timeout = bool(getattr(args, "hard_timeout", False))
-    timeout_is_planner = args.timeout is None and not hard_timeout
-    timeout_s = int(args.timeout if args.timeout is not None else (plan.get("hard_timeout_s") or 300))
-    run_id = f"r_{int(time.time())}_{secrets.token_hex(6)}"
-    workspace = os.path.realpath(os.path.expanduser(args.dir or os.getcwd()))
-
-    # Reserve shared quota BEFORE any session slot or worker exists. An explicit agent or a pinned warm
-    # session is never re-ranked: it is admitted as asked, or refused by the same hard limits.
-    auto_selected = not args.agent and not (pinned_meta and pinned_meta.get("agent_id"))
-    rerouted_from: List[str] = []
-    try:
-        run_policy = routing_mod.load_policy(reg_mod)
-
-        def admit(aid, overflow):
-            return _admit_agent(budget_mod, agents, aid, timeout_s, allow_overflow=overflow, policy=run_policy,
-                                estimated_usage=plan.get("estimated_window_usage") if aid == plan.get("agent_id") else None)
-
-        admission = admit(chosen_agent, not auto_selected)
-        if not admission["admitted"] and auto_selected:
-            # Prefer another qualified, healthy pool; only then queue a second job on a busy one.
-            primary, primary_admission = (chosen_agent, chosen_thinking, recovery_probe), admission
-            tried = {admission["canonical_pool_id"]}
-            overflow = [primary] if admission["reason"] == "prefer_other_pool" else []
-            for c in ranked_candidates():
-                aid = c["agent_id"]
-                if c.get("canonical_pool_id") in tried:
-                    continue
-                c_deg, _, c_health = admission_health(aid, c.get("model_identity") or "")
-                c_probe = bool(c_health and c_health["recovery_probe_eligible"])
-                if c_deg or (c_health and c_health["health_state"] == "half_open" and not c_probe):
-                    continue
-                pick, trial = (aid, c.get("thinking") or "", c_probe), admit(aid, False)
-                tried.add(trial["canonical_pool_id"])
-                if trial["admitted"]:
-                    admission, (chosen_agent, chosen_thinking, recovery_probe) = trial, pick
+            primary = ordered[0]["agent_id"]
+            overflow = []
+            admission = None
+            for candidate in ordered:
+                admission = admit(candidate, not auto_selected)
+                if admission["admitted"]:
+                    chosen_agent = candidate["agent_id"]
+                    chosen_thinking = args.thinking or candidate.get("thinking") or ""
                     break
-                if trial["reason"] == "prefer_other_pool":
-                    overflow.append(pick)
+                if admission["reason"] == "prefer_other_pool":
+                    overflow.append(candidate)
             else:
-                for pick in overflow:
-                    admission = admit(pick[0], True)
+                for candidate in overflow:
+                    admission = admit(candidate, True)
                     if admission["admitted"]:
-                        chosen_agent, chosen_thinking, recovery_probe = pick
+                        chosen_agent, chosen_thinking = candidate["agent_id"], candidate.get("thinking") or ""
                         break
-                else:
-                    admission = primary_admission  # report the refusal of the agent actually chosen
-            if admission["admitted"] and chosen_agent != primary[0]:
-                rerouted_from.append(primary[0])
-                print(f"POOL_ADMISSION: rerouted to '{chosen_agent}'; deferred "
-                      f"{_admission_message(primary[0], primary_admission)}", file=sys.stderr)
+            if not admission or not admission["admitted"]:
+                print(f"agent-runtime: admission denied for {_admission_message(primary, admission or {})}"
+                      f"{'; 24h-degraded: ' + ', '.join(degraded_skipped) if degraded_skipped else ''}", file=sys.stderr)
+                return 3
+            recovery_probe = admission.get("recovery_probe", False)
+            if auto_selected and chosen_agent != primary:
+                rerouted_from.append(primary)
+                print(f"POOL_ADMISSION: rerouted to '{chosen_agent}'; deferred '{primary}'", file=sys.stderr)
+            if args.agent:
+                _emit_pin_notice(args, chosen_agent, admission)
     except (OSError, ValueError) as exc:
         print(f"agent-runtime: shared-pool admission unavailable: {exc}", file=sys.stderr)
         return 3
-    if not admission["admitted"]:
-        print(f"agent-runtime: admission denied for {_admission_message(chosen_agent, admission)}; "
-              f"retry when capacity frees, or run `{_cli_name()} budget --refresh` if this looks stale", file=sys.stderr)
-        return 3
 
+    run_id = f"r_{int(time.time())}_{secrets.token_hex(6)}"
     model_name = (agents.get(chosen_agent) or {}).get("model") or plan.get("model") or ""
+    execution_spec = chosen_agent
+    if explicit:
+        _, resolved_cfg, model_name = _resolve_pin(reg_mod, reg_data, explicit)
+        original = agents.get(chosen_agent) or {}
+        if any(resolved_cfg.get(key) != original.get(key) for key in ("route", "pool", "model")):
+            execution_spec = explicit
     if args.session:
         sticky = {"policy": "explicit", "module_key": "", "sticky_dir": None, "slot_dir": None,
                   "lock_fd": None, "gen": 0, "reason": "", "turns": 0, "age_sec": 0}
@@ -1414,7 +1539,7 @@ def cmd_run(
             sticky = {"policy": "stateless", "module_key": "", "sticky_dir": None, "slot_dir": None,
                       "lock_fd": None, "gen": 0, "reason": "", "turns": 0, "age_sec": 0}
 
-    argv = [delegate_path, chosen_agent, "--role", role, "--role-source", "explicit",
+    argv = [delegate_path, execution_spec, "--role", role, "--role-source", "explicit",
             "--write" if mode == "write" else "--read-only",
             "-t", str(timeout_s), "-C", workspace]
     if not auto_selected:
@@ -1444,6 +1569,7 @@ def cmd_run(
 
     child_env = dict(os.environ)
     child_env["AGY_RUN_ID"] = run_id
+    child_env["AGY_POOL_RESERVATION_ID"] = admission["reservation_id"]
     # Tell the delegate this STATE_DIR was already judged here; never leak an outer run's marker.
     for key in ("AGY_STICKY_MANAGED", "AGY_SESSION_POLICY", "AGY_SESSION_ROTATE_REASON"):
         child_env.pop(key, None)
@@ -1462,7 +1588,8 @@ def cmd_run(
 
     failed_over = False
     try:
-        proc = _run_admitted(budget_mod, admission["reservation_id"], argv, child_env)
+        proc = _run_admitted(budget_mod, admission["reservation_id"], argv, child_env,
+                             estimated_usage=admission.get("estimated_window_usage"))
         rc = proc.returncode
         try:
             if os.path.isfile(result_file):
@@ -1659,46 +1786,37 @@ def cmd_inspect(
     if not exec_family or exec_family == "unknown":
         print(f"agent-runtime: cannot run cross-family blind-spot inspection: unknown executor family for '{exec_agent}'", file=sys.stderr)
         return 3
-    ev = routing_mod.evaluate_routing(budget_mod, reg_mod, simulate_no_burn=True, now=now, only_roles=["review"])
-    rev_role = ev["roles"]["review"]
-    ranked = rev_role["ec"]["ranked"]
-    by_pid = {c["pair_id"]: c for c in rev_role["candidates"]}
-    reviewers: List[Dict[str, Any]] = []
-    for pid in ranked:
-        c = by_pid.get(pid)
-        if not c:
-            continue
-        if exec_family and c.get("family") == exec_family:
-            continue
-        if (c.get("tier") or 0) < 4:
-            continue
-        if not (c.get("capabilities") or {}).get("readonly_verified"):
-            continue
-        deg, _ = is_auto_degraded(runs, outcomes, c["agent_id"], "review", c.get("model_identity") or "", now=now, reg_mod=reg_mod)
-        if deg:
-            continue
-        reviewers.append(c)
-
-    if not reviewers:
-        print(f"agent-runtime: no eligible cross-family T4 inspector available (executor family={exec_family})", file=sys.stderr)
-        return 3
-    # Best reviewer on an idle billing pool first, then a second job on a busy one.
     reviewer = admission = None
     try:
-        rev_policy = routing_mod.load_policy(reg_mod)
-        for overflow in (False, True):
-            for c in reviewers:
-                admission = _admit_agent(budget_mod, agents, c["agent_id"], 300, allow_overflow=overflow, policy=rev_policy)
-                if admission["admitted"]:
-                    reviewer = c
+        with budget_mod.reservation_transaction():
+            now = time.time()
+            runs, outcomes = budget_mod.load_runs(limit=None, now=now), budget_mod.load_outcomes()
+            ev = routing_mod.evaluate_routing(
+                budget_mod, reg_mod, simulate_no_burn=True, now=now, only_roles=["review"], timeout_budget_s=300)
+            rev_policy = routing_mod.load_policy(reg_mod)
+            reviewers = [c for c in ev["roles"]["review"]["decision"]["ordered_candidates"]
+                         if c.get("family") != exec_family and (c.get("tier") or 0) >= 4
+                         and (c.get("capabilities") or {}).get("readonly_verified")]
+            for overflow in (False, True):
+                for c in reviewers:
+                    health = evaluate_runtime_health(
+                        runs, outcomes, c["agent_id"], "review", c.get("model_identity") or "", now=now, reg_mod=reg_mod)
+                    if health["degraded"] or health.get("recovery_probe_active"):
+                        continue
+                    admission = _admit_agent(
+                        budget_mod, agents, c["agent_id"], 300, allow_overflow=overflow, policy=rev_policy,
+                        estimated_usage=c.get("estimated_window_usage"),
+                        recovery_probe=health["recovery_probe_eligible"], role="review")
+                    if admission["admitted"]:
+                        reviewer = c
+                        break
+                if reviewer is not None:
                     break
-            if reviewer is not None:
-                break
     except (OSError, ValueError) as exc:
         print(f"agent-runtime: shared-pool admission unavailable: {exc}", file=sys.stderr)
         return 3
     if reviewer is None:
-        print(f"agent-runtime: no inspector admitted; last refusal for {_admission_message(c['agent_id'], admission)}", file=sys.stderr)
+        print(f"agent-runtime: no eligible cross-family T4 inspector admitted (executor family={exec_family})", file=sys.stderr)
         return 3
 
     ws = artifact_meta.get("workspace") or os.getcwd()
@@ -1728,7 +1846,9 @@ def cmd_inspect(
 
     child_env = dict(os.environ)
     child_env["AGY_RUN_ID"] = insp_run_id
-    proc = _run_admitted(budget_mod, admission["reservation_id"], argv, child_env, capture=True)
+    child_env["AGY_POOL_RESERVATION_ID"] = admission["reservation_id"]
+    proc = _run_admitted(budget_mod, admission["reservation_id"], argv, child_env, capture=True,
+                         estimated_usage=reviewer.get("estimated_window_usage"))
     if proc.returncode != 0:
         if proc.stderr:
             sys.stderr.write(proc.stderr)
@@ -1830,6 +1950,9 @@ def run_self_tests() -> int:
               denied_rc == 3 and out.getvalue() == "" and "admission denied" in err.getvalue()
               and "Running as pinned" not in err.getvalue())
 
+    check("L4 E08: orphaned start rows classified lost never occupy the recovery probe",
+          not has_active_recovery_probe([{"ev": "start", "status": "lost", "exit_class": "lost"}])
+          and has_active_recovery_probe([{"ev": "start", "status": "running"}]))
     # 1. is_auto_degraded tests
     runs = [
         {"run_id": "r_1", "agent_id": "spark", "role": "write", "model": "muse-spark-1.3", "ts": now - 3600, "exit_code": 0, "exit_class": "ok"},
@@ -2417,6 +2540,7 @@ def run_self_tests() -> int:
             os.chmod(stub_argv, 0o755)
 
             def delegate_argv(**overrides):
+                bmod._save_reservations({})  # Independent argv cases are not concurrent or unreflected work.
                 ns_kwargs = dict(role="project-coding", specialty=None, owns=[], agent="sol", thinking="xhigh",
                                  session=None, dir=repo, label="argv-test", timeout=None, no_burn=False,
                                  json=True, prompt=["Do", "work"])
@@ -2521,9 +2645,9 @@ def run_self_tests() -> int:
             # R11: locked automatic admission consumes the same decide() snapshot as
             # the read-only plan and full routing evaluation; no runtime re-sorting.
             with patch('time.time', return_value=now):
-                expected_plan = rtmod.plan_for_role(bmod, rmod, 'project-coding', now=now)
+                expected_plan = rtmod.plan_for_role(bmod, rmod, 'project-coding', now=now, timeout_budget_s=120)
                 expected_eval = rtmod.evaluate_routing(
-                    bmod, rmod, now=now, only_roles=['project-coding'])
+                    bmod, rmod, now=now, only_roles=['project-coding'], timeout_budget_s=120)
                 expected_decision = expected_eval['roles']['project-coding']['decision']
                 with patch.object(rtmod, 'decide', wraps=rtmod.decide) as decide_spy:
                     locked_decision = admitted_run()
@@ -2552,14 +2676,18 @@ def run_self_tests() -> int:
             rtmod.save_policy({"deny_agents": []}, reg_mod=rmod)
 
             reset_store()
-            auto_first = admitted_run()
+            admission_snapshot = bmod._load_json_safe(os.path.join(bdir, "snapshot.json"), {})
+            bmod._atomic_write_json(os.path.join(bdir, "snapshot.json"),
+                                    {"version": 1, "collected_at": time.time(), "pools": {}, "errors": {}})
+            # A generous enforced budget keeps multiple pools inside the quality envelope.
+            auto_first = admitted_run(timeout=1200)
             auto_agent = (auto_first[1] or {}).get("agent")
             auto_pool = neon_agents[auto_agent]["pool"]
             busy = bmod.acquire_pool_admission(auto_pool)
-            rerouted = admitted_run()
-            pinned = admitted_run(agent=auto_agent)
+            rerouted = admitted_run(timeout=1200)
+            pinned = admitted_run(agent=auto_agent, timeout=1200)
             bmod.acquire_pool_admission(auto_pool)
-            full = admitted_run(agent=auto_agent)
+            full = admitted_run(agent=auto_agent, timeout=1200)
             check("B16: auto selection prefers an idle qualified pool while an explicit pin keeps its agent",
                   busy["admitted"] and rerouted[0] == 0 and rerouted[1]["agent"] != auto_agent
                   and neon_agents[rerouted[1]["agent"]]["pool"] != auto_pool
@@ -2572,7 +2700,7 @@ def run_self_tests() -> int:
             reset_store()
             for pool_name in sorted({a["pool"] for a in neon_agents.values() if a.get("pool")}):
                 bmod.acquire_pool_admission(pool_name)
-            overflowed = admitted_run()
+            overflowed = admitted_run(timeout=1200)
             check("B16: when every qualified pool is busy the preferred agent overflows instead of deadlocking",
                   overflowed[0] == 0 and overflowed[1]["agent"] == auto_agent)
 
@@ -2598,6 +2726,7 @@ def run_self_tests() -> int:
                   all(result[0] == 3 and result[1] is None and "cooldown" in result[2]
                       and "Running as pinned" not in result[2] for result in (cooled_warm, cooled_pin)))
 
+            bmod._atomic_write_json(os.path.join(bdir, "snapshot.json"), admission_snapshot)
             reset_store()
             beats = []
             with patch.dict(globals(), {"RESERVATION_HEARTBEAT_SEC": 0.02}), \
@@ -2605,6 +2734,165 @@ def run_self_tests() -> int:
                 slow = _run_admitted(bmod, "rsv_beat", [sys.executable, "-c", "import time; time.sleep(0.3)"], dict(os.environ))
             check("B15: a long-running worker's lease is renewed by a heartbeat until it exits",
                   slow.returncode == 0 and len(beats) >= 2 and set(beats) == {"rsv_beat"})
+            reset_store()
+
+            # L4 explicit aliases use the same admission path and carry real usage through settlement.
+            l4_registry = rmod.load_registry(reg_path)
+            l4_registry.setdefault("aliases", {})["l4-pin"] = "sol"
+            with open(reg_path, "w", encoding="utf-8") as stream:
+                json.dump(l4_registry, stream)
+            l4_snapshot = bmod._load_json_safe(os.path.join(bdir, "snapshot.json"), {})
+            pin_now = time.time()
+            measured = {"version": 1, "collected_at": pin_now, "errors": {}, "pools": {
+                "gpt-pi": {"pool": "gpt-pi", "conf": "high", "weekly_rem_pct": 80.0,
+                           "weekly_resets_at": pin_now + 100000, "window_5h_rem_pct": 15.0,
+                           "window_5h_resets_at": pin_now + 10000, "fetched_at": pin_now},
+            }}
+            bmod._atomic_write_json(os.path.join(bdir, "snapshot.json"), measured)
+            reset_store()
+            pinned = admitted_run(agent="l4-pin", json=False)
+            live = [row for row in pinned[1]["rows"].values() if row["state"] == "active"]
+            finished = list(bmod.load_reservations().values())
+            pin_notice = format_explicit_pin_notice("sol", "gpt-pi", "CONSERVE", 2.6)
+            check("L4 P0-1/P0-4: alias pin reserves canonical pool with estimates, emits one exact notice and settles usage",
+                  pinned[0] == 0 and pinned[1]["agent"] == "sol"
+                  and pinned[2].splitlines().count(pin_notice) == 1
+                  and live[0]["estimated_window_usage"]["wk_pct"] > 0
+                  and live[0]["estimated_window_usage"]["h5_pct"] > 0
+                  and finished[0]["settled_window_usage"] == live[0]["estimated_window_usage"])
+            bmod.set_override("gpt-pi", cooldown_min=30)
+            denied_alias = admitted_run(agent="l4-pin", json=False)
+            check("L4 P0-1: explicit alias cannot bypass cooldown or print an accepted pin notice",
+                  denied_alias[0] == 3 and denied_alias[1] is None
+                  and "cooldown" in denied_alias[2] and "Running as pinned" not in denied_alias[2])
+            bmod.set_override("gpt-pi", clear=True)
+            for flag in ("json", "quiet", "fleet_only", "is_resume"):
+                reset_store()
+                suppressed = admitted_run(agent="l4-pin", **{"json": False, flag: True})
+                check(f"L4 P0-1: admitted cmd_run pin suppresses notice under {flag}",
+                      suppressed[0] == 0 and "Running as pinned" not in suppressed[2])
+            reset_store()
+            for flag in ("", "--json", "--quiet", "--fleet-only", "--is-resume"):
+                reset_store()
+                command = [sys.executable, os.path.realpath(__file__), "admit-pin", "--agent", "l4-pin",
+                           "--owner-pid", str(os.getpid()), "--timeout", "120"]
+                if flag:
+                    command.append(flag)
+                pin_cli = subprocess.run(command, capture_output=True, text=True)
+                doc = json.loads(pin_cli.stdout) if pin_cli.stdout else {}
+                cli_rows = bmod.load_reservations()
+                check(f"L4 P0-1: admit-pin {flag or 'text'} persists lease and suppresses only the notice",
+                      pin_cli.returncode == 0 and doc.get("reservation_id") in cli_rows
+                      and doc.get("canonical_pool_id") == "gpt-pi"
+                      and pin_cli.stderr == (pin_notice + "\n" if not flag else ""))
+                settlement = subprocess.run(
+                    [sys.executable, os.path.realpath(__file__), "settle-pin", "--reservation-id", doc["reservation_id"]],
+                    capture_output=True, text=True)
+                check(f"L4 P0-4: settle-pin {flag or 'text'} retains its real forecast until telemetry catches up",
+                      settlement.returncode == 0 and json.loads(settlement.stdout)["settled"]
+                      and bmod.load_reservations()[doc["reservation_id"]]["settled_window_usage"] == doc["estimated_window_usage"])
+            reset_store()
+            bmod.set_override("gpt-pi", weekly_rem=2)
+            floor_alias = subprocess.run(
+                [sys.executable, os.path.realpath(__file__), "admit-pin", "--agent", "l4-pin"],
+                capture_output=True, text=True)
+            check("L4 P0-1: admit-pin rejects the hard floor with stderr, rc3 and no stdout/accepted notice",
+                  floor_alias.returncode == 3 and floor_alias.stdout == "" and "quota_floor" in floor_alias.stderr
+                  and "Running as pinned" not in floor_alias.stderr and not bmod.load_reservations())
+            bmod.set_override("gpt-pi", clear=True)
+            reset_store()
+
+            # Exercise the real launcher surface in an isolated install, never the real delegate.
+            launcher_root = os.path.join(td, "launcher")
+            os.makedirs(os.path.join(launcher_root, "bin"))
+            os.makedirs(os.path.join(launcher_root, "scripts"))
+            launcher = os.path.join(launcher_root, "bin", "aw")
+            shutil.copy2(os.path.join(SCRIPT_DIR, "..", "bin", "aw"), launcher)
+            os.symlink(os.path.realpath(__file__), os.path.join(launcher_root, "scripts", "agent-runtime.py"))
+            shutil.copy2(stub_rsv, os.path.join(launcher_root, "scripts", "agent-delegate.sh"))
+            launched = subprocess.run([launcher, "l4-pin", "--json", "--", "do work"],
+                                      capture_output=True, text=True)
+            launcher_seen = json.load(open(os.path.join(launcher_root, "scripts", "reservation-seen.json")))
+            launcher_rows = list(bmod.load_reservations().values())
+            check("L4 P0-1: aw pins admit before real execution and settle after the worker exits",
+                  launched.returncode == 0 and launcher_seen["rows"]
+                  and launcher_rows[0]["state"] == "settled_pending_telemetry")
+            reset_store()
+            bmod.set_override("gpt-pi", cooldown_min=30)
+            os.unlink(os.path.join(launcher_root, "scripts", "reservation-seen.json"))
+            refused_launch = subprocess.run([launcher, "l4-pin", "--", "do work"], capture_output=True, text=True)
+            check("L4 P0-1: aw refuses cooled alias without launching its worker",
+                  refused_launch.returncode == 3 and "Running as pinned" not in refused_launch.stderr
+                  and not os.path.exists(os.path.join(launcher_root, "scripts", "reservation-seen.json")))
+            bmod.set_override("gpt-pi", clear=True)
+            reset_store()
+            bmod._atomic_write_json(os.path.join(bdir, "snapshot.json"), l4_snapshot)
+
+            lock_observations = []
+            original_plan = rtmod.plan_for_role
+            def locked_plan(*pa, **kw):
+                fd = os.open(os.path.join(bdir, ".reservations.lock"), os.O_RDWR)
+                try:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        lock_observations.append(True)
+                    else:
+                        lock_observations.append(False)
+                finally:
+                    os.close(fd)
+                return original_plan(*pa, **kw)
+            with patch.object(rtmod, "plan_for_role", side_effect=locked_plan):
+                transaction_run = admitted_run()
+            check("L4 P0-3: production scoring/selection runs under the same cross-process lock as reservation persistence",
+                  transaction_run[0] == 0 and lock_observations == [True])
+
+            reset_store()
+            warm_root = os.path.join(td, "l4-warm-slots")
+            warm_workspace = os.path.realpath(repo)
+            with patch.dict(os.environ, {"AGY_SESSION_STORE_DIR": warm_root,
+                                         "ANTIGRAVITY_CONVERSATION_ID": "l4-warm-conv"}):
+                warm_slot = _prepare_sticky_slot(
+                    bmod, [], {}, warm_workspace, "project-coding", "", ["app.py"], "l4-module",
+                    "sol", "write", l4_registry["agents"]["sol"]["model"], rmod,
+                    l4_registry["agents"], l4_registry["routes"])
+                _safe_atomic_write_text(os.path.join(warm_slot["sticky_dir"], "meta.json"), json.dumps({
+                    "agent_id": "sol", "status": "ready", "turns": 1, "thinking": "high",
+                    "workspace": warm_workspace, "mode": "write", "model": l4_registry["agents"]["sol"]["model"]}))
+                _record_sticky_result(warm_slot, warm_workspace, "project-coding", l4_registry["agents"]["sol"]["model"],
+                                      0, "r_l4_warm", "sol", False)
+                os.close(warm_slot["lock_fd"])
+                warm_order = []
+                original_warm_lookup = _find_warm_sticky_agent
+                def warm_lookup(*pa, **kw):
+                    warm_order.append("warm")
+                    return original_warm_lookup(*pa, **kw)
+                def fresh_rank(*pa, **kw):
+                    warm_order.append("plan")
+                    plan_doc = original_plan(*pa, **kw)
+                    alternatives = [c for c in plan_doc["decision"]["ordered_candidates"] if c["agent_id"] != "sol"]
+                    if alternatives:
+                        plan_doc["agent_id"] = alternatives[0]["agent_id"]
+                    return plan_doc
+                with patch(__name__ + "._find_warm_sticky_agent", side_effect=warm_lookup), \
+                        patch.object(rtmod, "plan_for_role", side_effect=fresh_rank):
+                    preserved = admitted_run(fresh=False, owns=["app.py"], module="l4-module")
+                preserved_summary = json.loads(preserved[3])
+                check("L4 WarmSession: scoped healthy warm identity is found before EC ranking and directly retained",
+                      preserved[0] == 0 and preserved[1]["agent"] == "sol"
+                      and preserved_summary["session_policy"] == "sticky_reuse"
+                      and warm_slot["sticky_dir"] in preserved[1]["argv"] and warm_order == ["warm", "plan"])
+                with patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "other-conversation"}):
+                    other_warm = original_warm_lookup(
+                        bmod, rmod, l4_registry, [], {}, warm_workspace, "project-coding", "", ["app.py"],
+                        "l4-module", time.time(), "", policy=rtmod.load_policy(rmod))
+                bmod.set_override("gpt-pi", cooldown_min=30)
+                cooled_lookup = original_warm_lookup(
+                    bmod, rmod, l4_registry, [], {}, warm_workspace, "project-coding", "", ["app.py"],
+                    "l4-module", time.time(), "", policy=rtmod.load_policy(rmod))
+                bmod.set_override("gpt-pi", clear=True)
+                check("L4 WarmSession: cross-conversation and cooldown sessions are never preserved",
+                      other_warm is None and cooled_lookup is None)
             reset_store()
 
             rc_hard, argv_hard = delegate_argv(specialty="backend-systems", timeout=120)
@@ -2736,10 +3024,14 @@ def run_self_tests() -> int:
                     eval_tiers.append(pkw.get("complexity_tier", ""))
                     return real_eval_routing(*pa, **pkw)
 
-                def fake_degraded(_runs, _outcomes, aid, *_a, **_kw):
-                    return (aid in degraded_ids, 6.0 if aid in degraded_ids else 0.0)
+                real_health = evaluate_runtime_health
+                def fake_health(_runs, _outcomes, aid, *_a, **_kw):
+                    result = real_health(_runs, _outcomes, aid, *_a, **_kw)
+                    if aid in degraded_ids:
+                        result.update(degraded=True, cooldown_hours_left=6.0)
+                    return result
                 with patch.object(rtmod, "evaluate_routing", side_effect=spy_eval), \
-                        patch.object(this_mod, "is_auto_degraded", side_effect=fake_degraded), \
+                        patch.object(this_mod, "evaluate_runtime_health", side_effect=fake_health), \
                         patch("sys.stderr", err_deg):
                     rc_d, argv_d = delegate_argv(agent=None, thinking=None, **overrides)
                 return rc_d, argv_d, eval_tiers, err_deg.getvalue()
@@ -2752,7 +3044,7 @@ def run_self_tests() -> int:
                 check(f"cmd_run degraded L4 {deg_role} winner falls back to another Tier-4 pair only",
                       role_tier(l4_primary, deg_role) == 4 and rc_d4 == 0
                       and replacement_d4 not in (None, l4_primary) and role_tier(replacement_d4, deg_role) == 4
-                      and tiers_d4 == ["L4", "L4"]
+                      and tiers_d4 == ["L4"]
                       and argv_d4[argv_d4.index("--complexity-tier") + 1] == "L4")
                 flagships = {aid for aid in rmod.load_registry(reg_path).get("agents", {})
                              if role_tier(aid, deg_role) == 4}
@@ -2762,7 +3054,7 @@ def run_self_tests() -> int:
                     flagships, role=deg_role, complexity_tier="L4")
                 check(f"cmd_run exits 3 when every Tier-4 {deg_role} pair is degraded instead of downgrading to Tier 3",
                       len(flagships) >= 2 and lower_healthy and rc_all4 == 3 and argv_all4 == []
-                      and tiers_all4 == ["L4", "L4"] and "24h-degraded" in err_all4)
+                      and tiers_all4 == ["L4"] and "24h-degraded" in err_all4)
 
             owns4 = ["src/a.py", "src/b.py", "src/c.py", "src/d.py"]
             l3_plan = rtmod.plan_for_role(bmod, rmod, "project-coding", owns_count=4, now=time.time())
@@ -2770,12 +3062,12 @@ def run_self_tests() -> int:
             check("cmd_run degraded owns-escalated L3 winner re-gates the replacement to Tier 3+",
                   l3_plan["complexity_tier"] == "L3" and rc_d3 == 0 and argv_d3
                   and argv_d3[0] != l3_plan["agent_id"] and role_tier(argv_d3[0], "project-coding") >= 3
-                  and tiers_d3 == ["L3", "L3"] and "--complexity-tier" not in argv_d3
+                  and tiers_d3 == ["L3"] and "--complexity-tier" not in argv_d3
                   and argv_d3[argv_d3.index("--owns-count") + 1] == "4")
             plain_plan = rtmod.plan_for_role(bmod, rmod, "project-coding", now=time.time())
             rc_dp, argv_dp, tiers_dp, _ = degraded_run({plain_plan["agent_id"]})
             check("cmd_run degraded plain winner keeps the pooled legacy replacement (no tier slice)",
-                  rc_dp == 0 and argv_dp and argv_dp[0] != plain_plan["agent_id"] and tiers_dp == ["", ""])
+                  rc_dp == 0 and argv_dp and argv_dp[0] != plain_plan["agent_id"] and tiers_dp == [""])
 
             # Non-positive --timeout must fail fast (exit 2) before launching the delegate; it must never be treated
             # as "omitted" (planner timeout substitution + --planner-budget).
@@ -2860,6 +3152,7 @@ def run_self_tests() -> int:
 
             def run_sticky(*, role="project-coding", agent="sol", owns=("scripts/x.py",), specialty=None,
                            module=None, fresh=False, session=None, with_new_flags=False, extra_env=None, store=None):
+                bmod._save_reservations({})  # Session cases isolate policy, not cumulative provider consumption.
                 sticky_case_seq[0] += 1
                 scen_store = store or (extra_env or {}).get("store_dir") or os.path.join(sticky_store_root, f"case_{sticky_case_seq[0]}")
                 log_path = os.path.join(td, f"sticky-log-{sticky_case_seq[0]}.jsonl")
@@ -3470,6 +3763,9 @@ def main(argv=None) -> int:
     p_run.add_argument("--no-burn", action="store_true")
     p_run.add_argument("--complexity-tier", choices=fleet_metrics.COMPLEXITY_TIERS, default='')
     p_run.add_argument("--json", action="store_true")
+    p_run.add_argument("--quiet", action="store_true")
+    p_run.add_argument("--fleet-only", action="store_true")
+    p_run.add_argument("--is-resume", action="store_true")
     p_run.add_argument("prompt", nargs=argparse.REMAINDER)
 
     p_insp = sub.add_parser("inspect", help="Run ledger-authorized cross-family inspection for an executor run_id")
@@ -3487,6 +3783,26 @@ def main(argv=None) -> int:
     p_pin.add_argument("--fleet-only", action="store_true")
     p_pin.add_argument("--is-resume", "--resume", action="store_true")
 
+    p_admit = sub.add_parser("admit-pin", help="Atomically admit an explicit agent or alias before dispatch")
+    p_admit.add_argument("--agent", required=True)
+    p_admit.add_argument("--role", default="project-coding")
+    p_admit.add_argument("-t", "--timeout", type=int, default=1200)
+    p_admit.add_argument("--owner-pid", type=int, default=os.getppid())
+    p_admit.add_argument("-m", "--model", default=None)
+    p_admit.add_argument("--json", action="store_true")
+    p_admit.add_argument("--quiet", action="store_true")
+    p_admit.add_argument("--fleet-only", action="store_true")
+    p_admit.add_argument("--is-resume", action="store_true")
+    p_admit.add_argument("--delegate-args", nargs=argparse.REMAINDER, default=[])
+
+    p_attach = sub.add_parser("attach-pin", help="Bind an admitted pin to its worker process")
+    p_attach.add_argument("--reservation-id", required=True)
+    p_attach.add_argument("--pid", type=int, required=True)
+
+    p_settle = sub.add_parser("settle-pin", help="Settle a completed explicit pin's reservation")
+    p_settle.add_argument("--reservation-id", required=True)
+    p_settle.add_argument("--usage", help="Actual or estimated window usage JSON")
+
     p_chk = sub.add_parser("session-check", help="Read-only reuse verdict for an explicit -s STATE_DIR "
                            f"(exit 0=resume, 2=corrupt meta.json, {SESSION_BLOCKED_EXIT}=blocked under enforce)")
     p_chk.add_argument("--state-dir", required=True)
@@ -3503,6 +3819,33 @@ def main(argv=None) -> int:
         return run_self_tests()
     if args.cmd == "pin-notice":
         return cmd_pin_notice(args)
+    if args.cmd == "admit-pin":
+        if args.delegate_args:
+            flags = args.delegate_args
+            flags = flags[:flags.index("--")] if "--" in flags else flags
+            opts = argparse.ArgumentParser(add_help=False)
+            opts.add_argument("-t", "--timeout", type=int)
+            opts.add_argument("--role")
+            opts.add_argument("-m", "--model")
+            opts.add_argument("-s", "--session")
+            for flag in ("--json", "--quiet", "--fleet-only", "--is-resume"):
+                opts.add_argument(flag, action="store_true")
+            forwarded, _ = opts.parse_known_args(flags)
+            for field in ("timeout", "role", "model"):
+                if getattr(forwarded, field) is not None:
+                    setattr(args, field, getattr(forwarded, field))
+            for field in ("json", "quiet", "fleet_only", "is_resume"):
+                setattr(args, field, getattr(args, field) or getattr(forwarded, field))
+            args.is_resume = args.is_resume or bool(forwarded.session)
+        if args.timeout <= 0:
+            parser.error("--timeout must be positive")
+        return cmd_admit_pin(args)
+    if args.cmd == "settle-pin":
+        return cmd_settle_pin(args)
+    if args.cmd == "attach-pin":
+        budget_mod = _load_sibling("agent-budget.py", "rt_budget")
+        budget_mod.attach_reservation_worker(args.reservation_id, args.pid)
+        return 0
     if args.cmd == "session-check":
         return cmd_session_check(args)
     if args.cmd == "run":

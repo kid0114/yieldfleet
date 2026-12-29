@@ -61,7 +61,7 @@
           <div class="kpi-label" data-i18n="Burn now">Burn now</div>
           <div class="kpi-val" id="kpiBurnVal">—</div>
           <div class="kpi-sub" id="kpiBurnSub" data-i18n="Checking pools...">Checking pools...</div>
-          <button class="btn sm primary" id="kpiBurnBtn" type="button" hidden data-i18n="Burn 48h">Burn 48h</button>
+          <button class="btn sm primary" id="kpiBurnBtn" type="button" hidden data-i18n="Focus 48h">Focus 48h</button>
         </div>
         <div class="kpi" id="kpiFocus">
           <div class="kpi-label" data-i18n="Focus pool">Focus pool</div>
@@ -634,7 +634,7 @@
             <div class="rt-bars" id="rtBars"></div>
             <details class="rt-disclosure rt-diag" id="rtDiagBox">
               <summary data-i18n="Diagnostics: Expected Loss">Diagnostics: Expected Loss</summary>
-              <p class="subline muted" data-i18n="Loss is a secondary diagnostic. It never changes which model is dispatched.">Loss is a secondary diagnostic. It never changes which model is dispatched.</p>
+              <p class="subline muted" data-i18n="Expected Cost (EC) is the primary, authoritative ranker. Expected Loss is diagnostic telemetry and a secondary tie-breaker: inside the near-tie band (within 5% and $0.03 of the best EC), it decides only after the reset-horizon day bucket.">Expected Cost (EC) is the primary, authoritative ranker. Expected Loss is diagnostic telemetry and a secondary tie-breaker: inside the near-tie band (within 5% and $0.03 of the best EC), it decides only after the reset-horizon day bucket.</p>
               <div class="hm-seg" id="rtPreviewSeg" role="group" aria-label="Breakdown metric" data-i18n-aria="Breakdown metric">
                 <button type="button" data-val="expected_cost" class="on" aria-pressed="true">EC ($)</button>
                 <button type="button" data-val="expected_loss" aria-pressed="false">Loss (L)</button>

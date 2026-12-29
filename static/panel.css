@@ -3006,7 +3006,9 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
 
 @media (max-width: 420px) {
   .topbar .top-right .btn,
-  .topbar .top-right .btn.sm { margin-left: 4px; padding: 0 7px; font-size: 12px; }
+  .topbar .top-right .btn.sm { margin-left: 4px; padding: 0 6px; font-size: 12px; }
+  /* The product name outranks the host pill, which stays available on wider screens. */
+  .brand-host { display: none; }
   .logo { width: 28px; height: 28px; margin-right: 7px; }
   .topbar:has(#phoneBtn:not([hidden])) .logo { display: none; }
   .brand-name { font-size: 14.5px; }
@@ -6885,6 +6887,12 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
 .rt-detail-ec { font-size: 13px; color: var(--text-2); }
 .rt-excluded { margin: 14px 0; }
 .rt-excluded h4 { margin: 0; font-size: 13px; }
+.rt-excluded-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.rt-excluded-group { min-width: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 12px; color: var(--text-2); }
+.rt-excluded-head { display: flex; flex-wrap: wrap; gap: 2px 8px; }
+.rt-excluded-head > * { min-width: 0; overflow-wrap: anywhere; }
+.rt-excluded-pairs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.rt-excluded-pair { max-width: 100%; padding: 1px 6px; border-radius: 4px; background: var(--surface-3); color: var(--text); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .rt-diag > .hm-seg { margin-top: 8px; }
 .rt-comp-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 10px 0 14px; }
 .rt-wins { color: var(--text-2); font-size: 11px; margin-inline-start: auto; }
@@ -6914,6 +6922,11 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
 .rt-spotlight-label { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 12px; min-width: 0; max-width: 100%; }
 .rt-spotlight-label select { width: auto; min-width: 100px; max-width: 250px; }
 .rt-ladder-legend { font-size: 11px; color: var(--text-2); line-height: 1.6; }
+.rt-ladder-legend .nowrap { white-space: nowrap; }
+.rt-ladder-caption { flex: 1 1 100%; min-width: 0; margin: 0; font-size: 12px; line-height: 1.5; color: var(--text-2); }
+.rt-ladder-caption strong { color: var(--text); font-weight: 650; }
+.rt-thinking-chip { display: inline-block; flex: 0 0 auto; padding: 0 5px; border: 1px solid var(--accent-border); border-radius: 4px; background: var(--accent-soft); color: var(--text); font-size: 10px; font-weight: 600; line-height: 1.5; white-space: nowrap; }
+.rt-grid-candidate-cost .rt-thinking-chip { margin-inline-end: 5px; }
 .rt-grid-matrix { display: grid; grid-template-columns: minmax(76px, .5fr) repeat(var(--rt-role-count, 5), minmax(0, 1fr)); gap: 7px; min-width: 0; }
 .rt-grid-corner, .rt-grid-colhead { color: var(--text-2); font-size: 11px; font-weight: 650; overflow-wrap: anywhere; padding: 6px; }
 .rt-grid-rail, .rt-tier-band { --rt-tier-color: var(--rt-slate); border-inline-start: 4px solid var(--rt-tier-color); }

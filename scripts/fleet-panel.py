@@ -5748,8 +5748,8 @@ def run_self_tests() -> int:
                     cli_order = [c['pair_id'] for c in cli_plan['decision']['ordered_candidates']]
                     equal_cells.append(bool(cli_order) and cell['ordered_pair_ids'] == cli_order == sliced['ec']['ranked']
                                        and cell['winner']['pair_id'] == cli_order[0]
-                                       and [c['pair_id'] for c in cell['candidates']]
-                                       == [pid for pid in cli_order if pid in {c['pair_id'] for c in cell['candidates']}]
+                                       and [c['pair_id'] for c in cell['candidates']] == cli_order
+                                       and [c['decision_rank'] for c in cell['candidates']] == list(range(1, len(cli_order) + 1))
                                        and not set(cli_order) & {pid for row in cell['excluded'] for pid in row['pair_ids']}
                                        and {pid: row['reason'] for row in cell['excluded'] for pid in row['pair_ids']}
                                        == cli_plan['decision']['excluded_reasons'])

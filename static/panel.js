@@ -12,7 +12,8 @@
     "Modeled estimate, not a provider invoice.": "模型估算值，并非服务商账单。",
     "near-tie EC; #1 won on reset horizon / Loss": "EC 几乎打平；第一名凭重置周期 / Loss 胜出",
     "Diagnostics: Expected Loss": "诊断：期望损失 (Loss)", "Breakdown metric": "拆解指标",
-    "Loss is a secondary diagnostic. It never changes which model is dispatched.": "Loss 仅为辅助诊断指标，不会改变实际调度的模型。",
+    "Expected Cost (EC) is the primary, authoritative ranker. Expected Loss is diagnostic telemetry and a secondary tie-breaker: inside the near-tie band (within 5% and $0.03 of the best EC), it decides only after the reset-horizon day bucket.": "期望成本（EC）是首要且权威的排序依据。期望损失（Loss）用于诊断遥测，并作为次级平局裁定：仅在几乎打平区间内（与最优 EC 相差不超过 5% 且不超过 $0.03），先比较重置周期（按天分档），再比较 Loss。",
+    "Confidence-adjusted reliability · 100 × p_rank": "置信校正可靠度 · 100 × p_rank",
     "Spotlight agent": "聚光灯", "Clear spotlight": "清除聚光灯", "Near tie": "几乎打平",
     "Loading dispatch ladder…": "正在加载调度阶梯…", "Retry ladder": "重试阶梯",
     "Why #2 lost to #1": "第二名为何不敌第一名", "Quota / Cash (pre-burn)": "配额 / 现金（抵扣前）", "Trial Credit": "试用抵扣",
@@ -20,7 +21,9 @@
     "Fast": "L1 轻量", "L2 Code": "L2 工程", "L3 Code": "L3 工程", "Review": "L3 审查", "L4 Top": "L4 旗舰",
     "Budget": "配额", "Control": "控制", "Agents": "代理", "Workers": "工作进程", "Runs": "运行记录", " & Ledger": "与记录",
     "Loading...": "加载中…", "Loading…": "加载中…", "Phone": "手机", "Phone ({count})": "手机 ({count})",
-    "Guide": "指南", "Open in-UI guide": "打开内置指南", "Search guide…": "搜索指南…", "Close": "关闭",
+    "Guide": "指南", "Open in-UI guide": "打开内置指南",
+    "Guide: Multi-pool quota": "指南：多池配额", "Guide: Usage heatmap": "指南：用量热力图",
+    "Guide: Routing policy": "指南：路由策略", "Guide: Dispatch ledger": "指南：派单流水", "TTFT": "TTFT", "Search guide…": "搜索指南…", "Close": "关闭",
     "Pair a phone or manage paired devices": "配对手机或管理已配对设备",
     "Toggle light/dark theme": "切换浅色或深色主题", "Light": "浅色", "Dark": "深色",
     "Switch to light theme": "切换为浅色主题", "Switch to dark theme": "切换为深色主题",
@@ -28,7 +31,7 @@
     "Refresh quota": "刷新配额", "Refreshing…": "刷新中…", "Offline · retrying": "离线 · 正在重试",
     "Stale · refreshing…": "已过期 · 刷新中…", "Stale · {age} old": "已过期 · {age}前",
     "Cached {age} ago": "缓存于{age}前", "stale": "数据已过期",
-    "Burn now": "优先消耗", "Checking pools...": "检查配额池…", "Burn 48h": "优先用 48h",
+    "Burn now": "优先消耗", "Checking pools...": "检查配额池…",
     "Focus pool": "限定配额池", "All pools": "全部配额池", "No restriction active": "未设置限制",
     "Allow all": "允许全部", "Active workers": "运行中的进程", "0 running": "0 个运行中",
     "View live steps & ledger": "查看实时步骤与调度记录", "Next: {pool} · reset {time}": "优先：{pool} · {time}后重置",
@@ -294,7 +297,7 @@
     "Switch to light theme": "切换到浅色主题",
     "Switch to dark theme": "切换到深色主题",
     "Checking pools...": "正在检查配额池…",
-    "Burn 48h": "聚焦 48h",
+    "Focus 48h": "聚焦 48h",
     "All pools": "全部配额池",
     "No restriction active": "当前未限制池子",
     "Active workers": "运行中任务",
@@ -756,12 +759,12 @@
         en: `<p>agy-fleet tracks two quota windows for every pool: a weekly window and a rolling 5-hour window. Pools move through four states:</p>
 <ul><li><strong>BURN</strong> / <strong>EXPIRING_SURPLUS</strong>: the pool has surplus credits resetting soon and is consumed first.</li><li><strong>NORMAL</strong>: healthy pacing, no urgency.</li><li><strong>CONSERVE</strong>: two distinct scopes — <strong>5h throttle</strong> and <strong>Weekly conserve</strong> (see below).</li><li><strong>COOLDOWN</strong>: quota exhausted or reactive cooldown.</li></ul>
 <p><strong>5h throttle</strong> (<code>h5_rem &lt; 20%</code>) is a short-term per-pool burst throttle that keeps review headroom available; it never blocks high-priority reviews like <code>astra</code>/<code>opus</code>—only <strong>COOLDOWN</strong> blocks. <strong>Weekly conserve</strong> (mid-week pacing) triggers ONLY when <code>R_wk &lt; 50% &amp;&amp; h_wk &gt; 48h &amp;&amp; surplus &lt; -15%</code> (<code>weekly_rem_pct &lt; 50% &amp;&amp; weekly_hours_left &gt; 48h &amp;&amp; net_surplus &lt; -15%</code>) AND the pool has no unexpired reset credit (<code>reset_credits_count == 0</code>) AND no healthy N-account same-family peer redundancy (<code>peer_spare_wk_pct &gt;= 60%</code> &amp; <code>family_avg_surplus &gt;= -15%</code>). Weekly reserve tiers name how low the weekly window is: <strong>Near empty</strong> when <code>2% &lt; R_wk &lt;= 5%</code> (<code>h_wk &gt; 1h</code>), <strong>Low remaining</strong> when <code>5% &lt; R_wk &lt;= 12%</code> (<code>h_wk &gt; 2h</code>), and <strong>Tight reserve</strong> when <code>12% &lt; R_wk &lt;= 25%</code> — a NORMAL hint, not CONSERVE or COOLDOWN. The final 48h before weekly reset skips weekly-pacing conservation so quota is not wasted. In that tail a calm <strong>Tail headroom</strong> hint (<code>weekly_reserve_tier = "tail_headroom"</code>) marks a NORMAL, non-burst-guarded pool with <code>h_wk &lt;= 48h</code>, <code>surplus &gt;= -5%</code> and <code>R_5h &gt;= 50%</code> (or unknown) — informational only, no routing penalty.</p>
-<p><strong>EXPIRING_SURPLUS</strong> (burn first) uses a 3-step surplus ladder as the weekly reset approaches: <code>h_wk &lt;= 24h</code> needs <code>surplus &gt;= 0%</code>; <code>24h &lt; h_wk &lt;= 48h</code> needs <code>&gt;= 10%</code>; <code>48h &lt; h_wk &lt;= 65h</code> needs <code>&gt;= 15%</code> (the 24-65h steps also need confidence high/med and <code>R_5h &gt;= 50%</code> or unknown). A reset credit expiring within 72h also qualifies. An <strong>announced extra reset</strong> (<code>extra_reset_at</code>, logged with <em>Extra reset</em> on the Budget card) within 72h drives EXPIRING_SURPLUS too (<code>announced_reset = true</code>) and shows as “announced reset in …” — separate from saved reset credits <code>↺</code>.</p>
+<p><strong>EXPIRING_SURPLUS</strong> (burn first) follows one continuous curve rather than fixed hour steps. The burn window opens <strong>72–96h</strong> before the weekly reset (84h at the midpoint): the larger the surplus that would expire, the earlier it opens, and the discount deepens smoothly until the reset. The badge appears once the weekly multiplier reaches <code>λ_wk &lt;= 0.75</code> with <code>R_wk &gt;= 4%</code>, confidence high/med, and <code>R_5h &gt;= 50%</code> (or no 5h window). A reset credit expiring within 72h also qualifies. An <strong>announced extra reset</strong> (<code>extra_reset_at</code>, logged with <em>Extra reset</em> on the Budget card) within 72h drives EXPIRING_SURPLUS too (<code>announced_reset = true</code>) and shows as “announced reset in …” — separate from saved reset credits <code>↺</code>.</p>
 <p>The 5h guard pauses burst spend when the 5h window drops below 50%. Burn-first pools use expiring credits before they reset. Pricing can be bundled across shared accounts (agy + agy-3p + pi-ultra, gpt-pi + gpt-omp) or split per pool in the Subscription pricing card.</p>`,
         zh: `<p>agy-fleet 为每个配额池跟踪两个窗口：周窗口与滚动 5 小时窗口。池子按四种状态运行：</p>
 <ul><li><strong>BURN / EXPIRING_SURPLUS</strong>：临期富余额度，优先消耗。</li><li><strong>NORMAL</strong>：节奏健康，无紧迫。</li><li><strong>CONSERVE</strong>：分为两个独立范围——<strong>5h 收敛</strong>与<strong>周省着用</strong>（见下）。</li><li><strong>COOLDOWN</strong>：配额耗尽或触发冷却。</li></ul>
 <p><strong>5h 收敛</strong>（<code>h5_rem &lt; 20%</code>）按池对短期突发消耗限流，保留审查余量；绝不会阻断 <code>astra</code>/<code>opus</code> 等高优先级审查（只有 <strong>COOLDOWN</strong> 才会阻断）。<strong>周省着用</strong>（周中节奏）仅在 <code>R_wk &lt; 50% &amp;&amp; h_wk &gt; 48h &amp;&amp; surplus &lt; -15%</code>（<code>weekly_rem_pct &lt; 50% &amp;&amp; weekly_hours_left &gt; 48h &amp;&amp; net_surplus &lt; -15%</code>），且该池无未过期重置额度（<code>reset_credits_count == 0</code>）、也无健康的同家族 N 账号冗余（<code>peer_spare_wk_pct &gt;= 60%</code> 且 <code>family_avg_surplus &gt;= -15%</code>）时触发。周余量分级：<strong>即将耗尽</strong>为 <code>2% &lt; R_wk &lt;= 5%</code>（<code>h_wk &gt; 1h</code>），<strong>余量告急</strong>为 <code>5% &lt; R_wk &lt;= 12%</code>（<code>h_wk &gt; 2h</code>），<strong>余量偏紧</strong>为 <code>12% &lt; R_wk &lt;= 25%</code>——属 NORMAL 提示，不是 CONSERVE 或 COOLDOWN。周重置前最后 48 小时跳过周节奏收敛，避免额度浪费；此时若池子为 NORMAL、未触发 5h 保护，且 <code>h_wk &lt;= 48h</code>、<code>surplus &gt;= -5%</code>、<code>R_5h &gt;= 50%</code>（或未知），会显示平和的<strong>临期余量</strong>提示（<code>weekly_reserve_tier = "tail_headroom"</code>）——仅提示，不影响路由。</p>
-<p><strong>EXPIRING_SURPLUS</strong>（优先消耗）随周重置临近采用三档盈余阈值：<code>h_wk &lt;= 24h</code> 需 <code>surplus &gt;= 0%</code>；<code>24h &lt; h_wk &lt;= 48h</code> 需 <code>&gt;= 10%</code>；<code>48h &lt; h_wk &lt;= 65h</code> 需 <code>&gt;= 15%</code>（24–65h 两档另需置信度 high/med 且 <code>R_5h &gt;= 50%</code> 或未知）；72h 内到期的重置额度同样触发。72h 内已登记的<strong>临时重置</strong>（<code>extra_reset_at</code>，通过配额卡片的“登记临时重置”记录）也会触发 EXPIRING_SURPLUS（<code>announced_reset = true</code>），并显示为“临时重置 · …后”——与已存重置额度 <code>↺</code> 区分。</p>
+<p><strong>EXPIRING_SURPLUS</strong>（优先消耗）采用一条连续曲线，不再按固定小时分档。优先消耗窗口在周重置前 <strong>72–96h</strong> 开启（中点 84h）：将要过期的富余越多，开启越早，折扣随重置临近平滑加深。当周乘数 <code>λ_wk &lt;= 0.75</code>，且 <code>R_wk &gt;= 4%</code>、置信度 high/med、<code>R_5h &gt;= 50%</code>（或无 5h 窗口）时显示该标签。72h 内到期的重置额度同样触发。72h 内已登记的<strong>临时重置</strong>（<code>extra_reset_at</code>，通过配额卡片的“登记临时重置”记录）也会触发 EXPIRING_SURPLUS（<code>announced_reset = true</code>），并显示为“临时重置 · …后”——与已存重置额度 <code>↺</code> 区分。</p>
 <p>5h guard 在 5h 窗口低于 50% 时暂停突发消耗；优先消耗池会在额度重置前用完临期余额。共享账号（agy + agy-3p + pi-ultra、gpt-pi + gpt-omp）可在订阅定价卡片中合并计费，或按池拆分。</p>`
       },
       formulas: [
@@ -772,8 +775,8 @@
         },
         {
           label: { en: "EXPIRING_SURPLUS (burn first)", zh: "EXPIRING_SURPLUS（优先消耗）" },
-          expr: "net_surplus >= 0 && weekly_hours_left <= 24  (final-24h burn priority; precedes weekly CONSERVE)\nOR net_surplus >= 10 && 24 < weekly_hours_left <= 48 && confidence in {high, med} && (h5_rem is None || h5_rem >= 50)\nOR net_surplus >= 15 && 48 < weekly_hours_left <= 65 && confidence in {high, med} && (h5_rem is None || h5_rem >= 50)\nOR reset_credits_count > 0 && credit_hours_left <= 72 && h5_rem >= 50\nOR extra_reset_at within 72h (announced_reset = true)\nTail headroom: state == NORMAL && !burst_guarded && weekly_hours_left <= 48 && net_surplus >= -5 && (h5_rem is None || h5_rem >= 50)  (weekly_reserve_tier = 'tail_headroom'; calm hint, no routing penalty)",
-          note: { en: "3-step ladder: surplus >= 0% when h_wk <= 24h (precedes weekly CONSERVE), >= 10% for 24-48h, >= 15% for 48-65h. EXPIRING_WINDOW_HOURS = 65, CREDIT_EXPIRING_WINDOW_HOURS = 72. An announced extra reset (extra_reset_at, <=72h; use Extra reset on the Budget card) also burns first and shows “announced reset in …”, distinct from saved reset credits ↺. The 5h guard (burst_guarded) pauses burn when h5_rem < 50%.", zh: "三档阶梯：h_wk <= 24h 时 surplus >= 0%（先于周 CONSERVE）、24–48h 为 >= 10%、48–65h 为 >= 15%。EXPIRING_WINDOW_HOURS = 65，CREDIT_EXPIRING_WINDOW_HOURS = 72。已登记的临时重置（extra_reset_at，72h 内；用配额卡片的“登记临时重置”）同样优先消耗并显示“临时重置 · …后”，不同于已存重置额度 ↺。5h 余量 h5_rem < 50% 时 5h guard（burst_guarded）暂停消耗。" }
+          expr: "pace = 100 * h_wk / 168\nnet = R_wk - pace - 10 * min(h_wk / 48, 1)\ns = clamp(net / min(40, R_wk), 0, 1)\nh_start = 72 + 24 * s   (72h-96h; 84h at s = 0.5)\nx = clamp(1 - h_wk / h_start, 0, 1)\nearly = 0.15 * clamp((R_wk - pace) / 25, 0, 1) * clamp((168 - h_wk) / 72, 0, 1)\nlate = 0.80 * s * 3x / (1 + 2x)\nlambda_wk = 1 - (early + late) * clamp((R_wk - 2) / 3, 0, 1)   (when R_wk >= pace, before low-balance conservation)\nEXPIRING_SURPLUS: lambda_wk <= 0.75 && R_wk >= 4 && confidence in {high, med} && (no 5h window || h5_rem >= 50)\nOR reset_credits_count > 0 && credit_hours_left <= 72 && h5_rem >= 50\nOR extra_reset_at within 72h (announced_reset = true)\nTail headroom: state == NORMAL && !burst_guarded && weekly_hours_left <= 48 && net_surplus >= -5 && (h5_rem is None || h5_rem >= 50)  (weekly_reserve_tier = 'tail_headroom'; calm hint, no routing penalty)",
+          note: { en: "Adaptive window: burn-first opens 72-96h before the weekly reset (84h midpoint), earlier for a larger expiring surplus, and deepens continuously; there are no fixed hour steps. Saved reset credits keep their own window, CREDIT_EXPIRING_WINDOW_HOURS = 72. An announced extra reset (extra_reset_at, <=72h; use Extra reset on the Budget card) also burns first and shows “announced reset in …”, distinct from saved reset credits ↺. The 5h guard (burst_guarded) pauses burn when h5_rem < 50%.", zh: "自适应窗口：优先消耗在周重置前 72–96h 开启（中点 84h），将过期的富余越多开启越早，并连续加深，不再有固定小时分档。已存重置额度沿用独立窗口 CREDIT_EXPIRING_WINDOW_HOURS = 72。已登记的临时重置（extra_reset_at，72h 内；用配额卡片的“登记临时重置”）同样优先消耗并显示“临时重置 · …后”，不同于已存重置额度 ↺。5h 余量 h5_rem < 50% 时 5h guard（burst_guarded）暂停消耗。" }
         },
         {
           label: { en: "CONSERVE (5h throttle vs Weekly conserve) and COOLDOWN", zh: "CONSERVE（5h 收敛 vs 周省着用）与 COOLDOWN" },
@@ -810,10 +813,10 @@
       id: "control-routing",
       title: { en: "Routing policy & expected-cost ranking", zh: "路由策略与期望成本排序" },
       body: {
-        en: `<p>agy-fleet first qualifies candidates on confidence-adjusted reliability, then dispatches the lowest <strong>modeled risk-adjusted Expected Cost (EC)</strong>. EC is a modeled estimate, not a provider invoice. Expected Loss is a secondary diagnostic and only helps settle near ties. Three cost bases are available for display:</p>
+        en: `<p>agy-fleet first qualifies candidates on confidence-adjusted reliability, then dispatches the lowest <strong>modeled risk-adjusted Expected Cost (EC)</strong>. EC is a modeled estimate, not a provider invoice. EC is the primary, authoritative ranker. Expected Loss is diagnostic telemetry and a secondary tie-breaker: inside the near-tie band (within 5% and $0.03 of the best EC), candidates are ordered by reset-horizon day bucket, then Loss. Three cost bases are available for display:</p>
 <ul><li><strong>Effective</strong>: blended subscription quota-equivalent plus real cash (default).</li><li><strong>Sub. real</strong>: amortized subscription cash outlay.</li><li><strong>API list</strong>: direct pay-as-you-go API list price.</li></ul>
 <p>Controls include Burn guard (shadow/off), Auto-Trial for scout/fast-task, Cross-family review, Preferred agents (±15% EC band), and custom role types or task specialties.</p>`,
-        zh: `<p>agy-fleet 先按置信校正可靠度筛选合格候选，再调度<strong>建模风险调整 EC</strong> 最低者。EC 为模型估算值，并非服务商账单；Loss 仅为辅助诊断，只参与几乎打平时的裁定。三种展示用成本口径：</p>
+        zh: `<p>agy-fleet 先按置信校正可靠度筛选合格候选，再调度<strong>建模风险调整 EC</strong> 最低者。EC 为模型估算值，并非服务商账单；EC 是首要且权威的排序依据；期望损失（Loss）用于诊断遥测，并作为次级平局裁定：在几乎打平区间内（与最优 EC 相差不超过 5% 且不超过 $0.03），先按重置周期（按天分档）排序，再比较 Loss。三种展示用成本口径：</p>
 <ul><li><strong>综合 EC</strong>：订阅配额等效 + 真实现金（默认）。</li><li><strong>订阅实付</strong>：摊销后的订阅现金支出。</li><li><strong>直连 API</strong>：按量付费的 API 目录价。</li></ul>
 <p>控制项包括 Burn guard（影子/关闭）、scout / fast-task 自动试用、跨家族审查、偏好代理（±15% EC 容差）以及自定义角色类型与任务专长。</p>`
       },
@@ -821,7 +824,7 @@
         {
           label: { en: "EC ($) rank total", zh: "EC ($) 排名总分" },
           expr: "rank_total = quota + cash + wait + rework + timeout + takeover",
-          note: { en: "Lowest rank_total among qualified candidates wins. Near ties are settled by reset horizon, then Loss.", zh: "合格候选中 rank_total 最低者胜出；几乎打平时依次比较重置周期与 Loss。" }
+          note: { en: "Lowest rank_total among qualified candidates wins. Candidates within 5% and $0.03 of the best EC are near ties, settled by reset-horizon day bucket, then Loss.", zh: "合格候选中 rank_total 最低者胜出；与最优 EC 相差不超过 5% 且不超过 $0.03 视为几乎打平，依次比较重置周期（按天分档）与 Loss。" }
         },
         {
           label: { en: "Quota and pool multiplier", zh: "配额成本与池乘数" },
@@ -1359,12 +1362,20 @@
       },
       {
         math: [
-          String.raw`\text{surplus} \ge 0 \;\land\; h_{\text{wk}} \le 24 \;\Rightarrow\; \text{EXPIRING\_SURPLUS precedes weekly CONSERVE}`,
-          String.raw`\text{surplus} \ge 10 \;\land\; 24 < h_{\text{wk}} \le 48 \;\land\; \text{conf} \in \text{\{high, med\}} \;\land\; \left(R_{5\text{h}} \ge 50 \lor R_{5\text{h}} = \text{None}\right)`,
-          String.raw`\text{surplus} \ge 15 \;\land\; 48 < h_{\text{wk}} \le 65 \;\land\; \text{conf} \in \text{\{high, med\}} \;\land\; \left(R_{5\text{h}} \ge 50 \lor R_{5\text{h}} = \text{None}\right)`,
+          String.raw`n = R_{\text{wk}} - \frac{100\, h_{\text{wk}}}{168} - 10 \cdot \min\!\left(\frac{h_{\text{wk}}}{48},\; 1\right)`,
+          String.raw`s = \operatorname{clip}\!\left(\frac{n}{\min(40,\; R_{\text{wk}})},\; 0,\; 1\right)`,
+          String.raw`h_{\text{start}} = 72 + 24\, s \;\in\; \left[72,\; 96\right]`,
+          String.raw`x = \operatorname{clip}\!\left(1 - \frac{h_{\text{wk}}}{h_{\text{start}}},\; 0,\; 1\right)`,
+          String.raw`\text{early} = 0.15 \cdot \operatorname{clip}\!\left(\frac{R_{\text{wk}} - 100\, h_{\text{wk}} / 168}{25},\; 0,\; 1\right) \cdot \operatorname{clip}\!\left(\frac{168 - h_{\text{wk}}}{72},\; 0,\; 1\right)`,
+          String.raw`\text{late} = 0.80\, s \cdot \frac{3 x}{1 + 2 x}`,
+          String.raw`\lambda_{\text{wk}} = 1 - (\text{early} + \text{late}) \cdot \operatorname{clip}\!\left(\frac{R_{\text{wk}} - 2}{3},\; 0,\; 1\right)`,
+          String.raw`\lambda_{\text{wk}} \le 0.75 \;\land\; R_{\text{wk}} \ge 4 \;\land\; \text{conf} \in \text{\{high, med\}} \;\land\; \left(R_{5\text{h}} \ge 50 \lor \text{no 5h window}\right)`,
           String.raw`\text{or}\quad n_{\text{credit}} > 0 \;\land\; h_{\text{credit}} \le 72 \;\land\; R_{5\text{h}} \ge 50 \quad\text{or}\quad h_{\text{extra}} \le 72`,
         ],
         vars: [
+          V("n, s", "expiring net surplus / normalized strength", "将过期净富余 / 归一化强度"),
+          V("h_start", "burn window opens (72–96h; 84h at s = 0.5)", "优先消耗窗口开启时刻（72–96h；s = 0.5 时为 84h）"),
+          V("λ_wk", "weekly price multiplier", "周配额价格乘数"),
           V("R_5h", "5h remaining %", "5h 剩余 %"), V("n_credit", "saved reset credits", "已存重置额度数"),
           V("h_credit", "hours to credit expiry", "额度到期小时"), V("h_extra", "hours to announced extra reset (extra_reset_at)", "距已登记临时重置小时"),
         ],
@@ -1906,7 +1917,7 @@
       data: null, liveTwStatus: null, liveTwRules: [], error: "", loading: false, saving: false, seq: 0, started: false,
       lastAttempt: 0, selectedRole: null, preview: "expected_cost",
       simulateNoBurn: false, showAllVariants: false, draft: null, dirty: false,
-      ladder: { data: null, loading: false, error: "", stale: false, seq: 0, viewMode: "comprehensive", ratedOnly: false, gridView: "reliability", spotlightAgent: "", selectedCell: null },
+      ladder: { data: null, loading: false, error: "", stale: false, seq: 0, viewMode: "comprehensive", ratedOnly: false, gridView: "reliability", spotlightAgent: "", spotlightPair: "", selectedCell: null },
       // Control-only complexity slice (all | L1..L4); never shared with state.insights.complexityTier.
       // `data` always stays the pooled payload (Insights/Workers read it); the L1..L4 slice lives in
       // `tierData`, paired by identity with the pooled `data` object it was fetched alongside (`tierBase`).
@@ -2551,9 +2562,12 @@
         if (r.expiring_credit) { subLabel = tr("Credit expiring", "重置卡临期"); subMod = "is-credit"; }
         else if (r.announced_reset) { subLabel = tr("Extra reset", "临时重置"); subMod = "is-extra"; }
         else if (finite(wkLeft) && wkLeft <= 24) { subLabel = tr("Final 24h", "24h冲刺"); subMod = "is-urgent"; }
-        else if (finite(wkLeft) && wkLeft <= 48) { subLabel = tr("24–48h surplus", "24–48h 富余"); subMod = "is-mid"; }
-        else { subLabel = tr("48–65h surplus", "48–65h 富余"); subMod = "is-early"; }
-        burnSubHtml = `<span class="burn-subtag ${subMod}"${tip}>${esc(subLabel)}</span>`;
+        // The weekly burn window opens 72–96h out (84h midpoint) depending on surplus size.
+        else if (finite(wkLeft) && wkLeft > 72) { subLabel = tr("72–96h surplus", "72–96h 富余"); subMod = "is-early"; }
+        else { subLabel = finite(wkLeft) ? tr("24–72h surplus", "24–72h 富余") : tr("Expiring surplus", "临期富余"); subMod = "is-mid"; }
+        const policyTip = r.expiring_credit || r.announced_reset ? "" : tr("Burn-first opens 72–96h before the weekly reset (84h midpoint), earlier for a larger surplus.", "优先消耗在周重置前 72–96h 开启（中点 84h），富余越多开启越早。");
+        const subTip = [r.reason, policyTip].filter(Boolean).join(" · ");
+        burnSubHtml = `<span class="burn-subtag ${subMod}"${subTip ? ` title="${esc(subTip)}"` : ""}>${esc(subLabel)}</span>`;
       }
       const statusHtml = burnSubHtml
         ? `<div class="status-stack">${mainStatusHtml}${burnSubHtml}</div>`
@@ -2611,7 +2625,7 @@
         { className: "cell-weekly", html: telemetryUnknown ? quotaUnknownHtml : quotaCell(wkHeld ? r.weekly_eff_rem_pct : r.weekly_rem_pct, r.weekly_hours_left, r, true, joinNotes(wkHeld && heldNote(r.reserved_wk_pct), wkNote)) },
         { className: "cell-5h", html: telemetryUnknown ? `<span class="muted">—</span>` : quotaCell(h5Held ? r.window_5h_eff_rem_pct : r.window_5h_rem_pct, r.window_5h_hours_left, r, false, joinNotes(h5Held && heldNote(r.reserved_h5_pct), h5Note)) },
         { className: "cell-agents", html: `<span class="mono">${agentsHtml}</span>${credits}${extraResetHtml}` },
-        { className: "cell-action", html: canBurn(r) ? `<button type="button" class="btn ghost sm" data-burn-pool="${esc(r.pool)}">${esc(tr("Burn 48h", "聚焦 48h"))}</button>` : '<span class="muted">—</span>' },
+        { className: "cell-action", html: canBurn(r) ? `<button type="button" class="btn ghost sm" data-burn-pool="${esc(r.pool)}">${esc(t("Focus 48h"))}</button>` : '<span class="muted">—</span>' },
       ];
     }, tr("No quota snapshot yet. Click Refresh quota to collect telemetry.", "暂无配额快照，点击刷新配额以采集数据。"), 6);
     updateFreshness();
@@ -4817,6 +4831,7 @@
     if (reason === "degraded") return tr("✕ degraded health", "✕ 健康降级");
     if (reason === "recovery_probe_active") return tr("✕ recovery probe running", "✕ 恢复探测进行中");
     if (reason === "time_window") return tr("✕ Scheduled block", "✕ 定时屏蔽");
+    if (reason === "hard_eligibility") return tr("✕ not eligible", "✕ 不符合准入条件");
     if (String(reason).startsWith("cap:")) return `✕ ${capLabel(String(reason).slice(4))}`;
     return String(reason || tr("gated", "已拦截"));
   }
@@ -6950,6 +6965,36 @@
     if (ld.stale || (!ld.data && !ld.error)) void fetchRoutingLadder({ silent: true });
   }
 
+  // Everything the ladder renderers dereference is shaped here once, before it reaches ld.data:
+  // malformed rows are dropped, collections are always arrays, and every pair row has a pair_id.
+  const ladderObj = value => value && typeof value === "object" && !Array.isArray(value) ? value : null;
+  const ladderRows = (value, key) => (Array.isArray(value) ? value : []).filter(item => ladderObj(item) && typeof item[key] === "string" && item[key]);
+  const ladderObjMap = value => Object.fromEntries(Object.entries(ladderObj(value) || {}).filter(([, item]) => ladderObj(item)));
+  function normalizeLadder(raw) {
+    if (!raw?.ok || !Array.isArray(raw.agents) || !Array.isArray(raw.roles) || !ladderObj(raw.grid) || !ladderObj(raw.reliability_order)) throw new Error(tr("Invalid ladder response", "阶梯响应格式无效"));
+    const pairRow = row => ({ ...row, pair_id: typeof row.pair_id === "string" && row.pair_id ? row.pair_id : `${row.agent_id}:${row.thinking || ""}`, vs_winner_delta: ladderObj(row.vs_winner_delta) });
+    const roles = ladderRows(raw.roles, "id");
+    const grid = {};
+    for (const [tier, row] of Object.entries(raw.grid)) {
+      grid[tier] = {};
+      for (const [roleId, cell] of Object.entries(ladderObjMap(row))) {
+        const candidates = ladderRows(cell.candidates, "agent_id").map(pairRow);
+        const [winner, runner] = [cell.winner, cell.runner_up].map(item => ladderRows([item], "agent_id").map(pairRow)[0]);
+        grid[tier][roleId] = {
+          ...cell, candidates,
+          reliability: ladderRows(cell.reliability, "agent_id").map(pairRow),
+          excluded: ladderRows(cell.excluded, "agent_id").map(x => ({ ...x, pair_ids: (Array.isArray(x.pair_ids) ? x.pair_ids : []).filter(id => typeof id === "string" && id) })),
+          winner: winner || candidates[0] || null, runner_up: runner || candidates[1] || null,
+        };
+      }
+    }
+    return {
+      ...raw, roles, grid,
+      agents: ladderRows(raw.agents, "agent_id").map(a => ({ ...a, classes: ladderObjMap(a.classes), cells: ladderObjMap(a.cells), pillars: ladderRows(a.pillars, "id") })),
+      reliability_order: Object.fromEntries(Object.entries(raw.reliability_order).filter(([, ids]) => Array.isArray(ids))),
+    };
+  }
+
   async function fetchRoutingLadder({ silent = false } = {}) {
     const rt = state.routing;
     const ld = rt.ladder;
@@ -6973,10 +7018,12 @@
         ? { method: "POST", body: JSON.stringify({ policy: rt.draft, simulate_no_burn: Boolean(rt.simulateNoBurn) }) }
         : {});
       if (seq !== ld.seq) return;
-      if (!data?.ok || !Array.isArray(data.agents) || !Array.isArray(data.roles) || !data.grid || !data.reliability_order) throw new Error(tr("Invalid ladder response", "阶梯响应格式无效"));
-      ld.data = data;
+      const next = normalizeLadder(data);
+      ld.data = next;
       ld.error = "";
-      if (ld.spotlightAgent && !data.agents.some(a => a.agent_id === ld.spotlightAgent)) ld.spotlightAgent = "";
+      if (ld.spotlightAgent && !next.agents.some(a => a.agent_id === ld.spotlightAgent)) ld.spotlightAgent = ld.spotlightPair = "";
+      // A pair that left every cell falls back to its agent-level spotlight.
+      if (ld.spotlightPair && !Object.values(next.grid).some(row => Object.values(row).some(cell => cell.candidates.some(c => c.pair_id === ld.spotlightPair)))) ld.spotlightPair = "";
     } catch (error) {
       if (seq !== ld.seq) return;
       ld.error = error.message || tr("Request failed", "请求失败");
@@ -7013,16 +7060,36 @@
   ];
   const ladderScore = value => finite(value) ? Math.max(0, Math.min(100, value)) : null;
   const ladderScoreText = value => finite(value) ? value.toFixed(1) : "—";
-  const ladderSignedMoney = value => finite(value) ? `${value > 0 ? "+" : value < 0 ? "−" : ""}${fmtMoney(Math.abs(value))}` : "—";
+  // Signed deltas: zero carries no sign, and sub-cent (USD) deltas keep the four decimals the detail
+  // breakdown uses, in every display currency.
+  const ladderSignedMoney = usd => {
+    if (!finite(usd)) return "—";
+    const abs = Math.abs(usd);
+    if (abs < 0.00005) return `${curSymOf()}0.00`;
+    const amount = abs * fxRateFor(state.routing.currency);
+    return `${usd > 0 ? "+" : "−"}${abs < 0.01 || amount < 0.01 ? `${curSymOf()}${amount.toFixed(4)}` : fmtMoney(abs)}`;
+  };
   const ladderRoleLabel = role => roleLabel({ ...role, role: role?.id });
 
   // Evidence follows local ratings only; executions are listed apart so runs never look like ratings.
   const ladderGroupLabel = group => t(group === "established" ? "Established" : group === "provisional" ? "Provisional" : "Est.");
-  const ladderCounts = e => tr(`${e.local_run_count} runs · ${e.local_rated_count} rated`, `${e.local_run_count} 次运行 · ${e.local_rated_count} 次评级`);
-  const ladderMuted = e => e?.evidence_group === "estimated" ? " is-estimated" : "";
+  const ladderCount = value => finite(value) ? String(value) : "—";
+  const ladderCounts = e => tr(`${ladderCount(e.local_run_count)} runs · ${ladderCount(e.local_rated_count)} rated`, `${ladderCount(e.local_run_count)} 次运行 · ${ladderCount(e.local_rated_count)} 次评级`);
+  const ladderEstimated = e => e?.evidence_group !== "established" && e?.evidence_group !== "provisional";
+  const ladderMuted = e => e && ladderEstimated(e) ? " is-estimated" : "";
+
+  // Dispatch Now lists agent:thinking pairs, so one agent may hold several consecutive ranks.
+  const ladderRank = (c, position) => finite(c.decision_rank) ? c.decision_rank : finite(c.rank) ? c.rank : position;
+  const ladderThinkingChip = c => c.thinking ? `<span class="rt-thinking-chip mono" title="${esc(tr(`Thinking effort: ${c.thinking}`, `思考强度：${c.thinking}`))}">${esc(c.thinking)}</span>` : "";
+  // A pair spotlight marks only that pair; an agent spotlight marks all of its pairs.
+  const ladderPairSpot = c => {
+    const { spotlightAgent, spotlightPair } = state.routing.ladder;
+    return spotlightPair ? c.pair_id === spotlightPair : Boolean(spotlightAgent) && c.agent_id === spotlightAgent;
+  };
+  const ladderPairButton = c => `<button type="button" class="rt-agent-link mono" data-ladder-spotlight="${esc(c.agent_id)}" data-ladder-pair="${esc(c.pair_id)}" aria-pressed="${c.pair_id === state.routing.ladder.spotlightPair}">${esc(c.agent_id)}</button>`;
 
   function ladderEvidenceHtml(e, compact = false) {
-    const estimated = e.evidence_group === "estimated";
+    const estimated = ladderEstimated(e);
     const symbol = estimated ? "◌" : e.evidence_group === "provisional" ? "◐" : "●";
     const label = ladderGroupLabel(e.evidence_group);
     const full = `${label} · ${ladderCounts(e)}`;
@@ -7034,6 +7101,7 @@
   function ladderClass(data) {
     const rt = state.routing;
     const role = data.roles.find(r => r.id === rt.selectedRole) || data.roles.find(r => r.id === data.default_class) || data.roles[0];
+    if (!role) return { role: null, key: "", entryOf: () => null, label: "" };
     const tier = routingTierActive() ? rt.complexityTier : "";
     const sliced = tier && data.reliability_order[`${tier}:${role.id}`] ? tier : "";
     const key = sliced ? `${sliced}:${role.id}` : role.id;
@@ -7055,7 +7123,7 @@
   }
 
   function ladderSpotlightPill() {
-    const aid = state.routing.ladder.spotlightAgent;
+    const aid = fmtPair(state.routing.ladder.spotlightPair) || state.routing.ladder.spotlightAgent;
     return aid ? `<button type="button" class="rt-ladder-pill rt-spot-clear" data-ladder-clear title="${esc(t("Clear spotlight"))}">◎ <span class="mono">${esc(aid)}</span> × <span class="sr-only">${esc(t("Clear spotlight"))}</span></button>` : "";
   }
 
@@ -7093,18 +7161,18 @@
           <span class="rt-comp-score" title="${esc(t("Confidence-adjusted reliability"))}">${esc(ladderScoreText(entry?.reliability_score))}</span>
         </div>
         <div class="rt-comp-class">${esc(cls.label)} · ${esc(entry ? t("Confidence-adjusted reliability") : tr("not assessed for this class", "此类别未评估"))}${entry?.thinking ? ` · <span class="mono">${esc(entry.thinking)}</span>` : ""}</div>
-        <div class="rt-comp-badges">${entry ? `${ladderEvidenceHtml(entry)}<span class="rt-ladder-pill tabular">${esc(ladderCounts(entry))}</span>` : ""}<span class="rt-ladder-pill tabular" title="${esc(tr("Class/tier cells this model is assessed in. Informational; never changes the score.", "该模型参与评估的类别/等级单元数，仅供参考，不影响分数。"))}">${esc(tr(`Coverage ${a.covered_cells}/${a.total_cells}`, `覆盖 ${a.covered_cells}/${a.total_cells}`))}</span><span class="rt-wins">${esc(tr(`★ ${a.wins_count || 0} dispatch #1`, `★ ${a.wins_count || 0} 项调度第一`))}</span></div>
+        <div class="rt-comp-badges">${entry ? `${ladderEvidenceHtml(entry)}<span class="rt-ladder-pill tabular">${esc(ladderCounts(entry))}</span>` : ""}<span class="rt-ladder-pill tabular" title="${esc(tr("Class/tier cells this model is assessed in. Informational; never changes the score.", "该模型参与评估的类别/等级单元数，仅供参考，不影响分数。"))}">${esc(tr(`Coverage ${ladderCount(a.covered_cells)}/${ladderCount(a.total_cells)}`, `覆盖 ${ladderCount(a.covered_cells)}/${ladderCount(a.total_cells)}`))}</span><span class="rt-wins">${esc(tr(`★ ${ladderCount(a.wins_count)} dispatch #1`, `★ ${ladderCount(a.wins_count)} 项调度第一`))}</span></div>
         <div class="rt-pillars">${pillars}</div>
       </article>`;
     }).join("") : `<div class="empty-state">${esc(tr("No rated models for this class yet.", "此类别暂无已评级模型。"))}</div>`}</div>`;
   }
 
-  function ladderCandidateRow(c, position, winner = false) {
+  function ladderCandidateRow(c, position) {
     if (!c) return `<div class="rt-grid-candidate">—</div>`;
-    const ld = state.routing.ladder;
-    const spot = c.agent_id === ld.spotlightAgent;
-    return `<div class="rt-grid-candidate${spot ? " is-spotlight" : ""}"><span class="rt-grid-medal" aria-hidden="true">${winner ? "♛" : position === 2 ? "②" : `#${position}`}</span><button type="button" class="rt-agent-link mono" data-ladder-spotlight="${esc(c.agent_id)}" aria-pressed="${spot}">${esc(c.agent_id)}</button>${ladderEvidenceHtml(c, true)}
-      <span class="rt-grid-candidate-cost">${winner ? ladderPriceHtml(c) : esc(ladderSignedMoney(c.delta_to_winner))}</span>${!winner && c.near_tie ? `<span class="rt-near-tie" title="${esc(t("near-tie EC; #1 won on reset horizon / Loss"))}">${esc(t("Near tie"))}</span>` : ""}</div>`;
+    const rank = ladderRank(c, position);
+    const winner = rank === 1;
+    return `<div class="rt-grid-candidate${ladderPairSpot(c) ? " is-spotlight" : ""}" data-ladder-row="${esc(c.pair_id)}"><span class="rt-grid-medal">${winner ? `<span aria-hidden="true">♛</span><span class="sr-only">#1</span>` : `#${esc(rank)}`}</span>${ladderPairButton(c)}${ladderEvidenceHtml(c, true)}
+      <span class="rt-grid-candidate-cost">${ladderThinkingChip(c)}${winner ? ladderPriceHtml(c) : `<span class="tabular">${esc(ladderSignedMoney(c.delta_to_winner))}</span>`}</span>${!winner && c.near_tie ? `<span class="rt-near-tie" title="${esc(t("near-tie EC; #1 won on reset horizon / Loss"))}">${esc(t("Near tie"))}</span>` : ""}</div>`;
   }
 
   function ladderReliabilityRow(e, position) {
@@ -7122,8 +7190,10 @@
     const selected = ld.selectedCell?.tier === tier && ld.selectedCell?.role === role.id;
     const byDispatch = ld.gridView === "dispatch";
     const rows = (byDispatch ? cell.candidates : cell.reliability) || [];
-    const row = (item, i) => byDispatch ? ladderCandidateRow(item, i + 1, i === 0) : ladderReliabilityRow(item, i + 1);
-    const spotIdx = rows.findIndex((c, i) => i >= 2 && c.agent_id === ld.spotlightAgent);
+    const row = (item, i) => byDispatch ? ladderCandidateRow(item, i + 1) : ladderReliabilityRow(item, i + 1);
+    const isSpot = byDispatch ? ladderPairSpot : c => c.agent_id === ld.spotlightAgent;
+    // Only append a row when the spotlight is not already one of the two shown.
+    const spotIdx = rows.slice(0, 2).some(isSpot) ? -1 : rows.findIndex(isSpot);
     return `<article class="rt-grid-cell${selected ? " is-selected" : ""}" data-ladder-cell-tier="${esc(tier)}" data-ladder-cell-role="${esc(role.id)}"><button type="button" class="rt-cell-open" data-ladder-tier="${esc(tier)}" data-ladder-role="${esc(role.id)}" aria-expanded="${selected}" aria-controls="rtLadderDetail" title="${esc(tr(`Open Dispatch Now for ${tier} · ${label}`, `查看 ${tier} · ${label} 即时调度`))}"><span>${esc(label)}</span><span>${esc(tier)} ↗</span></button>
       ${row(rows[0], 0)}${row(rows[1], 1)}${spotIdx > 0 ? row(rows[spotIdx], spotIdx) : ""}
       ${cell.pinned ? `<span class="rt-ladder-pin">${esc(tr(`Pinned: ${cell.pinned}`, `已固定：${cell.pinned}`))}</span>` : ""}</article>`;
@@ -7135,8 +7205,10 @@
     const bits = data.roles.flatMap(role => {
       const cell = data.grid[tier]?.[role.id];
       if (cell?.applicable !== true) return [];
-      const rows = (state.routing.ladder.gridView === "dispatch" ? cell.candidates : cell.reliability) || [];
-      const rank = rows.findIndex(item => item.agent_id === aid) + 1;
+      const byDispatch = state.routing.ladder.gridView === "dispatch";
+      const rows = (byDispatch ? cell.candidates : cell.reliability) || [];
+      const idx = rows.findIndex(byDispatch ? ladderPairSpot : item => item.agent_id === aid);
+      const rank = idx < 0 ? 0 : byDispatch ? ladderRank(rows[idx], idx + 1) : idx + 1;
       const shortLabels = { scout: tr("Scout", "侦察"), "fast-task": tr("Fast", "轻量"), "project-coding": tr("Code", "工程"), review: tr("Review", "审查"), advisor: tr("Advisor", "顾问") };
       return rank ? [`#${rank} ${shortLabels[role.id] || ladderRoleLabel(role)}`] : [];
     });
@@ -7206,6 +7278,14 @@
     return { factors: factors.map(([label], i) => [label, format(units[i])]), net: format(netUnits), netLabel, reconciled: displayReconciled };
   }
 
+  // Exclusions are counted per pair (an agent-level exclusion without pair ids counts once) and every
+  // excluded pair is printed, so touch users see the same identities as mouse users.
+  function ladderExcludedHtml(groups) {
+    if (!groups.length) return "";
+    const total = groups.reduce((sum, x) => sum + (x.pair_ids.length || 1), 0);
+    return `<div class="rt-excluded"><h4>${esc(t("Excluded"))} (${total})</h4><p class="rt-detail-hint">${esc(tr("Not competing in this decision.", "未参与本次决策排序。"))}</p><ul class="rt-excluded-list">${groups.map(x => `<li class="rt-excluded-group"><div class="rt-excluded-head"><strong class="mono">${esc(x.agent_id)}</strong><span>${esc(rtReasonLabel(x.reason, x.cooldown_hours_left))}</span></div>${x.pair_ids.length ? `<div class="rt-excluded-pairs">${x.pair_ids.map(id => `<span class="rt-excluded-pair mono">${esc(fmtPair(id))}</span>`).join("")}</div>` : ""}</li>`).join("")}</ul></div>`;
+  }
+
   function renderLadderDetail(data) {
     const ld = state.routing.ladder;
     const panel = $("rtLadderDetail");
@@ -7221,13 +7301,30 @@
     const factors = breakdown?.factors || [];
     setHtml(panel, `<div class="rt-detail-heading"><h3>${esc(t("Dispatch Now"))} — ${esc(selected.tier)} · ${esc(ladderRoleLabel(role || { id: selected.role }))}</h3><button type="button" class="btn ghost sm" data-ladder-close>${esc(t("Close"))}</button></div>
       <p class="rt-detail-hint">${esc(tr("Live order taken directly from the routing decision. EC is modeled risk-adjusted cost, not a provider invoice; struck-through prices are before the burn discount. Δ is each candidate minus #1.", "实时顺序直接取自路由决策。EC 为建模风险调整成本，并非服务商账单；划线价为临期抵扣前价格。Δ 为该候选减去第一名。"))}</p>
-      ${runner ? `<div class="rt-why-card"><h4>${esc(t("Why #2 lost to #1"))}</h4><div class="rt-why-pairs mono">${esc(runner.agent_id)} → ${esc(cell.winner?.agent_id || "—")}</div>${delta ? `<div class="rt-delta-factors" style="--rt-delta-count:${factors.length + 1}" title="${esc(tr("Converted amounts are rounded together to reconcile with Net EC.", "换算金额统一舍入，使各项合计与净期望成本一致。"))}">${factors.map(([label, amount]) => `<div><span>${esc(label)}</span><strong class="tabular">${esc(amount)}</strong></div>`).join("")}<div class="rt-delta-net"><span>${esc(breakdown.netLabel)}</span><strong class="tabular">${esc(breakdown.net)}</strong></div></div>${breakdown.reconciled ? "" : `<p class="rt-delta-warning">${esc(tr("Server delta components do not reconcile with Net EC.", "服务端差额分项与净期望成本不一致。"))}</p>`}` : `<p>${esc(tr("Factor deltas are unavailable for this comparison.", "此对比暂无分项差额。"))}</p>`}${runner.near_tie ? `<span class="rt-near-tie">${esc(t("near-tie EC; #1 won on reset horizon / Loss"))}</span>` : ""}</div>` : `<p>${esc(tr("No runner-up in this cell.", "此单元暂无第二名。"))}</p>`}
-      <ol class="rt-detail-candidates">${(cell.candidates || []).map(c => `<li class="rt-detail-candidate${c.agent_id === ld.spotlightAgent ? " is-spotlight" : ""}"><div class="rt-detail-agent"><strong>#${esc(c.rank)}</strong><button type="button" class="rt-agent-link mono" data-ladder-spotlight="${esc(c.agent_id)}" aria-pressed="${c.agent_id === ld.spotlightAgent}">${esc(c.agent_id)}</button><span class="rt-detail-ec">EC ${ladderPriceHtml(c)}</span><span class="rt-ladder-pill">${esc(ladderDispatchStatus(c))}</span>${ladderEvidenceHtml(c)}${c.is_pinned ? `<span class="rt-ladder-pill">${esc(tr("Pinned", "已固定"))}</span>` : ""}</div><div class="rt-detail-metrics">${c.rank > 1 ? `<span>Δ ${esc(ladderSignedMoney(c.delta_to_winner))}</span>` : ""}<span title="${esc(t("Confidence-adjusted reliability"))}">${esc(t("Reliability"))} <strong>${esc(ladderScoreText(c.reliability_score))}</strong></span><span>${esc(ladderCounts(c))}</span><span>${esc(tr("Thinking", "思考"))}: ${esc(c.thinking || "—")}</span>${finite(c.diagnostic_loss) ? `<span class="muted">${esc(tr("Diagnostic Loss", "诊断 Loss"))} ${esc(c.diagnostic_loss.toFixed(2))}</span>` : ""}${c.rank > 1 && c.near_tie ? `<span class="rt-near-tie">${esc(t("near-tie EC; #1 won on reset horizon / Loss"))}</span>` : ""}</div></li>`).join("") || `<li class="rt-detail-candidate">${esc(tr("No qualified candidates right now.", "当前没有合格候选。"))}</li>`}</ol>
-      ${(cell.excluded || []).length ? `<div class="rt-excluded"><h4>${esc(t("Excluded"))} (${cell.excluded.length})</h4><p class="rt-detail-hint">${esc(tr("Not competing in this decision.", "未参与本次决策排序。"))}</p><div class="rt-gated-list">${cell.excluded.map(x => `<span class="rt-gated-item" title="${esc(x.pair_ids.map(fmtPair).join(", "))}"><strong class="mono">${esc(x.agent_id)}</strong><span>${esc(rtReasonLabel(x.reason, x.cooldown_hours_left))}${x.pair_ids.length > 1 ? ` ×${x.pair_ids.length}` : ""}</span></span>`).join("")}</div></div>` : ""}
+      ${runner ? `<div class="rt-why-card"><h4>${esc(t("Why #2 lost to #1"))}</h4><div class="rt-why-pairs mono">${esc(fmtPair(runner.pair_id))} → ${esc(fmtPair(cell.winner?.pair_id) || "—")}</div>${delta ? `<div class="rt-delta-factors" style="--rt-delta-count:${factors.length + 1}" title="${esc(tr("Converted amounts are rounded together to reconcile with Net EC.", "换算金额统一舍入，使各项合计与净期望成本一致。"))}">${factors.map(([label, amount]) => `<div><span>${esc(label)}</span><strong class="tabular">${esc(amount)}</strong></div>`).join("")}<div class="rt-delta-net"><span>${esc(breakdown.netLabel)}</span><strong class="tabular">${esc(breakdown.net)}</strong></div></div>${breakdown.reconciled ? "" : `<p class="rt-delta-warning">${esc(tr("Server delta components do not reconcile with Net EC.", "服务端差额分项与净期望成本不一致。"))}</p>`}` : `<p>${esc(tr("Factor deltas are unavailable for this comparison.", "此对比暂无分项差额。"))}</p>`}${runner.near_tie ? `<span class="rt-near-tie">${esc(t("near-tie EC; #1 won on reset horizon / Loss"))}</span>` : ""}</div>` : `<p>${esc(tr("No runner-up in this cell.", "此单元暂无第二名。"))}</p>`}
+      <ol class="rt-detail-candidates">${(cell.candidates || []).map((c, i) => {
+        const rank = ladderRank(c, i + 1);
+        return `<li class="rt-detail-candidate${ladderPairSpot(c) ? " is-spotlight" : ""}" data-ladder-row="${esc(c.pair_id)}"><div class="rt-detail-agent"><strong>#${esc(rank)}</strong>${ladderPairButton(c)}${ladderThinkingChip(c)}<span class="rt-detail-ec">EC ${ladderPriceHtml(c)}</span><span class="rt-ladder-pill">${esc(ladderDispatchStatus(c))}</span>${ladderEvidenceHtml(c)}${c.is_pinned ? `<span class="rt-ladder-pill">${esc(tr("Pinned", "已固定"))}</span>` : ""}</div><div class="rt-detail-metrics">${rank > 1 ? `<span>Δ ${esc(ladderSignedMoney(c.delta_to_winner))}</span>` : ""}<span title="${esc(t("Confidence-adjusted reliability"))}">${esc(t("Reliability"))} <strong>${esc(ladderScoreText(c.reliability_score))}</strong></span><span>${esc(ladderCounts(c))}</span>${finite(c.diagnostic_loss) ? `<span class="muted">${esc(tr("Diagnostic Loss", "诊断 Loss"))} ${esc(c.diagnostic_loss.toFixed(2))}</span>` : ""}${rank > 1 && c.near_tie ? `<span class="rt-near-tie">${esc(t("near-tie EC; #1 won on reset horizon / Loss"))}</span>` : ""}</div></li>`;
+      }).join("") || `<li class="rt-detail-candidate">${esc(tr("No qualified candidates right now.", "当前没有合格候选。"))}</li>`}</ol>
+      ${ladderExcludedHtml(cell.excluded || [])}
       <button type="button" class="btn sm" data-ladder-classic>${esc(tr("Open EC breakdown", "打开 EC 明细"))}</button>`);
   }
 
+  // Rendering never throws to its callers (polls, clicks, fetch's finally): a payload the renderers
+  // cannot draw becomes the same retryable error state as a failed request.
   function renderRoutingLadder() {
+    try {
+      paintRoutingLadder();
+    } catch (error) {
+      console.error("Dispatch ladder render failed", error);
+      const ld = state.routing.ladder;
+      ld.data = null;
+      ld.error = tr("Could not display the ladder data", "无法显示阶梯数据");
+      try { paintRoutingLadder(); } catch (fallbackError) { console.error("Dispatch ladder fallback failed", fallbackError); }
+    }
+  }
+
+  function paintRoutingLadder() {
     const rt = state.routing;
     const ld = rt.ladder;
     if (state.tab !== "control") { state.dirtyTabs.add("control"); return; }
@@ -7238,6 +7335,7 @@
     const focusAttr = ["data-ladder-filter", "data-ladder-gridview", "data-ladder-class", "data-ladder-spotlight", "data-ladder-clear", "data-ladder-spotlight-select", "data-ladder-role", "data-ladder-close", "data-ladder-classic"].find(attr => focused?.hasAttribute(attr));
     const focusValue = focusAttr ? focused.getAttribute(focusAttr) : "";
     const focusTier = focused?.getAttribute("data-ladder-tier");
+    const focusPair = focused?.getAttribute("data-ladder-pair") || "";
     const focusCell = focused?.closest("[data-ladder-cell-tier][data-ladder-cell-role]");
     const focusCard = focused?.closest("[data-ladder-card]");
     const focusInDetail = Boolean(focused?.closest("#rtLadderDetail"));
@@ -7245,7 +7343,7 @@
     const focusCellRole = focusCell?.getAttribute("data-ladder-cell-role") || "";
     const focusCardAgent = focusCard?.getAttribute("data-ladder-card") || "";
     const summaryTier = focused?.matches("summary") ? focused.parentElement?.dataset.ladderBand : "";
-    text("rtVizTitle", comp ? `${t("Confidence-adjusted reliability")}${ld.data ? ` · ${ladderClass(ld.data).label}` : ""}` : `${t("Dispatch Ladder")}${ld.activeTier ? ` · ${ld.activeTier}` : ""}`);
+    text("rtVizTitle", comp ? `${t("Confidence-adjusted reliability")}${ld.data?.roles.length ? ` · ${ladderClass(ld.data).label}` : ""}` : `${t("Dispatch Ladder")}${ld.activeTier ? ` · ${ld.activeTier}` : ""}`);
     text("rtVizMeta", (comp || ld.gridView === "reliability"
       ? tr("Rated models first; estimates always rank below them", "已评级模型优先；估算项始终排在其后")
       : tr("Live dispatch order by modeled risk-adjusted EC", "按建模风险调整 EC 的实时调度顺序")) + (rt.dirty ? tr(" · Unsaved policy preview", " · 未保存策略预览") : "") + (rt.simulateNoBurn ? tr(" · Burn simulated off", " · 模拟关闭临期抵扣") : ""));
@@ -7262,12 +7360,23 @@
       return;
     }
     const data = ld.data;
+    if (!data.roles.length) {
+      setHtml($("rtLadderControls"), "");
+      setHtml($("rtLadderContent"), `<div class="empty-state">${esc(tr("No routing roles to rank yet.", "暂无可排名的路由职能。"))}</div>`);
+      renderLadderDetail(null);
+      return;
+    }
     const seg = (attr, label, items, active) => `<div class="hm-seg" role="group" aria-label="${esc(label)}">${items.map(([v, txt]) => `<button type="button" ${attr}="${v}" class="${v === active ? "on" : ""}" aria-pressed="${v === active}">${esc(txt)}</button>`).join("")}</div>`;
-    const legend = tr("● Established (8+ rated) · ◐ Provisional (1–7) · ◌ Est. (0)", "● 充分实测（8+ 评级）· ◐ 初步实测（1–7）· ◌ 估算（0）");
+    const legend = [
+      tr("● Established (8+ rated)", "● 充分实测（8+ 评级）"), tr("◐ Provisional (1–7)", "◐ 初步实测（1–7）"), tr("◌ Est. (0)", "◌ 估算（0）"),
+      ...(!comp && ld.gridView === "dispatch" ? [tr("🔥 Burn discount", "🔥 临期抵扣")] : []),
+    ].map(item => `<span class="nowrap">${esc(item)}</span>`).join(" · ");
+    const caption = comp || ld.gridView === "reliability"
+      ? `<p class="rt-ladder-caption"><strong>${esc(t("Confidence-adjusted reliability · 100 × p_rank"))}</strong> <span>${esc(tr("p_rank = chance of finishing within the standard timeout × lower-bound clean rate.", "p_rank = 标准时限内完成的概率 × 一次通过率的置信下限。"))}</span></p>` : "";
     setHtml($("rtLadderControls"), (comp
       ? `<label class="rt-spotlight-label"><span>${esc(t("Task class"))}</span><select class="field" data-ladder-class>${data.roles.map(r => `<option value="${esc(r.id)}"${r.id === ladderClass(data).role.id ? " selected" : ""}>${esc(ladderRoleLabel(r))}</option>`).join("")}</select></label>${seg("data-ladder-filter", tr("Evidence filter", "证据筛选"), [["all", t("All")], ["rated", t("Rated only")]], ld.ratedOnly ? "rated" : "all")}${ladderSpotlightPill()}`
       : `${seg("data-ladder-gridview", tr("Grid view", "网格视图"), [["reliability", t("Reliability")], ["dispatch", t("Dispatch Now")]], ld.gridView)}<label class="rt-spotlight-label"><span>${esc(t("Spotlight agent"))}</span><select class="field" data-ladder-spotlight-select><option value="">${esc(tr("All", "全部模型"))}</option>${data.agents.map(a => `<option value="${esc(a.agent_id)}"${a.agent_id === ld.spotlightAgent ? " selected" : ""}>${esc(a.agent_id)}</option>`).join("")}</select></label>${ladderSpotlightPill()}`)
-      + `<span class="rt-ladder-legend">${esc(legend)}${!comp && ld.gridView === "dispatch" ? esc(tr(" · 🔥 Burn discount", " · 🔥 临期抵扣")) : ""}</span>`);
+      + `<span class="rt-ladder-legend">${legend}</span>${caption}`);
     setHtml($("rtLadderContent"), comp ? renderReliabilityCards(data) : renderDispatchGrid(data));
     renderLadderDetail(data);
     // Rebuilding ranked cards must not strand keyboard users on document.body.
@@ -7282,7 +7391,7 @@
         return true;
       };
       const candidates = Array.from($("rtLadderBox").querySelectorAll(`[${focusAttr}]`)).filter(el => el.getAttribute(focusAttr) === focusValue && (!focusTier || el.getAttribute("data-ladder-tier") === focusTier) && el.getClientRects().length);
-      const next = candidates.find(matchesScope) || candidates[0] || $("rtLadderControls")?.querySelector("button, select");
+      const next = (focusPair && candidates.find(el => matchesScope(el) && el.getAttribute("data-ladder-pair") === focusPair)) || candidates.find(matchesScope) || candidates[0] || $("rtLadderControls")?.querySelector("button, select");
       next?.focus({ preventScroll: true });
     } else if (summaryTier && !focused.isConnected) {
       Array.from($("rtLadderContent").querySelectorAll("details[data-ladder-band]")).find(el => el.dataset.ladderBand === summaryTier)?.querySelector("summary")?.focus({ preventScroll: true });
@@ -7297,8 +7406,11 @@
     if (btn.hasAttribute("data-ladder-retry")) { void fetchRoutingLadder(); return; }
     if (btn.hasAttribute("data-ladder-fallback")) { ld.viewMode = "detail"; renderRoutingViz(rt.data); return; }
     if (btn.hasAttribute("data-ladder-spotlight")) {
-      ld.spotlightAgent = ld.spotlightAgent === btn.dataset.ladderSpotlight ? "" : btn.dataset.ladderSpotlight;
-    } else if (btn.hasAttribute("data-ladder-clear")) ld.spotlightAgent = "";
+      const aid = btn.dataset.ladderSpotlight, pair = btn.dataset.ladderPair || "";
+      const active = pair ? ld.spotlightPair === pair : ld.spotlightAgent === aid;
+      ld.spotlightAgent = active ? "" : aid;
+      ld.spotlightPair = active ? "" : pair;
+    } else if (btn.hasAttribute("data-ladder-clear")) ld.spotlightAgent = ld.spotlightPair = "";
     else if (btn.hasAttribute("data-ladder-filter")) ld.ratedOnly = btn.dataset.ladderFilter === "rated";
     else if (btn.hasAttribute("data-ladder-gridview")) ld.gridView = btn.dataset.ladderGridview === "dispatch" ? "dispatch" : "reliability";
     else if (btn.hasAttribute("data-ladder-role")) {
@@ -18473,6 +18585,7 @@
       }
       if (!event.target.matches("[data-ladder-spotlight-select]")) return;
       state.routing.ladder.spotlightAgent = event.target.value;
+      state.routing.ladder.spotlightPair = "";
       renderRoutingLadder();
     });
     // toggle does not bubble. Capture it, and ignore events from nodes replaced by render.

@@ -114,6 +114,7 @@ def _sibling(filename):
 
 
 fleet_metrics = _sibling('fleet_metrics.py')
+reg_mod = _sibling('agent-registry.py')
 ROLE_ALIASES = fleet_metrics.ROLE_ALIASES
 HARD_FAILURES = fleet_metrics.HARD_FAILURES
 normalize_role = fleet_metrics.normalize_role
@@ -1323,7 +1324,7 @@ def _runtime_budget(candidate, role, override, cfg=None):
 
 def _evidence(rows, outcomes, tier, prior_dur, prior_api, prior_clean=None, timeout_model=None, now=None,
               *, donor_rows=None, donor_source=None, target_effort='', g_role=1.0,
-              g_role_sample_count=0, g_role_arm_count=0):
+              g_role_sample_count=0, g_role_arm_count=0, duration_donor_rows=None, duration_donor_source=None):
     rows = [row for row in rows if not fleet_metrics.is_observation_only(row)]
     donor_rows = [row for row in (donor_rows or []) if not fleet_metrics.is_observation_only(row)
                   and _exit_kind(row) != 'running']
@@ -1333,7 +1334,7 @@ def _evidence(rows, outcomes, tier, prior_dur, prior_api, prior_clean=None, time
     rated = [row for row in rows if _label(row, outcomes) in rated_labels]
     unrated_rows = [row for row in rows if _label(row, outcomes) not in rated_labels]
     unrated_bad = sum(_bad_exit(row) for row in unrated_rows)
-    trusted_rated_n = sum(fleet_metrics.trusted_outcome(row, outcomes)[2] for row in rated)
+    trusted_rated_n = sum(fleet_metrics.is_quality_eligible(row, outcomes.get(row.get('run_id'))) for row in rated)
     costs = [row.get('cost_api_eq') for row in rows if _number(row.get('cost_api_eq'))]
     api = _median(costs)
     n, rn = len(rows), len(rated)
@@ -1346,12 +1347,12 @@ def _evidence(rows, outcomes, tier, prior_dur, prior_api, prior_clean=None, time
     # In particular active clips and neutral exits never become rated artifacts.
     exec_ok = sum(fleet_metrics.execution_fact(row) in ('ok', 'ok_extended') for row in rows)
     exec_fail = sum(_bad_exit(row) for row in rows)
-    rated_art = [row for row in rated if fleet_metrics.execution_fact(row) in ('ok', 'ok_extended')]
+    rated_art = [row for row in rated if fleet_metrics.is_quality_eligible(row, outcomes.get(row.get('run_id')))]
     rated_ok_art = len(rated_art)
     art_clean = sum(_label(row, outcomes) == 'clean' for row in rated_art)
     unrated_ok = sum(fleet_metrics.execution_fact(row) in ('ok', 'ok_extended') for row in unrated_rows)
-    donor_rated_art = [row for row in donor_rows if _label(row, outcomes) in rated_labels
-                       and fleet_metrics.execution_fact(row) in ('ok', 'ok_extended')]
+    donor_rated_art = [row for row in donor_rows
+                       if fleet_metrics.is_quality_eligible(row, outcomes.get(row.get('run_id')))]
     donor_clean = sum(_label(row, outcomes) == 'clean' for row in donor_rated_art)
     donor_cap = 16.0 if donor_source == 'sibling' else 8.0
     donor_weight = min(donor_cap, len(donor_rated_art) / 4.0) if donor_rated_art else 0.0
@@ -1366,7 +1367,8 @@ def _evidence(rows, outcomes, tier, prior_dur, prior_api, prior_clean=None, time
               / (PRIOR_WEIGHT + exec_ok + exec_fail))
     runtime = _runtime_evidence(
         rows, prior_dur, timeout_model or dict(prior_weight=PRIOR_WEIGHT, target_tail_probability=0.10),
-        donor_rows=donor_rows, donor_source=donor_source, target_effort=target_effort,
+        donor_rows=donor_rows if duration_donor_rows is None else duration_donor_rows,
+        donor_source=donor_source if duration_donor_rows is None else duration_donor_source, target_effort=target_effort,
         g_role=g_role, g_role_sample_count=g_role_sample_count, g_role_arm_count=g_role_arm_count)
     health = fleet_metrics.evaluate_agent_health(rows, outcomes, now=now)
     health_payload = dict(health)
@@ -1447,22 +1449,28 @@ def _duration_calibration(rows, role, cfg, agents, profiles, reg_mod, registry):
     return dict(g_role=g_role, g_role_sample_count=len(log_ratios), g_role_arm_count=len(by_arm))
 
 
-def _candidate_evidence_rows(grouped, aid, thinking, role, model_identity, agents, reg_mod, registry):
-    """Exact local evidence plus at most one nearest, non-overlapping raw-row donor."""
+def _candidate_evidence_rows(grouped, aid, thinking, role, model_identity, agents, reg_mod, registry,
+                             *, dimension=None, outcomes=None):
+    """Local rows plus bounded donors, selected independently for quality and duration."""
+    def applicable(row):
+        if dimension == 'quality':
+            return fleet_metrics.is_quality_eligible(row, (outcomes or {}).get(row.get('run_id')))
+        if dimension == 'duration':
+            completed, censored, _ = _runtime_samples([row])
+            return bool(completed or censored)
+        return _exit_kind(row) != 'running'
     if model_identity:
         local = (grouped.get((aid, thinking, role, model_identity), [])
                  + grouped.get((aid, thinking, role, ''), []))
     else:
         local = [row for (row_aid, effort, action, _), bucket in grouped.items()
                  if (row_aid, effort, action) == (aid, thinking, role) for row in bucket]
-    if local:
-        return local, [], None
     sibling = []
     for (row_aid, effort, action, row_model), bucket in grouped.items():
         if row_aid != aid or effort == thinking or action != role:
             continue
         if not model_identity or row_model in ('', model_identity):
-            sibling.extend(row for row in bucket if _exit_kind(row) != 'running')
+            sibling.extend(row for row in bucket if applicable(row))
     if sibling:
         return local, sibling, 'sibling'
     if not model_identity:
@@ -1481,7 +1489,7 @@ def _candidate_evidence_rows(grouped, aid, thinking, role, model_identity, agent
         else:
             match = False
         if match:
-            canonical.extend(row for row in bucket if _exit_kind(row) != 'running')
+            canonical.extend(row for row in bucket if applicable(row))
     return local, canonical, 'canonical_model' if canonical else None
 
 
@@ -1663,12 +1671,8 @@ def _pool_overlay(pool, pools, focus, simulate, reg_mod, now):
     surplus_urgency = (round(min(1.0, max(0.0, (1.0 - lambda_wk) / 0.95)), 4)
                        if burn_requested and burn_reason == 'expiring_surplus' else None)
     burn = bool(not simulate and burn_requested)
-    lam = lambda_burn
-    pool_lambda = lambda_burn
-    if simulate:
-        # Legacy UI simulation deliberately removes focus/burn and burst pricing;
-        # the strict same-focus counterfactual below instead uses lambda_normal.
-        lam = 2.6 if state == 'CONSERVE' and not (focused or has_expiring_credit or has_announced_reset) else 1.0
+    pool_lambda = max(1.0, lambda_normal) if simulate else lambda_burn
+    lam = pool_lambda
     if not burn:
         burn_reason = None
     remaining = []
@@ -1740,6 +1744,9 @@ def _score(candidate, role, trial, escalation_base_cost, base_quota, cfg=None):
     level = candidate.get('complexity_tier') or ('L%d' % min(4, max(1, candidate.get('effective_min_tier', cfg['min_tier']))))
     if level not in QUALITY_DELTA:
         level = 'L2'
+    if role == 'review':
+        effective = max(1.0, candidate.get('lambda_normal', candidate.get('pool_lambda', 1.0)))
+        candidate.update(pool_lambda=effective, lambda_pool=effective, is_burn=False, burn_requested=False)
     lam = _apply_burn_eligibility(candidate, level)
     risk_budget = min(1.0, max(0.0, float(candidate['timeout_risk_at_budget'])))
     # p_rank already incorporates timeout risk. Clamp only malformed external inputs so
@@ -1878,6 +1885,15 @@ def decide(request, candidates, *, policy=None, policy_version=POLICY_VERSION, s
         candidate.update(is_trial=False, trial_credit=0.0)
         candidate['complexity_tier'] = level
         candidate['effective_min_tier'] = effective_min_tier
+        candidate.setdefault('estimated_window_usage', estimate_window_usage(candidate))
+        if request.get('timeout_budget_s') is not None:
+            budget = request['timeout_budget_s']
+            if not _finite_number(budget) or budget <= 0:
+                raise ValueError('timeout_budget_s must be positive and finite')
+            _runtime_budget(candidate, role, {'timeout_s': budget}, cfg)
+        if request.get('simulate_no_burn') or role == 'review':
+            effective = max(1.0, candidate.get('lambda_normal', candidate.get('pool_lambda', 1.0)))
+            candidate.update(pool_lambda=effective, lambda_pool=effective, is_burn=False, burn_requested=False)
         reason = None
         tier = candidate.get('tier')
         required_caps = list(cfg.get('requires') or []) + list(request.get('specialty_requires') or [])
@@ -2014,6 +2030,7 @@ def decide(request, candidates, *, policy=None, policy_version=POLICY_VERSION, s
         qualified_candidates=qualified_sorted, ordered_candidates=ordered,
         excluded_reasons=excluded, winner=ordered[0] if ordered else None,
         score_breakdown=score_breakdown, gated_out=gated,
+        estimated_window_usage=ordered[0].get('estimated_window_usage') if ordered else None,
         quality_reference=reference, quality_delta=delta,
         authority_available=any(c.get('authority_match') for c in qualified),
         authority_partition_active=authority_active, near_tie_band=band,
@@ -2162,6 +2179,12 @@ def _find_profile_donor(aid, agent, agents, profiles):
     """Best curated same-model donor id for an unprofiled agent, else None."""
     agent = agent if isinstance(agent, dict) else {}
     agents = agents if isinstance(agents, dict) else {}
+    target_identity = reg_mod.normalize_model_identity(agent.get('model'), agent.get('adapter') or agent.get('route') or '')
+    exact = [other_id for other_id, other in agents.items() if other_id != aid and other_id in profiles
+             and isinstance(other, dict) and target_identity
+             and reg_mod.normalize_model_identity(other.get('model'), other.get('adapter') or other.get('route') or '') == target_identity]
+    if exact:
+        return min(exact, key=lambda other_id: (agents[other_id].get('route') != agent.get('route'), other_id))
     target_bare = _bare_model_key(agent.get('model'))
     if not target_bare:
         return None
@@ -2218,9 +2241,10 @@ def _resolve_agent_profile(aid, agent, agents, profiles, adapter, adapter_caps):
         # receiving channel satisfies each specialty's declared capabilities. Stem and
         # -full fallbacks are not verified exact canonical identities. Role omissions
         # and operational execution permissions are never filled by this transfer.
-        target_bare = _bare_model_key(agent.get('model'))
-        exact_canonical = bool(target_bare and target_bare == _bare_model_key(
-            (agents.get(donor_id) or {}).get('model')))
+        target_identity = reg_mod.normalize_model_identity(agent.get('model'), adapter)
+        donor = agents.get(donor_id) or {}
+        exact_canonical = bool(target_identity and target_identity == reg_mod.normalize_model_identity(
+            donor.get('model'), donor.get('adapter') or donor.get('route') or ''))
         specialty_catalog = _defaults().get('specialty_catalog', {})
         supported = [sid for sid in (inherited.get('specialty_authorities') or [])
                      if exact_canonical and all(caps.get(cap) is True for cap in
@@ -2636,7 +2660,7 @@ def prepare_routing_inputs(budget_mod, reg_mod, *, policy=None, conv_id=None, no
 
 def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None, now=None, role_overrides=None,
                      conv_id=None, live_fx=None, only_roles=None, observed_30d_api_usd=None, complexity_tier='',
-                     observed_30d_main_api_usd=None, _prepared=None):
+                     observed_30d_main_api_usd=None, _prepared=None, timeout_budget_s=None):
     """Score every role from one input snapshot.
 
     _prepared (from prepare_routing_inputs) replaces all loading and is authoritative for
@@ -2662,6 +2686,13 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
     live_fx = prepared['live_fx']
     observed_30d_api_usd = prepared['observed_30d_api_usd']
     observed_30d_main_api_usd = prepared['observed_30d_main_api_usd']
+    if timeout_budget_s is not None:
+        if not _finite_number(timeout_budget_s) or timeout_budget_s <= 0:
+            raise ValueError('timeout_budget_s must be positive and finite')
+        targets = only_roles if only_roles is not None else role_table(policy)
+        role_overrides = copy.deepcopy(role_overrides or {})
+        for target in targets:
+            role_overrides.setdefault(target, {})['timeout_s'] = timeout_budget_s
     if role_overrides is not None:
         request_patch = {'role_overrides': role_overrides}
         _validate_patch(request_patch, context=policy)
@@ -2989,7 +3020,8 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
             tier = role_tiers.get(role, role_tiers.get(inherit, 0) if inherit else 0)
             overlay = _pool_overlay(pool, pools, focus_rule, simulate_no_burn, reg_mod, cur)
             if role == 'review':
-                overlay.update(lambda_pool=overlay['lambda_normal'], is_burn=False,
+                overlay.update(lambda_pool=max(1.0, overlay['lambda_normal']),
+                               pool_lambda=max(1.0, overlay['lambda_normal']), is_burn=False,
                                burn_requested=False, burn_reason=None)
             model_identity = reg_mod.normalize_model_identity(agent.get('model') or '', adapter)
             agent_authorities = authorities(aid)
@@ -3018,7 +3050,10 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
                 gated.append(dict(candidate, reason=reasons[0], reasons=reasons))
                 continue
             rows, donor_rows, donor_source = _candidate_evidence_rows(
-                grouped, aid, thinking, role, model_identity, agents, reg_mod, registry)
+                grouped, aid, thinking, role, model_identity, agents, reg_mod, registry,
+                dimension='quality', outcomes=outcomes)
+            _, duration_donors, duration_source = _candidate_evidence_rows(
+                grouped, aid, thinking, role, model_identity, agents, reg_mod, registry, dimension='duration')
             q_delta, _dur_scale, qw_scale = _thinking_adjust(thinking, agent.get('default_thinking', ''), cfg['min_tier'])
             prior_p = max(0.35, min(0.98, TIER_PRIORS.get(tier, TIER_PRIORS[1]) + q_delta))
             calibration = role_calibration.get(role, dict(g_role=1.0, g_role_sample_count=0, g_role_arm_count=0))
@@ -3026,6 +3061,7 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
                                  profile['prior_api_eq_usd'] * qw_scale, prior_clean=prior_p,
                                  timeout_model=defaults['timeout_model'], now=cur,
                                  donor_rows=donor_rows, donor_source=donor_source, target_effort=thinking,
+                                 duration_donor_rows=duration_donors, duration_donor_source=duration_source,
                                  **calibration)
             pool_econ = pool_econ_map[pool]
             billing = agent.get('billing_mode') or pool_econ['billing_mode']
@@ -3052,10 +3088,11 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
                                                  and evidence.get('recovery_probe_eligible')),
                              recovery_probe_active=bool(evidence.get('health_state') == 'half_open'
                                                         and not evidence.get('recovery_probe_eligible')))
+            candidate['estimated_window_usage'] = estimate_window_usage(candidate)
             # Earned specialty authority: a model with no static authority but a strong,
             # healthy track record on this role must not be frozen out of --specialty routing.
             if (selected_specialty and not candidate['authority_match']
-                    and evidence['n'] >= EARNED_AUTHORITY_MIN_N and evidence['rated_n'] >= EARNED_AUTHORITY_MIN_RATED_N
+                    and evidence['n'] >= EARNED_AUTHORITY_MIN_N and evidence['local_rated_count'] >= EARNED_AUTHORITY_MIN_RATED_N
                     and evidence['p_clean'] >= EARNED_AUTHORITY_MIN_P_CLEAN and not evidence['degraded']):
                 candidate.update(authority_match=True, authority_source='earned')
             _runtime_budget(candidate, role, override, cfg)
@@ -3465,18 +3502,12 @@ def build_dispatch_ladder(budget_mod, reg_mod, *, policy=None, simulate_no_burn=
             active_winner_pair_id = (live_role.get('winner') or {}).get('pair_id')
 
             by_pair = {c['pair_id']: c for c in live_role['candidates']}
-            # Dispatch Ladder consumes decide().ordered_candidates verbatim; quality
-            # exclusions never re-enter as competing ranked entries.
+            # Dispatch Ladder consumes decide().ordered_candidates verbatim (all pairs,
+            # no per-agent deduplication); quality exclusions never re-enter.
             decision = live_role['decision']
             ordered_pids = [c['pair_id'] for c in decision['ordered_candidates']]
             decision_rank = {pid: idx + 1 for idx, pid in enumerate(ordered_pids)}
-            seen_agents, deduped = set(), []
-            for pid in ordered_pids:
-                c = by_pair.get(pid)
-                if c is None or c['agent_id'] in seen_agents:
-                    continue
-                seen_agents.add(c['agent_id'])
-                deduped.append(c)
+            deduped = [by_pair[pid] for pid in ordered_pids if pid in by_pair]
 
             # EC already contains applied_lambda exactly once. burn_credit explains the
             # discount and is used only to reconstruct the undiscounted comparison.
@@ -3675,7 +3706,7 @@ def pick_quota_fallback(budget_mod, reg_mod, *, failed_agent="", failed_pool="",
     except Exception as exc:
         return {"ok": False, "reason": f"routing evaluation failed: {exc}", "focus_relaxed": False}
     role_result = (result.get("roles") or {}).get(effective_role) or {}
-    candidates = list(role_result.get("candidates") or [])
+    candidates = list((role_result.get("decision") or {}).get("ordered_candidates") or [])
     # Defense in depth: never let a sub-floor pair through, even from an older/patched evaluator.
     tier_gate = 0
     if tier_arg:
@@ -3731,12 +3762,8 @@ def pick_quota_fallback(budget_mod, reg_mod, *, failed_agent="", failed_pool="",
         if tier_arg:
             miss.update(complexity_tier=tier_arg, min_tier=tier_gate, handoff_required=True)
         return miss
-    # Rank by live engine
-    engine_key = "ec" if result.get("live_engine") == "expected_cost" else "loss"
-    ranked_ids = ((role_result.get(engine_key) or {}).get("ranked") or [])
-    order = {pid: i for i, pid in enumerate(ranked_ids)}
-    filtered_sorted = sorted(filtered, key=lambda c: order.get(c.get("pair_id"), 9999))
-    chosen = filtered_sorted[0]
+    # Preserve the canonical Decision's qualified ordering; excluded pairs never re-enter.
+    chosen = filtered[0]
     reason = f"top ranked eligible candidate for role '{effective_role}' by live engine"
     # Prefer explicit cooldown_fallback if configured and healthy on a different pool
     try:
@@ -3901,8 +3928,19 @@ def routing_complexity(policy, role, *, specialty=None, owns_count=None, complex
     return resolved, (resolved['tier'] if (complexity_tier or escalated) else '')
 
 
+def estimate_window_usage(candidate):
+    """Conservative window percentage forecast; unmeasured/API pools remain unknown."""
+    if candidate.get('billing_mode') != 'subscription' or not any(
+            _finite_number(candidate.get(key)) for key in ('weekly_eff_rem_pct', 'window_5h_eff_rem_pct')):
+        return None
+    qw = candidate.get('qw', 1.0)
+    qw = float(qw) if _finite_number(qw) else 1.0
+    return {'wk_pct': round(min(8.0, max(0.25, 0.5 * qw)), 3),
+            'h5_pct': round(min(20.0, max(1.0, 2.0 * qw)), 3)}
+
+
 def plan_for_role(budget_mod, reg_mod, role, *, specialty=None, simulate_no_burn=False,
-                  conv_id=None, now=None, live_fx=None, complexity_tier='', owns_count=None):
+                  conv_id=None, now=None, live_fx=None, complexity_tier='', owns_count=None, timeout_budget_s=None):
     """Project one cache-only routing decision; never dispatch or persist state.
 
     executor is an agent_id:thinking pair; inspector retains its full routing
@@ -3925,7 +3963,8 @@ def plan_for_role(budget_mod, reg_mod, role, *, specialty=None, simulate_no_burn
     routing = evaluate_routing(
         budget_mod, reg_mod, policy=policy, simulate_no_burn=simulate_no_burn,
         role_overrides={role: {'specialty': specialty}} if specialty else None,
-        conv_id=conv_id, now=now, live_fx=live_fx, only_roles=[role], complexity_tier=eval_tier)
+        conv_id=conv_id, now=now, live_fx=live_fx, only_roles=[role], complexity_tier=eval_tier,
+        timeout_budget_s=timeout_budget_s)
     selected = routing['roles'][role]
     winner = selected['winner']
     executor = winner.get('pair_id')
@@ -3949,6 +3988,8 @@ def plan_for_role(budget_mod, reg_mod, role, *, specialty=None, simulate_no_burn
             and _number(model.get('b')) and model['b'] > 0):
         hard_timeout = max(hard_timeout, int(math.ceil(_tail_quantile(model, HARD_TIMEOUT_TAIL))))
     hard_timeout = min(1800, max(600, hard_timeout)) if complexity_tier == 'L4' else min(1200, hard_timeout)
+    if timeout_budget_s is not None:
+        hard_timeout = int(timeout_budget_s)
     command = None
     if ready:
         argv = [_cli_name(), winner['agent_id'], '<label>',
@@ -3975,6 +4016,7 @@ def plan_for_role(budget_mod, reg_mod, role, *, specialty=None, simulate_no_burn
                   inspector=inspector, inspection_required=required,
                   focus_exemption_needed=bool(inspector and inspector.get('focus_exemption_needed')),
                   recommended_checkin_s=checkin, hard_timeout_s=hard_timeout,
+                  estimated_window_usage=winner.get('estimated_window_usage'),
                   suggested_cmd=command, reasons=list(dict.fromkeys(reasons)),
                   explore_candidate=explore)
     json.dumps(result, allow_nan=False)
@@ -4235,9 +4277,31 @@ def run_self_tests():
               and effort_tie['ordered_candidates'][1]['thinking'] == 'high'
               and effort_tie['winner']['near_tie'])
 
+        timeout_plan = plan_for_role(budget, reg, 'project-coding', now=now, timeout_budget_s=37)
+        check('L4 Timeout: enforced budget reaches scoring before selection and equals execution timeout',
+              timeout_plan['hard_timeout_s'] == 37
+              and all(c['effective_timeout_s'] == 37 and c['risk_budget'] == 37
+                      and math.isclose(c['timeout_risk_at_budget'], _survival(c['duration_model'], 37))
+                      for c in timeout_plan['decision']['eligible_candidates']))
+        estimate_candidate = dict(billing_mode='subscription', weekly_eff_rem_pct=80, qw=2.0)
+        check('L4 P0-4: measured subscription forecasts are conservative, bounded and absent for unknown/API pools',
+              estimate_window_usage(estimate_candidate) == {'wk_pct': 1.0, 'h5_pct': 4.0}
+              and estimate_window_usage(dict(estimate_candidate, qw=100)) == {'wk_pct': 8.0, 'h5_pct': 20.0}
+              and estimate_window_usage(dict(estimate_candidate, qw=0)) == {'wk_pct': 0.25, 'h5_pct': 1.0}
+              and estimate_window_usage(dict(estimate_candidate, billing_mode='api_key')) is None
+              and estimate_window_usage(dict(billing_mode='subscription', qw=2)) is None)
+        fallback_snapshot = copy.deepcopy(r11_eval)
+        fallback_role = fallback_snapshot['roles']['project-coding']
+        fallback_role['decision']['ordered_candidates'] = []
+        with patch(__name__ + '.evaluate_routing', return_value=fallback_snapshot):
+            excluded_fallback = pick_quota_fallback(
+                budget, reg, failed_pool='not-a-pool', mode='write', role='project-coding', now=now)
+        check('L4 Fallback: hard-eligible raw candidates cannot resurrect an empty quality-qualified Decision',
+              fallback_role['candidates'] and not excluded_fallback['ok'])
+
         # A2: execution success is evidence without pretending to rate artifacts.
         def quality(ok_count, fail_count=0, label=None, *, auto_fail=False):
-            observations = [run(exit_class='ok', **({'outcome': label} if label else {}))
+            observations = [run(exit_class='ok', **({'outcome': label, 'outcome_source': 'user'} if label else {}))
                             for _ in range(ok_count)]
             observations.extend(run(exit_class='error', exit_code=1,
                                     **({'outcome': 'fail', 'outcome_source': 'auto-exit'} if auto_fail else {}))
@@ -4301,7 +4365,7 @@ def run_self_tests():
                   and auto['rated_n'] == plain['rated_n'] + 2
                   and auto['unrated_bad_count'] == 0 and auto['hard_failure_count'] == 2)
         for label in (None, 'clean'):
-            extended_rows = [run(exit_class='ok_extended', **({'outcome': label} if label else {}))
+            extended_rows = [run(exit_class='ok_extended', **({'outcome': label, 'outcome_source': 'user'} if label else {}))
                              for _ in range(98)]
             extended_rows.extend(run(exit_class='error', exit_code=1) for _ in range(2))
             extended = _evidence(extended_rows, {}, 2, 120, 0.08)
@@ -4352,7 +4416,7 @@ def run_self_tests():
         check('audit #4: automatic unknown-exit failures are unrated in ledger and overrides, unlike trusted ratings',
               _label(unknown_auto, {}) == _label(dict(unknown_auto, outcome=None), unknown_override) == 'unrated'
               and _evidence([unknown_auto], unknown_override, 2, 120, 0.08)['p_clean'] == 0.76
-              and trusted_unknown['rated_n'] == trusted_unknown['trusted_rated_n'] == 1
+              and trusted_unknown['rated_n'] == 1 and trusted_unknown['trusted_rated_n'] == 0
               and trusted_unknown['local_rated_count'] == 0 and trusted_unknown['p_clean'] == 0.76
               and trusted_unknown['hard_failure_count'] == 0)
 
@@ -4525,7 +4589,8 @@ def run_self_tests():
         check('A4: cooldown and simulation never activate announced-reset burn',
               not overlay(dict(state='COOLDOWN', extra_reset_hours_left=3))['is_burn']
               and not overlay(dict(state='CONSERVE', extra_reset_hours_left=3), simulate=True)['is_burn']
-              and overlay(dict(state='CONSERVE', extra_reset_hours_left=3), simulate=True)['lambda_pool'] == 1)
+              and overlay(dict(state='CONSERVE', extra_reset_hours_left=3), simulate=True)['pool_lambda']
+              == overlay(dict(state='CONSERVE', extra_reset_hours_left=3), simulate=True)['lambda_normal'] >= 1)
 
         # Recurring schedules use fixed UTC instants, never the workstation clock.
         def at(iso):
@@ -4780,6 +4845,59 @@ def run_self_tests():
               and _p05_restricted['capabilities']['readonly_verified'] is False
               and _p05_compatible['specialty_authorities'] == ['backend-systems', 'audit-fix', 'reverify'])
 
+        # L4: a single local unrated/running/rated row must never erase inherited evidence.
+        for local_kind in ('unrated', 'running', 'rated'):
+            local_row = _p_run('local-0', 'sol', 'max', 100.0)
+            if local_kind == 'unrated':
+                local_row.pop('outcome')
+                local_row.pop('outcome_source')
+            elif local_kind == 'running':
+                local_row.update(exit_class='running', exit_code=None, ev='start')
+            groups = dict(_p03_grouped)
+            groups[('sol', 'max', 'project-coding', 'openai-codex/gpt-6.1-sol')] = [local_row]
+            local, donors, source = _candidate_evidence_rows(
+                groups, 'sol', 'max', 'project-coding', 'openai-codex/gpt-6.1-sol',
+                registry['agents'], reg, registry, dimension='quality', outcomes={})
+            blended = _evidence(local, {}, 4, 377.0, 0.45, donor_rows=donors, donor_source=source, target_effort='max')
+            count = int(local_kind == 'rated')
+            local_duration = 0 if local_kind == 'running' else 1
+            check('L4 P03/P04: one ' + local_kind + ' row retains bounded quality and duration donors',
+                  blended['local_rated_count'] == count and blended['duration_n'] == local_duration
+                  and blended['donor_weight'] == blended['duration_donor_weight'] == 16.0
+                  and math.isclose(blended['p_mean'], (8 * 0.88 + 16 + count) / (24 + count))
+                  and math.isclose(blended['duration_estimate_s'],
+                                   (8 * 377 + 16 * (368 * 1.45 / 1.15) + local_duration * 100) / (24 + local_duration)))
+        independent = {
+            ('sol', 'max', 'project-coding', 'openai-codex/gpt-6.1-sol'): [local_row],
+            ('sol', 'high', 'project-coding', 'openai-codex/gpt-6.1-sol'):
+                [dict(row, outcome='unrated') for row in _p03_donor],
+            ('sol-alias', 'high', 'project-coding', 'openai-codex/gpt-6.1-sol'): _p04_donor,
+        }
+        _, quality_donors, quality_source = _candidate_evidence_rows(
+            independent, 'sol', 'max', 'project-coding', 'openai-codex/gpt-6.1-sol',
+            registry['agents'], reg, registry, dimension='quality', outcomes={})
+        _, duration_donors, duration_source = _candidate_evidence_rows(
+            independent, 'sol', 'max', 'project-coding', 'openai-codex/gpt-6.1-sol',
+            registry['agents'], reg, registry, dimension='duration')
+        check('L4 P03/P04: duration-only sibling cannot mask canonical-model artifact evidence',
+              quality_source == 'canonical_model' and len(quality_donors) == 32
+              and duration_source == 'sibling' and len(duration_donors) == 64)
+        for model in ('other/canonical-model', 'vendor/canonical-model-high', 'canonical-model'):
+            changed_agents = copy.deepcopy(_p05_agents)
+            changed_agents['alias']['model'] = model
+            inherited = _resolve_agent_profile(
+                'alias', changed_agents['alias'], changed_agents, _p05_profiles, 'pi',
+                {'pi': {'write': True, 'readonly_verified': True, 'no_tools_ok': True}})
+            check('L4 P05: specialty authority never crosses exact identity ' + model,
+                  inherited['specialty_authorities'] == [] and not inherited.get('specialty_authorities_inherited'))
+        diagnostic = [dict(_p_run(f'diagnostic-{i}', 'sol', 'high', 20.0),
+                           outcome='rework', outcome_source='orchestrator', outcome_evidence_kind='auto_rework')
+                      for i in range(10)]
+        diagnostic_evidence = _evidence(diagnostic, {}, 4, 260.0, 0.45, now=now)
+        check('L4 Artifact: diagnostic auto_rework cannot affect posterior, health or authority rating counts',
+              diagnostic_evidence['local_rated_count'] == diagnostic_evidence['trusted_rated_n'] == 0
+              and diagnostic_evidence['p_clean'] == 0.88 and not diagnostic_evidence['qual_degraded'])
+
         _p_cal_agents = {
             'arm-a': {'model': 'vendor/model-a', 'route': 'pi'},
             'arm-b': {'model': 'vendor/model-b', 'route': 'pi'},
@@ -4973,7 +5091,10 @@ def run_self_tests():
         focused, unburned = evaluate(), evaluate(simulate_no_burn=True)
         check('focus gates other pools only in live view', blocked(focused, 'scout', 'haiku:high')['reason'] == 'focus_pool' and candidate(unburned, 'scout', 'haiku:high')['lambda_pool'] == 1)
         snap['pools']['kimi']['state'] = 'CONSERVE'
-        check('focused pool burns even when conserving; simulation is normal', candidate(evaluate(), 'scout', 'k3:high')['is_burn'] and candidate(evaluate(simulate_no_burn=True), 'scout', 'k3:high')['lambda_pool'] == 1)
+        check('focused pool burns even when conserving; simulation retains neutral conservation price',
+              candidate(evaluate(), 'scout', 'k3:high')['is_burn']
+              and candidate(evaluate(simulate_no_burn=True), 'scout', 'k3:high')['pool_lambda']
+              == candidate(evaluate(simulate_no_burn=True), 'scout', 'k3:high')['lambda_normal'] >= 1)
         focus = None
         check('conserve quota multiplier is 2.6', candidate(evaluate(), 'scout', 'k3:high')['lambda_pool'] == 2.6)
         snap['pools']['kimi']['state'] = 'NORMAL'
@@ -6020,7 +6141,7 @@ def run_self_tests():
               unrated['dur_p50_s'] == 20 and unrated['duration_model']['a'] == 11
               and unrated['duration_model']['b'] == haiku_prior['duration_model']['b'] + 40
               and math.isclose(unrated['est_dur_s'], (haiku_prior['duration_model']['b'] + 40) / 10))
-        outcomes[rows[0]['run_id']] = {'label': 'clean'}
+        outcomes[rows[0]['run_id']] = {'label': 'clean', 'source': 'user'}
         rated = candidate(evaluate(), 'scout', 'haiku:high')
         check('rated outcomes override ledger and update artifacts separately from execution',
               rated['rated_n'] == 1 and rated['quality_coverage'] == 0.5
@@ -6252,6 +6373,12 @@ def run_self_tests():
               and all(c['lambda_pool'] == c['lambda_normal'] and not c['is_burn'] and c['burn_reason'] is None
                       and not c['is_trial'] and c['ec']['trial_credit'] == c['loss']['trial_credit'] == 0
                       for c in review_burn['candidates']))
+        no_burn = evaluate(simulate_no_burn=True)
+        check('L4 NoBurn: simulation and burn-exempt reviews never leak pool lambda discounts into EC',
+              all(c['pool_lambda'] >= 1.0 and c['applied_lambda'] >= 1.0 and c['burn_credit'] == 0
+                  for view in no_burn['roles'].values() for c in view['candidates'])
+              and all(c['pool_lambda'] == c['lambda_pool'] == c['lambda_normal'] >= 1.0
+                      and c['burn_credit'] == 0 for c in review_burn['candidates']))
         snap['pools']['kimi'].update(not_burning)
         quality_rows = [dict(run_id='q' + str(i), ts=i, exit_class='ok') for i in range(9)]
         quality_outcomes = {'q0': {'label': 'takeover', 'source': 'inspector'},
@@ -6271,17 +6398,17 @@ def run_self_tests():
         empty_evidence = _evidence([], {}, 2, 40, 0.12)
         check('empty evidence has zero conversation and unclustered counts',
               empty_evidence['conv_n'] == empty_evidence['unclustered_n'] == 0)
-        check('E06: five rated OK artifacts with three bad outcomes degrade quality only',
-              quality['degraded'] and quality['qual_degraded'] and not quality['exec_degraded']
+        check('E06: untrusted ratings cannot degrade quality or inflate artifact failures',
+              not quality['degraded'] and not quality['qual_degraded'] and not quality['exec_degraded']
               and quality['hard_failure_count'] == 0 and quality['exec_ok_count'] == 9
-              and quality['qual_recent_n'] == 5 and quality['qual_recent_bad'] == 4
-              and quality['bad_rated_count'] == 4 and quality['fail_or_rework_count'] == 2)
+              and quality['qual_recent_n'] == 2 and quality['qual_recent_bad'] == 2
+              and quality['bad_rated_count'] == 2 and quality['fail_or_rework_count'] == 1)
         check('trusted rated evidence accepts only user and inspector, excluding auto-exit and sourceless legacy strings',
               quality['rated_n'] == 5 and quality['trusted_rated_n'] == 2)
         clip = dict(run_id='clip_inspector', exit_class='timeout_working')
-        check('active clips accept inspector quality labels as trusted evidence',
+        check('active clips retain raw inspector labels without entering artifact evidence',
               _label(clip, {'clip_inspector': {'label': 'takeover', 'source': 'inspector'}}) == 'takeover'
-              and _evidence([clip], {'clip_inspector': {'label': 'takeover', 'source': 'inspector'}}, 2, 40, 0.12)['trusted_rated_n'] == 1)
+              and _evidence([clip], {'clip_inspector': {'label': 'takeover', 'source': 'inspector'}}, 2, 40, 0.12)['trusted_rated_n'] == 0)
         hard_rows = [dict(run_id='h' + str(i), ts=i, exit_class='error' if i < 2 else 'ok') for i in range(10)]
         check('E05: unrated OK executions count as successes and displace two old hard failures',
               not _evidence(hard_rows, {}, 2, 40, 0.12)['degraded'])
@@ -6401,7 +6528,7 @@ def run_self_tests():
         for aid, profile in profiles.items():
             if profile['roles'].get('review'):
                 rows.extend(run(aid, role='review', outcome='takeover' if i < 3 else 'clean',
-                                exit_class='ok') for i in range(5))
+                                outcome_source='user', exit_class='ok') for i in range(5))
         check('degraded reviewers are not eligible independent inspectors',
               evaluate(burn_pin)['roles']['project-coding']['inspector']['status'] == 'blocked')
         rows.clear()
@@ -6616,12 +6743,12 @@ def run_self_tests():
         _inherited = _resolve_agent_profile('pi-neon', registry['agents']['pi-neon'], registry['agents'],
                                             _defaults()['agent_profiles'], 'pi',
                                             getattr(reg, 'ADAPTER_CAPABILITIES', {}))
-        check('pi-neon inherits neon profile and only capability-compatible exact-model authorities',
+        check('pi-neon inherits role baseline but not specialty authorities across provider-prefix identities',
               _inherited.get('family') == 'google' and _inherited.get('qw') == _donor_before.get('qw')
               and _inherited.get('prior_api_eq_usd') == _donor_before.get('prior_api_eq_usd')
-              and _inherited.get('specialty_authorities') == _donor_before.get('specialty_authorities')
-              and _inherited.get('specialty_authorities_inherited') is True
-              and _inherited.get('specialty_authority_donor') == 'neon'
+              and _inherited.get('specialty_authorities') == []
+              and _inherited.get('specialty_authorities_inherited') is False
+              and _inherited.get('specialty_authority_donor') is None
               and _inherited.get('roles') == _donor_before.get('roles')
               and _defaults()['agent_profiles']['neon'] == _donor_before)
         new_plan = evaluate()
@@ -6654,8 +6781,8 @@ def run_self_tests():
                                               _defaults()['agent_profiles'], 'pi',
                                               getattr(reg, 'ADAPTER_CAPABILITIES', {}))
         check('pi-hydrogen remaps donor escalate_to targets to same-route peers when registered, leaving unmatched targets unchanged',
-              _pi_hyd_prof.get('specialty_authorities') == ['long-context-synthesis']
-              and _pi_hyd_prof.get('specialty_authority_donor') == 'hydrogen'
+              _pi_hyd_prof.get('specialty_authorities') == []
+              and _pi_hyd_prof.get('specialty_authority_donor') is None
               and _pi_hyd_prof.get('escalate_to', {}).get('scout') == 'pi-neon'
               and _pi_hyd_prof.get('escalate_to', {}).get('project-coding') == 'pi-carbon'
               and _pi_hyd_prof.get('escalate_to', {}).get('default') == 'pi-carbon'
@@ -7000,7 +7127,7 @@ def run_self_tests():
         plan_keys = {'ok', 'role', 'specialty', 'mode', 'complexity_tier', 'status', 'executor', 'agent_id', 'thinking', 'pool',
                      'decision', 'snapshot_id', 'policy_version', 'inspector', 'inspection_required',
                      'focus_exemption_needed', 'recommended_checkin_s', 'hard_timeout_s', 'suggested_cmd',
-                     'reasons', 'explore_candidate'}
+                     'reasons', 'explore_candidate', 'estimated_window_usage'}
         check('plan_for_role projects every built-in role into the strict finite JSON execution contract',
               all(set(plan) == plan_keys and plan['ok'] and plan['status'] == 'ready'
                   and plan['executor'] == plan['agent_id'] + ':' + plan['thinking']
@@ -9161,14 +9288,13 @@ def run_self_tests():
             h_entries = [c for c in lad_var['grid']['L1']['scout']['candidates']
                          if c['agent_id'] == 'haiku']
             h_agent = ladder_agent(lad_var, 'haiku')
-            check('ladder: dedups to best variant per agent keeping exact own n/p_clean/duration (no pooling)',
-                  len(h_entries) == 1
-                  and h_entries[0]['thinking'] in ('low', 'high')
-                  and h_entries[0]['n'] == (16 if h_entries[0]['thinking'] == 'low' else 1)
-                  and h_entries[0]['n'] in (1, 16)
-                  and h_entries[0]['pair_id'] == 'haiku:' + h_entries[0]['thinking']
-                  and h_entries[0]['p_clean'] == raw_l1_by_pair[h_entries[0]['pair_id']]['p_clean']
-                  and h_entries[0]['est_dur_s'] == raw_l1_by_pair[h_entries[0]['pair_id']]['est_dur_s']
+            check('ladder: preserves all authoritative thinking pairs per agent with exact own n/p_clean/duration',
+                  len(h_entries) == 2
+                  and {e['thinking'] for e in h_entries} == {'low', 'high'}
+                  and all(e['n'] == (16 if e['thinking'] == 'low' else 1) for e in h_entries)
+                  and all(e['pair_id'] == 'haiku:' + e['thinking'] for e in h_entries)
+                  and all(e['p_clean'] == raw_l1_by_pair[e['pair_id']]['p_clean'] for e in h_entries)
+                  and all(e['est_dur_s'] == raw_l1_by_pair[e['pair_id']]['est_dur_s'] for e in h_entries)
                   and h_agent['cells']['L1:scout']['pair_id'] == 'haiku:low'
                   and h_agent['cells']['L1:scout']['local_run_count'] == 16)
 
@@ -9198,12 +9324,8 @@ def run_self_tests():
             lad_cust = build_dispatch_ladder(l_budget, reg, policy=l_custom_pol, now=now)
             raw_loss_l1 = orig_eval_routing(l_budget, reg, policy=l_custom_pol,
                                             complexity_tier='L1', now=now)
-            expected_ec_agents = []
-            for _pid in raw_loss_l1['roles']['scout']['ec']['ranked']:
-                _aid = _pid.split(':', 1)[0]
-                if _aid not in expected_ec_agents:
-                    expected_ec_agents.append(_aid)
-            got_loss_agents = [c['agent_id'] for c in lad_cust['grid']['L1']['scout']['candidates']]
+            expected_ec_pairs = list(raw_loss_l1['roles']['scout']['ec']['ranked'])
+            got_loss_pairs = [c['pair_id'] for c in lad_cust['grid']['L1']['scout']['candidates']]
             check('ladder: custom roles join coverage and legacy expected_loss still orders cells by EC',
                   [r['id'] for r in lad_cust['roles']][-1] == 'data-audit'
                   and lad_cust['roles'][-1]['floor'] == 'L2'
@@ -9213,7 +9335,7 @@ def run_self_tests():
                   and 'L2:data-audit' in lad_cust['reliability_order']
                   and 'L1:data-audit' not in lad_cust['reliability_order']
                   and all(a['total_cells'] == 14 for a in lad_cust['agents'])
-                  and got_loss_agents == expected_ec_agents)
+                  and got_loss_pairs == expected_ec_pairs)
 
             # Shared prepared inputs: one load, bit-identical output, untouched snapshot.
             def unprepared_eval(*args, _prepared=None, **kw):

@@ -2368,8 +2368,35 @@ def _reservations_path(budget_dir: Optional[str] = None) -> str:
     return os.path.join(_budget_dir(budget_dir), "reservations.json")
 
 
+_RESERVATION_LOCK_STATE = threading.local()
+
+
+@contextmanager
 def _reservations_lock(budget_dir: Optional[str] = None):
-    return _exclusive_flock(os.path.join(_budget_dir(budget_dir), ".reservations.lock"))
+    """Reentrant within this thread, serialized across threads and processes."""
+    path = os.path.realpath(os.path.join(_budget_dir(budget_dir), ".reservations.lock"))
+    held = getattr(_RESERVATION_LOCK_STATE, "held", set())
+    if path in held:
+        yield
+        return
+    with _exclusive_flock(path):
+        _RESERVATION_LOCK_STATE.held = held | {path}
+        try:
+            yield
+        finally:
+            _RESERVATION_LOCK_STATE.held = held
+
+
+@contextmanager
+def reservation_transaction(*, budget_dir: Optional[str] = None, now: Optional[float] = None):
+    """Reconcile and expose fresh effective balances before routing, through admission."""
+    with _reservations_lock(budget_dir):
+        cur = time.time() if now is None else float(now)
+        rows = _load_reservations_for_write(budget_dir)
+        snap = _load_json_safe(os.path.join(_budget_dir(budget_dir), "snapshot.json"), {})
+        _reconcile_reservations(rows, snap.get("pools") or {}, snap.get("collected_at"), cur)
+        _save_reservations(rows, budget_dir)
+        yield
 
 
 def load_reservations(budget_dir: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
@@ -2446,13 +2473,35 @@ def _usage_estimate(value: Any) -> Dict[str, Optional[float]]:
             for key in ("wk_pct", "h5_pct")}
 
 
-def _reservation_release_reason(rec: Dict[str, Any], telemetry_at: Optional[float], cur: float) -> Optional[str]:
+def _pool_telemetry_baseline(canonical: str, canon: Dict[str, str], pools: Dict[str, Any]) -> Dict[str, Any]:
+    members = [rec for key, rec in pools.items() if isinstance(rec, dict)
+               and canon.get(_canonical_pool_name(key), _canonical_pool_name(key)) == canonical]
+    result = {}
+    for field, source, reduce in (
+        ("baseline_wk_rem", "weekly_rem_pct", min), ("baseline_h5_rem", "window_5h_rem_pct", min),
+        ("baseline_wk_reset_at", "weekly_resets_at", max),
+        ("baseline_h5_reset_at", "window_5h_resets_at", max),
+    ):
+        values = [float(rec[source]) for rec in members if _finite_num(rec.get(source))]
+        result[field] = reduce(values) if values else None
+    return result
+
+
+def _reservation_release_reason(rec: Dict[str, Any], telemetry_at: Optional[float], cur: float,
+                                telemetry: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """Why a reservation no longer holds capacity, or None while it must keep being subtracted."""
     state = rec.get("state")
     if state == "settled_pending_telemetry":
         settled = float(rec["settled_at"]) if _finite_num(rec.get("settled_at")) else 0.0
         if telemetry_at is not None and telemetry_at > settled:
-            return "telemetry_reflected"
+            current = telemetry or {}
+            for window in ("wk", "h5"):
+                baseline, reported = rec.get(f"baseline_{window}_rem"), current.get(f"baseline_{window}_rem")
+                before_reset = rec.get(f"baseline_{window}_reset_at")
+                after_reset = current.get(f"baseline_{window}_reset_at")
+                if ((_finite_num(baseline) and _finite_num(reported) and reported < baseline)
+                        or (_finite_num(before_reset) and _finite_num(after_reset) and after_reset > before_reset)):
+                    return "telemetry_reflected"
         return "telemetry_lag_elapsed" if cur - settled > RESERVATION_TELEMETRY_LAG_SEC else None
     if state != "active":
         return "released"
@@ -2488,7 +2537,8 @@ def reservation_usage(rows: Optional[Dict[str, Any]], pools: Dict[str, Any], col
     for rec in (rows or {}).values():
         name = _canonical_pool_name(rec.get("canonical_pool_id"))
         name = canon.get(name, name)
-        if _reservation_release_reason(rec, _group_telemetry_at(name, canon, pools, collected_at), now):
+        if _reservation_release_reason(rec, _group_telemetry_at(name, canon, pools, collected_at), now,
+                                       _pool_telemetry_baseline(name, canon, pools)):
             continue
         entry = out.setdefault(name, {"wk_pct": 0.0, "h5_pct": 0.0, "in_flight": 0, "unknown_in_flight": 0})
         usage = _usage_estimate(rec.get("settled_window_usage") or rec.get("estimated_window_usage"))
@@ -2511,7 +2561,8 @@ def _reconcile_reservations(rows: Dict[str, Dict[str, Any]], pools: Dict[str, An
             continue
         name = _canonical_pool_name(rec.get("canonical_pool_id"))
         name = canon.get(name, name)
-        reason = _reservation_release_reason(rec, _group_telemetry_at(name, canon, pools, collected_at), cur)
+        reason = _reservation_release_reason(rec, _group_telemetry_at(name, canon, pools, collected_at), cur,
+                                             _pool_telemetry_baseline(name, canon, pools))
         if reason:
             rec.update(state="released", released_at=cur, release_reason=reason)
         elif rec["state"] == "active" and _finite_num(rec.get("lease_until")) and rec["lease_until"] <= cur:
@@ -2522,6 +2573,7 @@ def acquire_pool_admission(
     pool: str, *, agent_id: str = "", hard_timeout_s: Any = 1200, estimated_usage: Optional[Dict[str, Any]] = None,
     allow_overflow: bool = True, metered: bool = False, owner_pid: Optional[int] = None,
     now: Optional[float] = None, budget_dir: Optional[str] = None,
+    recovery_probe: bool = False, probe_agent_id: str = "", probe_role: str = "",
 ) -> Dict[str, Any]:
     """Atomically admit one job onto a canonical billing pool and persist its reservation.
 
@@ -2567,7 +2619,13 @@ def acquire_pool_admission(
                        and not rec.get("recovery_unconfirmed")), None)
         breached = [key for key in binding if balances[key] is not None and usage[key] is not None
                     and balances[key] - usage[key] <= HARD_FLOOR_PCT]
-        if cooled is not None and not floors:
+        probe_busy = recovery_probe and any(
+            rec.get("state") == "active" and rec.get("recovery_probe")
+            and rec.get("probe_agent_id") == (probe_agent_id or agent_id)
+            and rec.get("probe_role") == probe_role for rec in rows.values())
+        if probe_busy:
+            reason, detail = "recovery_probe_active", "a recovery probe is already leased for this agent and role"
+        elif cooled is not None and not floors:
             reason, detail = "cooldown", str(cooled.get("reason") or "")
         elif metered:
             pass
@@ -2585,7 +2643,11 @@ def acquire_pool_admission(
 
         result = {"admitted": not reason, "reason": reason, "detail": detail, "reservation_id": None,
                   "canonical_pool_id": canonical, "usage_known": usage_known, "in_flight_pool_count": in_flight,
-                  "weekly_eff_rem_pct": balances["wk_pct"], "window_5h_eff_rem_pct": balances["h5_pct"]}
+                  "weekly_eff_rem_pct": balances["wk_pct"], "window_5h_eff_rem_pct": balances["h5_pct"],
+                  "guard_state": ("CONSERVE" if any(rec.get("state") == "CONSERVE" for rec in members)
+                                  else "BURST_GUARDED" if any(float(rec.get("five_hour_blend") or 0) > 0 for rec in members)
+                                  else members[0].get("state", "NORMAL") if members else "NORMAL"),
+                  "pool_lambda": max((float(rec.get("pool_lambda") or 1.0) for rec in members), default=1.0)}
         if not reason:
             rid = "rsv_" + secrets.token_hex(8)
             rows[rid] = {
@@ -2594,6 +2656,8 @@ def acquire_pool_admission(
                 "lease_until": cur + _orphan_ttl_s(hard_timeout_s), "hard_timeout_s": hard_timeout_s,
                 "estimated_window_usage": usage, "usage_known": True if metered else usage_known,
                 "state": "active", "settled_at": None,
+                "recovery_probe": bool(recovery_probe), "probe_agent_id": probe_agent_id or agent_id,
+                "probe_role": probe_role,
             }
             result.update(reservation_id=rid, in_flight_pool_count=in_flight + 1)
         _save_reservations(rows, budget_dir)
@@ -2635,6 +2699,10 @@ def settle_reservation(reservation_id: str, *, actual_usage: Optional[Dict[str, 
 
     def mutate(rec: Dict[str, Any]) -> None:
         actual, estimate = _usage_estimate(actual_usage), _usage_estimate(rec.get("estimated_window_usage"))
+        snap = _load_json_safe(os.path.join(_budget_dir(budget_dir), "snapshot.json"), {})
+        pools = snap.get("pools") or {}
+        canon = canonical_billing_map(pools)[0]
+        rec.update(_pool_telemetry_baseline(rec["canonical_pool_id"], canon, pools))
         rec.update(state="settled_pending_telemetry", settled_at=cur, settled_window_usage={
             key: actual[key] if actual[key] is not None else estimate[key] for key in actual})
     return _update_reservation(reservation_id, mutate, budget_dir)
@@ -6664,7 +6732,11 @@ def record_dispatch(
                    session_mode=session_mode, label=label, trace_rel=trace_rel, stream_rel=stream_rel)
         if resolved_sid:
             rec['session_id'] = resolved_sid
-        if exit_class:
+        if exit_class in ('auth', 'auth_error', 'network', 'install', 'missing_cli'):
+            rec['exit_class'] = exit_class
+        elif rec.get('exit_class') in ('auth', 'auth_error', 'network', 'install', 'missing_cli'):
+            pass
+        elif exit_class:
             rec['exit_class'] = exit_class
         elif quota_hit:
             rec['exit_class'] = 'quota'
@@ -6672,6 +6744,9 @@ def record_dispatch(
             rec.setdefault('exit_class', 'ok' if exit_code == 0 else 'error')
     elif exit_class:
         rec['exit_class'] = exit_class
+    if exit_code == 127:
+        rec['exit_class'] = 'missing_cli'
+    rec.setdefault('exit_class', 'ok' if exit_code == 0 else 'error')
     rec['cost_api_eq'], rec['cost_cash'] = price_usage(
         rec.get('usage'), rec.get('model_resolved') or model, pool,
         rec['billing_mode'], at_ts=cur)
@@ -7153,6 +7228,21 @@ def _run_pacing_tests(tests: List[Tuple[str, bool]], base_now: float) -> None:
                   and lagging["in_flight_pool_count"] == 0 and double["reason"] == "projected_headroom"
                   and unrelated == 20.0 and reflected == 20.0)
             check("B17: telemetry lag protection is bounded at 600s", expired == 80.0)
+            # A new fetch timestamp alone is not proof that the provider accounted for work.
+            _save_reservations({}, td)
+            write_snapshot(td, {"kimi": rec(weekly_resets_at=base_now + 10000)})
+            stable = acquire_pool_admission("kimi", estimated_usage=est, now=base_now, budget_dir=td)
+            settled = settle_reservation(stable["reservation_id"], now=base_now + 100, budget_dir=td)
+            write_snapshot(td, {"kimi": rec(fetched_at=base_now + 102, weekly_resets_at=base_now + 10000)}, at=base_now + 102)
+            unchanged = pools_view(td, base_now + 103)["kimi"]["weekly_eff_rem_pct"]
+            check("L4 B17: fresh but unchanged telemetry retains estimates and all settlement baselines",
+                  unchanged == 30.0 and settled["baseline_wk_rem"] == 80.0
+                  and settled["baseline_h5_rem"] == 95.0
+                  and settled["baseline_wk_reset_at"] == base_now + 10000
+                  and "baseline_h5_reset_at" in settled)
+            write_snapshot(td, {"kimi": rec(fetched_at=base_now + 104, weekly_resets_at=base_now + 20000)}, at=base_now + 104)
+            check("L4 B17: an advanced reset releases pending usage without waiting for a balance drop",
+                  pools_view(td, base_now + 105)["kimi"]["weekly_eff_rem_pct"] == 80.0)
             with open(_reservations_path(td), "w") as stream:
                 stream.write("{torn")
             failed_closed = False
@@ -7162,6 +7252,37 @@ def _run_pacing_tests(tests: List[Tuple[str, bool]], base_now: float) -> None:
                 failed_closed = True
             check("a corrupt reservation store fails admission closed but never breaks read-only views",
                   failed_closed and load_reservations(td) == {} and open(_reservations_path(td)).read() == "{torn")
+        with tempfile.TemporaryDirectory() as td:
+            write_snapshot(td, {k: linked[k] for k in ("gpt-pi", "gpt-omp")})
+            probe_racer = racer.replace(
+                "owner_pid=int(sys.argv[4])",
+                "recovery_probe=True, probe_agent_id='sol', probe_role='review', owner_pid=int(sys.argv[4])")
+            racers = [subprocess.Popen(
+                [sys.executable, "-c", probe_racer, os.path.realpath(__file__), td, ("gpt-pi", "gpt-omp")[i % 2],
+                 str(os.getpid()), repr(base_now)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                for i in range(4)]
+            children.extend(racers)
+            for proc in racers:
+                proc.stdin.write("\n")
+                proc.stdin.flush()
+            probe_results = [json.loads(proc.communicate(timeout=10)[0]) for proc in racers]
+            leased = [row for row in load_reservations(td).values() if row["state"] == "active"]
+            check("L4 E08: cross-process recovery probes have one atomic PID-backed lease across aliases",
+                  sum(result["admitted"] for result in probe_results) == 1
+                  and {result["reason"] for result in probe_results if not result["admitted"]} == {"recovery_probe_active"}
+                  and len(leased) == 1 and leased[0]["recovery_probe"] is True
+                  and leased[0]["probe_agent_id"] == "sol" and leased[0]["probe_role"] == "review")
+            rows = load_reservations(td)
+            rows[leased[0]["reservation_id"]]["owner_process_start"] = "dead-process"
+            _save_reservations(rows, td)
+            with reservation_transaction(budget_dir=td, now=base_now):
+                renewed_probe = acquire_pool_admission(
+                    "gpt-omp", estimated_usage={"wk_pct": 30, "h5_pct": 5}, recovery_probe=True,
+                    probe_agent_id="sol", probe_role="review", now=base_now, budget_dir=td)
+            check("L4 E08: orphan reconciliation frees a lost recovery probe inside a reentrant transaction",
+                  renewed_probe["admitted"] and
+                  load_reservations(td)[leased[0]["reservation_id"]]["release_reason"] == "owner_dead")
+
     finally:
         for proc in children:
             if proc.poll() is None:
@@ -7191,6 +7312,21 @@ def _run_self_tests(real_codex_wham=None) -> int:
     tests: List[Tuple[str, bool]] = []
     base_now = datetime.datetime(2026, 12, 8, 20, 0, 0, tzinfo=ZoneInfo("America/Los_Angeles")).timestamp()
 
+    with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {'AGY_BUDGET_DIR': td}):
+        summary_path = os.path.join(td, "infra-summary.json")
+        for index, (code, explicit, summary_kind, expected) in enumerate((
+            (127, 'error', '', 'missing_cli'), (1, 'auth_error', '', 'auth_error'),
+            (1, 'error', 'network', 'network'), (1, 'error', 'auth_error', 'auth_error'),
+        )):
+            _atomic_write_json(summary_path, {'exit_class': summary_kind} if summary_kind else {})
+            observed = record_dispatch(
+                agent_id="sol", pool="gpt-pi", adapter="pi", model="model", thinking="high",
+                preset="", mode="write", duration_s=1, exit_code=code, exit_class=explicit,
+                run_id=f"r_infra_l4_{index}", summary_file=summary_path)
+            tests.append((f"L4 E04: rc={code} preserves infra diagnosis {expected}",
+                          observed["exit_class"] == expected
+                          and fleet_metrics.classify_exit_kind(observed) == "neutral"
+                          and f"r_infra_l4_{index}" not in load_outcomes()))
     for bad in (float('nan'), float('inf'), -float('inf')):
         wham = parse_pi_wham_payload({'rate_limit': {'primary_window': {'used_percent': bad}}}, now=base_now)
         muse = parse_muse_usage_payload({'allowance': {'window': {'usedPercent': bad}}}, now=base_now)

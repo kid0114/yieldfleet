@@ -103,7 +103,7 @@ def is_active_clip(exit_class):
 def classify_exit_kind(run):
     """Classify infrastructure/neutral exits before agent-attributable failures."""
     exit_class = str(run.get('exit_class') or '')
-    if (run.get('quota_hit') is True or run.get('exit_code') in (75, 130, 143)
+    if (run.get('quota_hit') is True or run.get('exit_code') in (75, 127, 130, 143)
             or exit_class in {'quota', 'quota_429', 'auth', 'auth_error', 'install',
                               'missing_cli', 'network', 'cancelled', 'canceled', 'killed',
                               'interrupted'}):
@@ -132,7 +132,7 @@ def classify_infra_scope(run):
         return 'pool_quota'
     if exit_class in ('auth', 'auth_error'):
         return 'auth'
-    if exit_class in ('install', 'missing_cli'):
+    if run.get('exit_code') == 127 or exit_class in ('install', 'missing_cli'):
         return 'install'
     if exit_class == 'network':
         return 'network'
@@ -241,9 +241,8 @@ def evaluate_agent_health(rows, outcomes=None, now=None, window_sec=86400.0,
         fact = execution_fact(row)
         if fact in ('ok', 'ok_extended'):
             execution.append((event, False))
-            label, _, trusted = trusted_outcome(row, outcomes)
-            if (label in OUTCOME_LABELS[:-1]
-                    and (not trusted_only_quality or trusted)):
+            label, _, _ = trusted_outcome(row, outcomes)
+            if is_quality_eligible(row, (outcomes or {}).get(row.get('run_id'))):
                 quality.append((event, label != 'clean'))
         elif classify_exit_kind(row) == 'hard_failure':
             execution.append((event, True))
@@ -773,6 +772,17 @@ def run_self_tests():
               for kind, scope in infra_scopes.items())
           and classify_infra_scope(dict(exit_class='ok')) is None
           and classify_infra_scope(dict(exit_class='error', exit_code=130)) == 'cancelled')
+    check('L4 E04: missing executable rc127 is install-neutral even with a generic error',
+          all(classify_exit_kind(dict(exit_code=127, exit_class=kind)) == 'neutral'
+              and classify_infra_scope(dict(exit_code=127, exit_class=kind)) == 'install'
+              for kind in ('', 'error', 'failed')))
+    for evidence, source in (('auto_rework', 'orchestrator'), ('execution_diagnostic', 'user'), ('artifact_assessment', 'auto-exit')):
+        diagnostic_rows = [dict(run_id=f'diagnostic-{i}', ts=100 + i, exit_class='ok',
+                                outcome='rework', outcome_source=source, outcome_evidence_kind=evidence)
+                           for i in range(5)]
+        diagnostic_health = evaluate_agent_health(diagnostic_rows, now=200)
+        check(f'L4 Artifact: {source}/{evidence} cannot degrade artifact health',
+              not diagnostic_health['qual_degraded'] and diagnostic_health['qual_recent_n'] == 0)
     health_now = 1800000000.0
     def health_row(index, exit_class='ok', **extra):
         return dict(run_id=f'health_{index}', ts=health_now - 1000 + index,

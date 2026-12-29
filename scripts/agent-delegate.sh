@@ -427,6 +427,7 @@ CLEANUP_FILES=()
 
 cleanup() {
   local f
+  declare -F settle_delegate_reservations >/dev/null 2>&1 && settle_delegate_reservations
   if [[ -n "$WRITER_MARKER" && -e "$WRITER_MARKER" ]]; then
     rm -f "$WRITER_MARKER" 2>/dev/null || true
   fi
@@ -832,36 +833,32 @@ if [[ $NO_BUDGET_REFRESH -eq 0 && "${AGY_BUDGET_AUTOREFRESH:-1}" != "0" && -f "$
   unset BUDGET_NOTICES _notice_line
 fi
 
-# Facts-only Turn-1 explicit pin notice on CONSERVE / BURST_GUARDED pools (suppressed for aw run,
-# resumes, --quiet, --json, and active /fleet only focus locks). Never blocks or recommends switches.
-if [[ -z "${AGY_RUN_ID:-}" && $IS_RESUME -eq 0 && "${QUIET:-0}" -eq 0 && "${JSON_OUTPUT:-0}" -eq 0 && -f "$BUDGET_PY" && -f "$SCRIPT_DIR/agent-runtime.py" ]]; then
-  "$PYTHON_BIN" - "$SCRIPT_DIR" "$AGENT_ID" "$POOL" "${ANTIGRAVITY_CONVERSATION_ID:-}" <<'PY' || true
-import importlib.util, os, sys
-sdir, aid, pool, conv_id = sys.argv[1:5]
-sys.path.insert(0, sdir)
-def _load(name, fname):
-    spec = importlib.util.spec_from_file_location(name, os.path.join(sdir, fname))
-    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); return mod
-try:
-    bmod = _load("agent_budget_pin", "agent-budget.py")
-    rmod = _load("agent_runtime_pin", "agent-runtime.py")
-    snap = bmod.get_snapshot(refresh=False)
-    ev = bmod.evaluate_budget(snap, conv_id=conv_id or None)
-    if ev.get("gate_pool"):
-        sys.exit(0)
-    canon = bmod.canonical_billing_pool(pool) if hasattr(bmod, "canonical_billing_pool") else pool
-    pinfo = (ev.get("pools") or {}).get(pool) or (ev.get("pools") or {}).get(canon) or {}
-    gstate = str(pinfo.get("five_hour_guard") or pinfo.get("state") or "").upper()
-    if gstate not in ("CONSERVE", "BURST_GUARDED"):
-        if str(pinfo.get("state") or "").upper() in ("CONSERVE", "BURST_GUARDED"):
-            gstate = str(pinfo.get("state")).upper()
-    lam = float(pinfo.get("pool_lambda") if pinfo.get("pool_lambda") is not None else 1.0)
-    line = rmod.format_explicit_pin_notice(aid, canon, gstate, lam, turn=1, fleet_only=bool(ev.get("gate_pool")), is_resume=False)
-    if line:
-        print(line, file=sys.stderr)
-except Exception:
-    pass
-PY
+# Enforce shared-pool admission & facts-only Turn-1 pin notice when agent-delegate.sh is
+# invoked directly without an upstream reservation from bin/aw or agent-runtime.py.
+DELEGATE_OWNED_RESERVATION_ID=""
+DELEGATE_FAILOVER_RESERVATION_ID=""
+settle_delegate_reservations() {
+  local _rid
+  for _rid in "$DELEGATE_FAILOVER_RESERVATION_ID" "$DELEGATE_OWNED_RESERVATION_ID"; do
+    if [[ -n "$_rid" && -f "$SCRIPT_DIR/agent-runtime.py" ]]; then
+      "$PYTHON_BIN" "$SCRIPT_DIR/agent-runtime.py" settle-pin --reservation-id "$_rid" >/dev/null 2>&1 || true
+    fi
+  done
+  DELEGATE_FAILOVER_RESERVATION_ID=""
+  DELEGATE_OWNED_RESERVATION_ID=""
+}
+if [[ -z "${AGY_POOL_RESERVATION_ID:-}" && -z "${AGY_RUN_ID:-}" && -f "$SCRIPT_DIR/agent-runtime.py" ]]; then
+  _ADMIT_ARGS=(admit-pin --agent "$AGENT_ID" --owner-pid "$$" --timeout "$TMO")
+  [[ -n "${ROLE:-}" ]] && _ADMIT_ARGS+=(--role "$ROLE")
+  [[ $IS_RESUME -eq 1 ]] && _ADMIT_ARGS+=(--is-resume)
+  [[ "${QUIET:-0}" -eq 1 ]] && _ADMIT_ARGS+=(--quiet)
+  [[ "${JSON_OUTPUT:-0}" -eq 1 ]] && _ADMIT_ARGS+=(--json)
+  _ADMIT_JSON="$("$PYTHON_BIN" "$SCRIPT_DIR/agent-runtime.py" "${_ADMIT_ARGS[@]}")" || exit "$?"
+  DELEGATE_OWNED_RESERVATION_ID="$(printf '%s' "$_ADMIT_JSON" | "$PYTHON_BIN" -c 'import json,sys; print(json.load(sys.stdin).get("reservation_id",""))' 2>/dev/null || true)"
+  if [[ -n "$DELEGATE_OWNED_RESERVATION_ID" ]]; then
+    export AGY_POOL_RESERVATION_ID="$DELEGATE_OWNED_RESERVATION_ID"
+  fi
+  unset _ADMIT_ARGS _ADMIT_JSON
 fi
 
 # Lazily reap expired (>48h inactive, lock-verified) /tmp/agy-* artifacts on startup
@@ -1902,6 +1899,24 @@ print("FB_REASON=" + shlex.quote(str(d.get("reason") or "")))
     echo "agent-delegate: WARNING timeout policy re-resolve failed for failover adapter '$ADAPTER'; using a hard ${TMO}s timeout" >&2
     set_hard_timeout_vars
   fi
+  # Acquire atomic shared-pool admission for the failover pool BEFORE spawning it (P0-2),
+  # settling the failed primary pool reservation if owned by this process.
+  if [[ -n "$DELEGATE_OWNED_RESERVATION_ID" && -f "$SCRIPT_DIR/agent-runtime.py" ]]; then
+    "$PYTHON_BIN" "$SCRIPT_DIR/agent-runtime.py" settle-pin --reservation-id "$DELEGATE_OWNED_RESERVATION_ID" >/dev/null 2>&1 || true
+    DELEGATE_OWNED_RESERVATION_ID=""
+  fi
+  if [[ -f "$SCRIPT_DIR/agent-runtime.py" ]]; then
+    _FB_ADMIT_ARGS=(admit-pin --agent "$AGENT_ID" --owner-pid "$$" --timeout "$TMO" --quiet)
+    [[ -n "${ROLE:-}" ]] && _FB_ADMIT_ARGS+=(--role "$ROLE")
+    _FB_ADMIT_JSON="$("$PYTHON_BIN" "$SCRIPT_DIR/agent-runtime.py" "${_FB_ADMIT_ARGS[@]}")" || {
+      echo "agent-delegate: HANDOFF_REQUIRED — failover candidate $AGENT_ID ($POOL) rejected by pool admission." >&2
+      emit_run_id_banner "75" "1"
+      write_delegate_result "75" "1"
+      exit 75
+    }
+    DELEGATE_FAILOVER_RESERVATION_ID="$(printf '%s' "$_FB_ADMIT_JSON" | "$PYTHON_BIN" -c 'import json,sys; print(json.load(sys.stdin).get("reservation_id",""))' 2>/dev/null || true)"
+    unset _FB_ADMIT_ARGS _FB_ADMIT_JSON
+  fi
   FAILED_OVER=1
   BILLING_MODE=""; [[ "$ADAPTER" == "muse" && -n "${META_API_KEY:-}" ]] && BILLING_MODE="api_key"
   RELAX_NOTE=""; [[ "$FB_FOCUS_RELAXED" == "true" ]] && RELAX_NOTE=" (focus pool relaxed: all focused pools exhausted)"
@@ -1913,6 +1928,10 @@ print("FB_REASON=" + shlex.quote(str(d.get("reason") or "")))
   start_budget_run
   [[ -n "$STATE_DIR" ]] && meta_write "$META_FILE" "$DISPLAY_BACKEND" "$CANON_DIR" "$MODE" "" "" "$PRIOR_TURNS" "in_flight" "$AGENT_ID" "$MODEL" "$THINKING"
   run_adapter_once "$ADAPTER" "$DISPLAY_BACKEND" "$STREAM_PARSER" "$OUT_BUF" "$ERR_BUF" || RC=$?
+  if [[ -n "$DELEGATE_FAILOVER_RESERVATION_ID" && -f "$SCRIPT_DIR/agent-runtime.py" ]]; then
+    "$PYTHON_BIN" "$SCRIPT_DIR/agent-runtime.py" settle-pin --reservation-id "$DELEGATE_FAILOVER_RESERVATION_ID" >/dev/null 2>&1 || true
+    DELEGATE_FAILOVER_RESERVATION_ID=""
+  fi
   if [[ $RC -ne 0 ]] && is_quota_stderr "$ERR_BUF" "$RC"; then
     record_budget_ledger 75 1
     SUGGESTED_LINE=""

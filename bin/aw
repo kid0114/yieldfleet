@@ -456,4 +456,22 @@ if [[ $# -ge 2 && "$1" != -* && "$2" == -* ]]; then
   shift
 fi
 
-exec "$DELEGATE" "$SPEC" --no-fallback ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} "$@"
+# The launcher owns the lease across the delegate process. Do not exec away the
+# owner or settle before the worker exits, including when interrupted.
+ADMISSION="$("$PYTHON_BIN" "$FLEET_ROOT/scripts/agent-runtime.py" admit-pin \
+  --agent "$SPEC" --owner-pid "$$" --delegate-args "$@")" || exit "$?"
+RESERVATION_ID="$(printf '%s' "$ADMISSION" | "$PYTHON_BIN" -c 'import json,sys; print(json.load(sys.stdin)["reservation_id"])')" || exit 3
+export AGY_POOL_RESERVATION_ID="$RESERVATION_ID"
+settle_pin() {
+  "$PYTHON_BIN" "$FLEET_ROOT/scripts/agent-runtime.py" settle-pin \
+    --reservation-id "$RESERVATION_ID" >/dev/null
+}
+trap settle_pin EXIT
+"$DELEGATE" "$SPEC" --no-fallback ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} "$@" <&0 &
+WORKER_PID=$!
+trap 'kill -TERM "$WORKER_PID" 2>/dev/null; wait "$WORKER_PID"; exit 143' TERM
+trap 'kill -INT "$WORKER_PID" 2>/dev/null; wait "$WORKER_PID"; exit 130' INT
+"$PYTHON_BIN" "$FLEET_ROOT/scripts/agent-runtime.py" attach-pin \
+  --reservation-id "$RESERVATION_ID" --pid "$WORKER_PID"
+wait "$WORKER_PID"
+exit "$?"
