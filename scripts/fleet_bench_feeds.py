@@ -2,8 +2,9 @@
 """Opt-in external living-leaderboard feeds (Python 3.9+ stdlib only).
 
 Sources
-  tbench  Terminal-Bench leaderboard embedded in the www.tbench.ai page (primary).
-  epoch   Epoch AI benchmark_data.zip, strongest coding CSV available (fallback, CC BY 4.0).
+  tbench        Terminal-Bench leaderboard embedded in the www.tbench.ai page (primary).
+  aa            Artificial Analysis Coding Agent Index (artificialanalysis.ai/agents/coding).
+  swebench_live SWE-bench-Live reports JSONL (swe-bench-live.github.io).
 
 Nothing here runs on import and only `refresh_source()` touches the network. Parsed rows
 are cached as immutable snapshots:
@@ -23,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import csv
 import difflib
 import hashlib
 import http.client
@@ -43,7 +43,6 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-import zipfile
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -52,14 +51,13 @@ if SCRIPT_DIR not in sys.path:
 
 import fleet_compat  # noqa: E402
 
-SOURCES = ('tbench', 'epoch', 'aa', 'swebench_live')
+SOURCES = ('tbench', 'aa', 'swebench_live')
 ALLOWED_HOSTS = (
-    'www.tbench.ai', 'tbench.ai', 'epoch.ai', 'epochai.org',
+    'www.tbench.ai', 'tbench.ai',
     'artificialanalysis.ai', 'www.artificialanalysis.ai', 'swe-bench-live.github.io',
 )
 SOURCE_URLS = {
     'tbench': 'https://www.tbench.ai/',
-    'epoch': 'https://epoch.ai/data/benchmark_data.zip',
     'aa': 'https://artificialanalysis.ai/agents/coding',
     'swebench_live': 'https://swe-bench-live.github.io/reports-0605.jsonl',
 }
@@ -72,19 +70,15 @@ TOTAL_DEADLINE_S = 60.0
 MAX_REDIRECTS = 5
 MIN_ROWS = 10
 MAX_ROWS = 20000
-MAX_CSV_COLUMNS = 256
-MAX_CSV_RECORD = 256 * 1024  # Characters; bounds the cells one record can create.
 MAX_ROW_KEY = 200
 KEEP_SNAPSHOTS = 2
 STALE_STAGING_S = 3600
 
 MB = 1024 * 1024
-MAX_BYTES = {'tbench': 10 * MB, 'epoch': 25 * MB, 'aa': 10 * MB, 'swebench_live': 5 * MB}
-MAX_ZIP_ENTRIES = 2000
-MAX_ZIP_MEMBER = 16 * MB
-MAX_ZIP_TOTAL = 200 * MB
+MAX_BYTES = {'tbench': 10 * MB, 'aa': 10 * MB, 'swebench_live': 5 * MB}
 MAX_CACHE_JSON = 1 * MB
 MAX_CACHE_ROWS = 32 * MB
+MATCH_CACHE_NAME = 'new_model_matches.json'
 
 USER_AGENT = 'benchmark-feed-reader/1.0'
 _HEADER_ALLOW = ('user-agent', 'accept', 'accept-encoding', 'if-none-match', 'if-modified-since')
@@ -98,7 +92,7 @@ TIERS = ('L0', 'L1', 'L2', 'L3', 'L4')
 Z95 = 1.96
 SCORE_EPS = 1e-6
 
-_SNAPSHOT_RE = re.compile(r'(tbench|epoch|aa|swebench_live)@([0-9]{4}-[0-9]{2}-[0-9]{2}|undated)#([0-9a-f]{12})')
+_SNAPSHOT_RE = re.compile(r'(tbench|aa|swebench_live)@([0-9]{4}-[0-9]{2}-[0-9]{2}|undated)#([0-9a-f]{12})')
 _DATE_RE = re.compile(r'([0-9]{4})-([0-9]{2})-([0-9]{2})(?![0-9])')
 _NUMBER_RE = re.compile(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?')
 
@@ -186,7 +180,6 @@ _EFFORT_ALIASES = {
     'med': 'medium', 'min': 'minimal', '': 'unknown', 'default': 'unknown', 'n-a': 'unknown',
 }
 _LABEL_EFFORT_RE = re.compile(r'\s*\((?:' + '|'.join(_EFFORT_WORDS) + r')\)\s*$')
-_VERSION_SUFFIX_RE = re.compile(r'(.+)_(unknown|[0-9]+k?|' + '|'.join(_EFFORT_WORDS) + r')')
 _FULL_DATE_RE = re.compile(r'(?<![0-9])(20[0-9][0-9])[-_.]([0-9][0-9])[-_.]([0-9][0-9])(?![0-9])')
 # "claude-opus-5-5" -> "claude-opus-5.5"; needs two standalone 1-2 digit parts.
 _DASH_VERSION_RE = re.compile(r'(?<![^-])([0-9]{1,2})-([0-9]{1,2})(?![^-])')
@@ -417,185 +410,6 @@ def _parse_tbench(body: bytes) -> Dict[str, Any]:
     }
 
 
-# ---------------------------------------------------------------------------
-# Epoch AI parser
-# ---------------------------------------------------------------------------
-
-# Strongest coding/agentic evidence first. A CSV is used only when its score column exists
-# and it has enough rows; the chosen CSV and metric are part of the edition string.
-_EPOCH_CSVS = (
-    ('frontiercode_external.csv', 'FrontierCode', 'Main score'),
-    ('frontierswe_external.csv', 'FrontierSWE', 'Score'),
-    ('deepswe_external.csv', 'DeepSWE', 'Pass@1'),
-    ('cursorbench_external.csv', 'CursorBench', 'Score'),
-    ('terminalbench_external.csv', 'Terminal-Bench (Epoch mirror)', 'Accuracy mean'),
-    ('swe_bench_verified.csv', 'SWE-bench Verified', 'mean_score'),
-    ('aider_polyglot_external.csv', 'Aider polyglot', 'Percent correct'),
-)
-_CATALOG_SCORE_COLUMNS = ('mean_score', 'Main score', 'Score', 'Pass@1', 'Accuracy mean', 'Accuracy',
-                          'Percent correct', 'Overall score')
-_CODING_NAME_RE = re.compile(r'swe|cod(?:e|ing)|aider|terminal|programming')
-_EFFORT_COLUMNS = ('Reasoning effort', 'Reasoning level')
-_DATE_COLUMNS = ('Run date', 'Date of evaluation', 'Started at', 'Release date')
-_MODEL_COLUMNS = ('Model version', 'Name')
-_HARNESS_COLUMNS = ('Harness', 'Agent')
-_CI_COLUMNS = ('95% CI half-width',)
-_STDERR_COLUMNS = ('stderr', 'Accuracy SE')
-_COST_COLUMNS = ('Mean cost (USD)', 'Average cost (USD)', 'Cost per task')
-_AGGREGATION_COLUMNS = ('Aggregation',)
-# Only these cells are kept from a CSV.
-_WANTED_COLUMNS = frozenset(
-    _CATALOG_SCORE_COLUMNS + tuple(column for _name, _title, column in _EPOCH_CSVS) + _EFFORT_COLUMNS
-    + _DATE_COLUMNS + _MODEL_COLUMNS + _HARNESS_COLUMNS + _CI_COLUMNS + _STDERR_COLUMNS + _COST_COLUMNS
-    + _AGGREGATION_COLUMNS)
-
-
-def _first(record: Mapping[str, Any], columns: Sequence[str]) -> str:
-    for column in columns:
-        value = record.get(column)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return ''
-
-
-def _checked_members(archive: zipfile.ZipFile) -> Dict[str, zipfile.ZipInfo]:
-    """Reject the whole archive on any unsafe entry; nothing is ever extracted to disk."""
-    infos = archive.infolist()
-    if len(infos) > MAX_ZIP_ENTRIES:
-        raise FeedError('zip has too many entries')
-    if sum(i.file_size for i in infos) > MAX_ZIP_TOTAL:
-        raise FeedError('zip expands beyond the total size limit')
-    members = {}
-    for info in infos:
-        for name in (info.filename, getattr(info, 'orig_filename', info.filename)):
-            if (not name or name.startswith('/') or '\\' in name or ':' in name or '\0' in name
-                    or '..' in name.split('/')):
-                raise FeedError('zip contains an unsafe member path')
-        if stat.S_ISLNK(info.external_attr >> 16) or info.flag_bits & 0x1:
-            raise FeedError('zip contains a symlink or encrypted member')
-        if info.file_size > MAX_ZIP_MEMBER:
-            raise FeedError('zip member exceeds the size limit')
-        if info.filename in members:
-            raise FeedError('zip contains duplicate members')
-        members[info.filename] = info
-    return members
-
-
-def _csv_records(text: str) -> Iterator[List[str]]:
-    """Non-empty CSV records with bounded width; one record is size-checked before it is split."""
-    used = 0
-
-    def lines() -> Iterator[str]:
-        nonlocal used
-        for line in io.StringIO(text, newline=''):
-            used += len(line)
-            if used > MAX_CSV_RECORD:
-                raise FeedError('CSV record is too large')
-            yield line
-
-    for cells in csv.reader(lines()):
-        used = 0
-        if len(cells) > MAX_CSV_COLUMNS:
-            raise FeedError('CSV has too many columns')
-        if cells:
-            yield cells
-
-
-def _read_csv(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> Tuple[List[str], List[Dict[str, str]]]:
-    """Header plus records reduced to the non-blank cells of `_WANTED_COLUMNS`."""
-    with archive.open(info) as stream:
-        data = stream.read(MAX_ZIP_MEMBER + 1)  # Declared sizes are untrusted.
-    if len(data) > MAX_ZIP_MEMBER:
-        raise FeedError('zip member exceeds the size limit')
-    reader = _csv_records(data.decode('utf-8-sig'))
-    header = next(reader, [])
-    wanted = [(i, name) for i, name in enumerate(header) if name in _WANTED_COLUMNS]
-    records: List[Dict[str, str]] = []
-    for cells in reader:
-        if len(records) >= MAX_ROWS:
-            raise FeedError('CSV has too many rows')
-        records.append({name: cells[i] for i, name in wanted if i < len(cells) and cells[i].strip()})
-    return header, records
-
-
-def _epoch_rows(header: Sequence[str], records: Sequence[Mapping[str, Any]],
-                score_column: str) -> Tuple[List[Dict[str, Any]], str]:
-    usable = [r for r in records if _first(r, (score_column,)) and _first(r, _MODEL_COLUMNS)]
-    raw_scores = [_num(r[score_column]) for r in usable]
-    if any(s is None for s in raw_scores):
-        raise FeedError('Epoch CSV has a non-numeric score')
-    # Epoch mixes 0..1 and 0..100 columns; the whole column decides the unit.
-    scale = 100.0 if max((s for s in raw_scores if s is not None), default=0.0) <= 1.0 else 1.0
-    effort_columns = [c for c in _EFFORT_COLUMNS if c in header]
-
-    def scaled(record: Mapping[str, Any], columns: Sequence[str]) -> Optional[float]:
-        value = _num(_first(record, columns))
-        return None if value is None else value * scale
-
-    rows = []
-    for record, score in zip(usable, raw_scores):
-        version = _first(record, ('Model version',))
-        suffix = _VERSION_SUFFIX_RE.fullmatch(version)
-        model = suffix.group(1) if suffix else (version or _first(record, ('Name',)))
-        # The suffix describes the model configuration Epoch filed the row under and can
-        # contradict the run ("..._max" run at medium), so an existing effort column always
-        # wins, even when its cell is blank.
-        effort = _first(record, effort_columns) if effort_columns else (suffix.group(2) if suffix else '')
-        rows.append(_make_row(
-            label=_first(record, ('Name',)) or model, model=model, effort=_normalize_effort(effort),
-            harness=_first(record, _HARNESS_COLUMNS), score=float(score or 0.0) * scale,
-            ci95=scaled(record, _CI_COLUMNS),
-            stderr=scaled(record, _STDERR_COLUMNS),
-            cost_usd=_num(_first(record, _COST_COLUMNS)),
-            date=_date(_first(record, _DATE_COLUMNS)), verified=None))
-    aggregations = sorted({_first(r, _AGGREGATION_COLUMNS) for r in usable} - {''})
-    return rows, aggregations[0] if len(aggregations) == 1 else ''
-
-
-def _parse_epoch(body: bytes) -> Dict[str, Any]:
-    try:
-        with zipfile.ZipFile(io.BytesIO(body)) as archive:
-            members = _checked_members(archive)
-            known = {name for name, _title, _column in _EPOCH_CSVS}
-            catalog = sorted((n for n in members if n.endswith('.csv') and '/' not in n and n not in known
-                              and not n.endswith('_metadata.csv')),
-                             key=lambda n: (not _CODING_NAME_RE.search(n), n))
-            plan: List[Tuple[str, str, Tuple[str, ...]]] = [(n, t, (c,)) for n, t, c in _EPOCH_CSVS]
-            plan += [(n, 'Epoch catalog fallback: ' + n[:-4], _CATALOG_SCORE_COLUMNS) for n in catalog]
-            for name, title, columns in plan:
-                if name not in members:
-                    continue
-                header, records = _read_csv(archive, members[name])
-                column = next((c for c in columns if c in header), None)
-                if column is None or not set(_MODEL_COLUMNS) & set(header):
-                    continue
-                try:
-                    rows, aggregation = _epoch_rows(header, records, column)
-                except FeedError:
-                    if name in known:
-                        raise
-                    continue  # Unvetted catalog CSVs may use other units (Elo, minutes).
-                if len(rows) < MIN_ROWS:
-                    continue
-                metric = column + (', ' + aggregation if aggregation else '')
-                return {
-                    'benchmark': _clean_text(title), 'metric': _clean_text(metric),
-                    'edition': _clean_text('{} ({})'.format(title, metric)),
-                    'cost_basis': 'mean_per_task_usd', 'source_member': _clean_text(name),
-                    'source_updated_at': '{:04d}-{:02d}-{:02d}'.format(*members[name].date_time[:3]),
-                    'attribution': 'Epoch AI, Capabilities & benchmarking (epoch.ai/benchmarks), CC BY 4.0',
-                    'rows': rows,
-                }
-    except (zipfile.BadZipFile, zipfile.LargeZipFile, NotImplementedError, EOFError, RuntimeError,
-            UnicodeDecodeError, csv.Error, ValueError):
-        raise FeedError('Epoch archive is corrupt or unreadable') from None
-    except Exception as exc:
-        if type(exc).__name__ in ('error', 'LZMAError', 'ZstdError'):  # Decompressor failures.
-            raise FeedError('Epoch archive is corrupt or unreadable') from None
-        raise
-    raise FeedError('Epoch archive has no usable benchmark CSV with at least {} rows'.format(MIN_ROWS))
-
-
 def _split_trailing_paren(text: str) -> Tuple[str, str]:
     """Linear-time split of trailing '(effort)' without regex backtracking."""
     s = text[:300].strip()
@@ -760,7 +574,6 @@ def _parse_swebench_live(body: bytes) -> Dict[str, Any]:
 
 _PARSERS = {
     'tbench': _parse_tbench,
-    'epoch': _parse_epoch,
     'aa': _parse_aa,
     'swebench_live': _parse_swebench_live,
 }
@@ -892,9 +705,7 @@ def _default_fetcher(url: str, headers: Dict[str, str]) -> Tuple[int, bytes, Dic
     """GET with manual redirects: every hop is allowlisted and all hops share one deadline."""
     parsed_url = urllib.parse.urlsplit(url)
     host_l, path_l = (parsed_url.hostname or '').lower(), parsed_url.path.lower()
-    if path_l.endswith('.zip'):
-        cap = MAX_BYTES['epoch']
-    elif path_l.endswith('.jsonl'):
+    if path_l.endswith('.jsonl'):
         cap = MAX_BYTES['swebench_live']
     elif 'artificialanalysis.ai' in host_l:
         cap = MAX_BYTES['aa']
@@ -1177,7 +988,7 @@ def refresh_source(source: str, *, force: bool = False, budget_dir: Optional[str
             result.update(_describe(before), ok=True, cached=True, error=None)
             return result
 
-        accept = {'epoch': 'application/zip', 'swebench_live': 'text/plain'}.get(source, 'text/html')
+        accept = 'text/plain' if source == 'swebench_live' else 'text/html'
         headers = {'User-Agent': USER_AGENT, 'Accept-Encoding': 'identity', 'Accept': accept}
         if before and pointer.get('parser_version') == PARSER_VERSION:
             for header, key in (('If-None-Match', 'etag'), ('If-Modified-Since', 'last_modified')):
@@ -1505,6 +1316,181 @@ def compute_relative_position(target_row: Dict[str, Any], snapshot: Dict[str, An
     return result
 
 
+_MATCH_CANDIDATE_KEYS = ('row_key', 'model_label', 'effort', 'harness', 'score', 'ci95', 'date')
+_POSITION_SUMMARY_KEYS = ('board_rank', 'board_n', 'percentile', 'status', 'matched_anchors_k',
+                          'tau_b', 'cohort_note')
+
+
+def _compact_candidate(row: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    return None if row is None else {k: row.get(k) for k in _MATCH_CANDIDATE_KEYS}
+
+
+def load_new_model_matches(*, budget_dir: Optional[str] = None) -> Dict[str, Any]:
+    """Cached unrated-agent leaderboard matches; cache-only, symlink-safe, never writes."""
+    try:
+        root = cache_root(budget_dir)
+        path = os.path.join(root, MATCH_CACHE_NAME)
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CACHE_JSON:
+            return {}
+        data = _read_cache_json(budget_dir, (MATCH_CACHE_NAME,))
+    except (OSError, ValueError, FeedError, RecursionError):
+        return {}
+    return {source: entry for source, entry in data.items()
+            if source in SOURCES and isinstance(entry, dict)}
+
+
+def match_unrated_agents(local_agents: Mapping[str, Any], rated_counts: Optional[Mapping[str, Any]],
+                         *, sources: Optional[Sequence[str]] = None,
+                         budget_dir: Optional[str] = None,
+                         bench_status: Optional[Dict[str, Any]] = None,
+                         baselines: Optional[Dict[str, Dict[str, Any]]] = None,
+                         now: Optional[float] = None, persist: bool = True) -> Dict[str, Any]:
+    """Match only locally unrated agents to cached leaderboards (advisory, zero routing weight).
+
+    Single exact/alias matches (and multi-effort ones uniquely resolved by default_thinking)
+    are selected automatically with their relative position. Fuzzy-only or ambiguous matches
+    stay `needs_confirm` and are never auto-bound. Rated agents are never matched.
+    """
+    target_sources = tuple(dict.fromkeys(s for s in (sources or SOURCES) if s in SOURCES))
+    agents = {aid: entry for aid, entry in (local_agents.items() if isinstance(local_agents, Mapping) else ())
+              if isinstance(aid, str) and isinstance(entry, Mapping)}
+    rated_map = rated_counts if isinstance(rated_counts, Mapping) else {}
+    unrated_ids: List[str] = []
+    skipped_rated_count = 0
+    for aid in sorted(agents):
+        try:
+            n_rated = int(rated_map.get(aid, 0) or 0)
+        except (TypeError, ValueError):
+            n_rated = 0
+        if n_rated > 0:
+            skipped_rated_count += 1
+        else:
+            unrated_ids.append(aid)
+
+    moment = float(time.time() if now is None else now)
+    produced: Dict[str, Any] = {}
+    for source in target_sources:
+        snapshot = load_current_snapshot(source, budget_dir=budget_dir)
+        if snapshot is None:
+            continue
+        rows = snapshot['rows']
+        matches: Dict[str, Any] = {}
+        matched_count = needs_confirm_count = no_match_count = 0
+        for aid in unrated_ids:
+            agent = agents[aid]
+            candidates = match_candidates(agent.get('model') or '', rows, limit=max(8, len(rows)))
+            certain = [c for c in candidates if c['match_kind'] in ('exact', 'alias')]
+            fuzzy = [c for c in candidates if c['match_kind'] not in ('exact', 'alias')]
+            selected: Optional[Dict[str, Any]] = None
+            if len(certain) == 1:
+                selected, status = certain[0], 'matched'
+            elif len(certain) > 1:
+                eff = _normalize_effort(agent.get('default_thinking'))
+                eff_hits = [c for c in certain if eff != 'unknown' and c['effort'] == eff]
+                if len(eff_hits) == 1:
+                    selected, status = eff_hits[0], 'effort_matched'
+                else:
+                    status = 'needs_confirm'
+            elif candidates:
+                status = 'needs_confirm'
+            else:
+                status = 'no_match'
+
+            compact_pos = None
+            if selected is not None:
+                pos = compute_relative_position(
+                    selected, snapshot, dict(agents), bench_status=bench_status,
+                    baselines=baselines, target_agent_id=aid)
+                compact_pos = {k: pos.get(k) for k in _POSITION_SUMMARY_KEYS}
+                for side in ('below', 'above', 'tied'):
+                    compact_pos[side] = list(pos.get(side) or ())[:2]
+
+            if status in ('matched', 'effort_matched'):
+                matched_count += 1
+            elif status == 'needs_confirm':
+                needs_confirm_count += 1
+            else:
+                no_match_count += 1
+            top = selected if selected is not None else (candidates[0] if candidates else None)
+            matches[aid] = {
+                'model': str(agent.get('model') or ''),
+                'default_thinking': str(agent.get('default_thinking') or ''),
+                'status': status,
+                'candidate_count': len(certain) + len(fuzzy[:8]),
+                'selected_row_key': selected['row_key'] if selected else None,
+                'match_kind': selected['match_kind'] if selected else (candidates[0]['match_kind'] if candidates else ''),
+                'top_candidate': _compact_candidate(top),
+                'position': compact_pos,
+                'candidates': [_compact_candidate(c) for c in candidates[:4]] if status == 'needs_confirm' else [],
+            }
+
+        manifest = snapshot['manifest']
+        produced[source] = {
+            'source': source, 'snapshot_id': manifest['snapshot_id'],
+            'edition': manifest.get('edition'), 'as_of': manifest.get('as_of'),
+            'matched_at': moment, 'checked_unrated_count': len(unrated_ids),
+            'skipped_rated_count': skipped_rated_count, 'matched_count': matched_count,
+            'needs_confirm_count': needs_confirm_count, 'no_match_count': no_match_count,
+            'matches': matches,
+        }
+
+    if persist and produced:
+        root = cache_root(budget_dir)
+        _real_dir(root)
+        target = os.path.join(root, MATCH_CACHE_NAME)
+        staging = os.path.join(root, '.staging-matches-{}-{}.json'.format(os.getpid(), threading.get_ident()))
+        lock_fd = fleet_compat.open_regular_nofollow(
+            os.path.join(root, '.new-model-matches.lock'), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fleet_compat.fcntl.flock(lock_fd, fleet_compat.LOCK_EX)
+            try:
+                merged = dict(load_new_model_matches(budget_dir=budget_dir))
+                for src, rec in produced.items():
+                    cur = load_current_snapshot(src, budget_dir=budget_dir)
+                    if cur is None or cur['manifest']['snapshot_id'] != rec['snapshot_id']:
+                        continue
+                    existing = merged.get(src)
+                    if isinstance(existing, dict) and existing.get('snapshot_id') == rec['snapshot_id']:
+                        try:
+                            prev_at = float(existing.get('matched_at') or 0)
+                        except (TypeError, ValueError):
+                            prev_at = 0.0
+                        if rec['matched_at'] < prev_at:
+                            continue
+                    merged[src] = rec
+
+                payload = _dump(merged) + '\n'
+                if len(payload.encode('utf-8')) > MAX_CACHE_JSON:
+                    compacted = {
+                        src: dict(rec, matches={
+                            aid: dict(entry, position=None, candidates=[])
+                            for aid, entry in (rec.get('matches') or {}).items()
+                            if isinstance(entry, dict)
+                        }) if isinstance(rec, dict) else rec
+                        for src, rec in merged.items()
+                    }
+                    compact_payload = _dump(compacted) + '\n'
+                    if len(compact_payload.encode('utf-8')) > MAX_CACHE_JSON:
+                        return produced  # Keep the last good cache file rather than writing an oversized one.
+                    payload = compact_payload
+                if os.path.lexists(staging):
+                    os.unlink(staging)
+                _write_file(staging, payload)
+                fleet_compat.atomic_replace(staging, target)
+                return merged
+            finally:
+                fleet_compat.fcntl.flock(lock_fd, fleet_compat.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+            try:
+                if os.path.lexists(staging):
+                    os.unlink(staging)
+            except OSError:
+                pass
+    return produced
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -1581,25 +1567,6 @@ def _fx_tbench(version: str = '4.1', rows: int = 12, bump: float = 0.0, *, drop:
     return ('<html><script>(self.__next_f=self.__next_f||[]).push([0])</script>' + pushes + '</html>').encode()
 
 
-def _fx_csv(rows: int = 12, *, reverse: bool = False, effort_column: bool = True) -> str:
-    lines = []
-    for i in range(rows):
-        cells = ['model-{}.5_max'.format(i), str(round(0.6 - i * 0.02, 4)), 'codex', '2026-09-22', 'Model %d' % i]
-        lines.append(','.join(cells + (['medium'] if effort_column else [])))
-    header = 'Model version,Main score,Harness,Release date,Name' + (',Reasoning effort' if effort_column else '')
-    return '\n'.join([header] + (lines[::-1] if reverse else lines)) + '\n'
-
-
-def _fx_zip(members: Mapping[str, Any], *, year: int = 2026) -> bytes:
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as archive:
-        for name, data in members.items():
-            info = zipfile.ZipInfo(name, date_time=(year, 1, 2, 3, 4, 6))
-            info.compress_type = zipfile.ZIP_DEFLATED
-            archive.writestr(info, data)
-    return buf.getvalue()
-
-
 def _fx_row(model: str, score: float, ci: Optional[float] = 1.0, effort: str = 'max',
             stderr: Optional[float] = None, harness: str = 'h') -> Dict[str, Any]:
     return _make_row(label=model, model=model, effort=effort, harness=harness, score=score, ci95=ci,
@@ -1649,6 +1616,8 @@ def _self_test() -> int:
                 _test_cache(check, raises, serve, td)
                 _test_matching(check)
                 _test_position(check)
+                _test_new_model_matches(check, td)
+                _test_match_hardening(check, td)
                 _test_network(check, raises)
     finally:
         _AUDIT['live'] = None
@@ -1686,47 +1655,6 @@ def _test_parsers(check: Any, raises: Any) -> None:
     check('tbench: out-of-range score is rejected', lambda: raises(
         lambda: _parse_tbench(_fx_tbench(bump=40)), '0..100'))
 
-    good = {'README.md': 'x', 'frontiercode_external.csv': _fx_csv(), 'gpqa_diamond.csv': _fx_csv()}
-    epoch = _parse_epoch(_fx_zip(good))
-    check('epoch: FrontierCode is chosen and tagged with its metric', lambda: (
-        epoch['edition'] == 'FrontierCode (Main score)' and len(epoch['rows']) == 12
-        and epoch['rows'][0]['score'] == 60.0 and epoch['rows'][0]['canonical_model'] == 'model-0.5'))
-    check('epoch: explicit effort column beats the version suffix', lambda: (
-        {r['effort'] for r in epoch['rows']} == {'medium'}))
-    check('epoch: blank effort cell stays unknown despite a suffix', lambda: {
-        r['effort'] for r in _parse_epoch(_fx_zip(
-            {'frontiercode_external.csv': _fx_csv().replace(',medium', ',')}))['rows']} == {'unknown'})
-    check('epoch: suffix effort is used only without an effort column', lambda: {
-        r['effort'] for r in _parse_epoch(_fx_zip(
-            {'frontiercode_external.csv': _fx_csv(effort_column=False)}))['rows']} == {'max'})
-    check('epoch: next coding CSV is used when the first is absent', lambda: _parse_epoch(_fx_zip(
-        {'cursorbench_external.csv': _fx_csv().replace('Main score', 'Score')}))['benchmark'] == 'CursorBench')
-    check('epoch: unknown catalog CSV fallback is clearly tagged', lambda: _parse_epoch(_fx_zip(
-        {'gpqa_diamond.csv': _fx_csv()}))['edition'] == 'Epoch catalog fallback: gpqa_diamond (Main score)')
-    check('epoch: non-numeric score in a known CSV fails closed', lambda: raises(lambda: _parse_epoch(_fx_zip(
-        {'frontiercode_external.csv': _fx_csv().replace('0.58', 'n/a')})), 'non-numeric'))
-    for bad in ('../evil.csv', '/abs.csv', 'a/../../b.csv', 'C:evil.csv', 'a\\b.csv'):
-        check('epoch: unsafe member path {!r} rejects the archive'.format(bad), lambda bad=bad: raises(
-            lambda: _parse_epoch(_fx_zip(dict(good, **{bad: 'x'}))), 'unsafe'))
-    check('epoch: oversized member rejects the archive', lambda: raises(lambda: _parse_epoch(_fx_zip(
-        dict(good, **{'big.json': b'0' * (MAX_ZIP_MEMBER + 1)}))), 'size limit'))
-
-    csv_name = 'frontiercode_external.csv'
-    wide = ','.join('c%d' % i for i in range(MAX_CSV_COLUMNS))
-    check('epoch: CSV header wider than the column cap is rejected', lambda: raises(lambda: _parse_epoch(_fx_zip(
-        {csv_name: 'Model version,' + wide + '\n'})), 'too many columns'))
-    check('epoch: oversized CSV record is rejected before it is split', lambda: raises(lambda: _parse_epoch(_fx_zip(
-        {csv_name: _fx_csv() + ',' * (MAX_CSV_RECORD + 1)})), 'record is too large'))
-    check('epoch: record cap also covers quoted newlines', lambda: raises(lambda: _parse_epoch(_fx_zip(
-        {csv_name: _fx_csv() + ',,,"\n",' * (MAX_CSV_RECORD // 6)})), 'record is too large'))
-
-    def kept_columns() -> bool:
-        noisy = ''.join(line + ',' + 'x' * 50 + '\n' for line in _fx_csv().splitlines())
-        with zipfile.ZipFile(io.BytesIO(_fx_zip({csv_name: noisy}))) as archive:
-            header, records = _read_csv(archive, archive.getinfo(csv_name))
-        return len(header) == 7 and len(records) == 12 and all(set(r) <= _WANTED_COLUMNS for r in records)
-    check('epoch: only wanted CSV columns are kept in memory', kept_columns)
-
     arabic = '\u0662\u0660\u0662\u0666-\u0660\u0669-\u0660\u0661'
     check('dates and snapshot ids accept ASCII digits only', lambda: (
         _date('2026-09-01T00:00') == '2026-09-01' and _date(arabic) == '' and _num('\u0667') is None
@@ -1751,17 +1679,6 @@ def _test_parsers(check: Any, raises: Any) -> None:
                           ('row_key', ('k' * 201, ''))):
         check('cached rows: corrupt {} fails closed without raising'.format(field), lambda field=field, values=values: (
             not any(_valid_row(dict(row, **{field: value})) for value in values)))
-
-    def symlinked() -> bytes:
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, 'w') as archive:
-            info = zipfile.ZipInfo('link.csv')
-            info.create_system, info.external_attr = 3, (stat.S_IFLNK | 0o777) << 16
-            archive.writestr(info, 'target')
-        return buf.getvalue()
-    check('epoch: symlink member rejects the archive', lambda: raises(lambda: _parse_epoch(symlinked()), 'symlink'))
-    check('epoch: corrupt archive is reported cleanly', lambda: raises(
-        lambda: _parse_epoch(b'not a zip'), 'corrupt'))
 
     aa_rows = [
         {'id': 'aa-{}'.format(i), 'agentName': 'Antigravity CLI',
@@ -1929,28 +1846,30 @@ def _test_cache(check: Any, raises: Any, serve: Any, td: str) -> None:
     check('snapshot ids: traversal, drive and foreign-source forms are refused', lambda: not any(
         _valid_snapshot_id(bad, 'tbench') for bad in (
             '../x', 'tbench@2026-01-01#..', 'C:x', 'tbench@2026-01-01#0123456789ab/..', None, '',
-            'tbench@2026-01-01#0123456789ab\n', 'epoch@2026-01-01#0123456789ab')))
+            'tbench@2026-01-01#0123456789ab\n', 'aa@2026-01-01#0123456789ab')))
     with open(pointer_path, 'w', encoding='utf-8') as stream:
         stream.write(_dump({'schema_version': SCHEMA_VERSION, 'fetched_at': 1.0, 'snapshot_id': '../../x'}))
     check('load: pointer to an unsafe id fails closed', lambda: load_current_snapshot('tbench') is None)
 
-    member = 'frontiercode_external.csv'
-    zip_a = _fx_zip({member: _fx_csv()}, year=2025)
-    zip_b = _fx_zip({'README.md': 'rebuilt', member: _fx_csv(reverse=True)}, year=2026)
-    first = refresh_source('epoch', fetcher=serve(zip_a), now=1000.0)
-    second = refresh_source('epoch', force=True, fetcher=serve(zip_b), now=2000.0)
-    check('epoch: rebuilt zip with identical rows keeps the snapshot id', lambda: (
-        zip_a != zip_b and first['ok'] and second['ok'] and not second['changed']
+    sbl_lines = [
+        json.dumps({'name': 'AgentX + Model-{} (high)'.format(i), 'set': 'lite',
+                    'total': 100, 'resolved': 40 + i, 'date': '2026-12-21'})
+        for i in range(12)
+    ]
+    jsonl_a = ('\n'.join(sbl_lines) + '\n').encode('utf-8')
+    jsonl_b = ('\n'.join(reversed(sbl_lines)) + '\n').encode('utf-8')
+    sbl_dir = os.path.join(td, 'sbl')
+    first = refresh_source('swebench_live', budget_dir=sbl_dir, fetcher=serve(jsonl_a), now=1000.0)
+    second = refresh_source('swebench_live', force=True, budget_dir=sbl_dir, fetcher=serve(jsonl_b), now=2000.0)
+    check('swebench_live: reversed JSONL with identical rows keeps the snapshot id', lambda: (
+        first['ok'] and second['ok'] and not second['changed']
         and first['snapshot_id'] == second['snapshot_id'] and second['fetched_at'] == 2000.0))
-    slip = refresh_source('epoch', force=True, fetcher=serve(_fx_zip({member: _fx_csv(), '../x': 'x'})))
-    check('epoch: zip-slip refresh keeps the snapshot and writes nothing outside', lambda: (
-        not slip['ok'] and slip['stale_fallback'] and slip['snapshot_id'] == first['snapshot_id']
-        and not os.path.exists(os.path.join(cache_root(), 'x'))))
 
-    both = refresh_source('all', force=True, budget_dir=os.path.join(td, 'other'), fetcher=lambda url, _h: (
-        (200, zip_a, {}) if url.endswith('.zip') else (500, b'', {})))
+    all_res = refresh_source('all', force=True, budget_dir=os.path.join(td, 'other'), fetcher=lambda url, _h: (
+        (200, jsonl_a, {}) if url.endswith('.jsonl') else (500, b'', {})))
     check('refresh all: sources succeed and fail independently', lambda: (
-        not both['ok'] and both['sources']['epoch']['ok'] and not both['sources']['tbench']['ok']))
+        not all_res['ok'] and all_res['sources']['swebench_live']['ok']
+        and not all_res['sources']['tbench']['ok']))
     check('refresh: unknown source is a structured error', lambda: (
         refresh_source('../x', fetcher=_mock_raise(AssertionError()))['error'] == 'unknown source'))
 
@@ -1969,6 +1888,205 @@ def _mock_patch(name: str, **kwargs: Any) -> Any:
 def _mock_attr(target: Any, name: str, value: Any) -> Any:
     from unittest import mock
     return mock.patch.object(target, name, value)
+
+
+def _test_new_model_matches(check: Any, td: str) -> None:
+    module = sys.modules[__name__]
+    bdir = os.path.join(td, 'nm-budget')
+    check('new model matches: load returns {} without creating cache dirs/files', lambda: (
+        load_new_model_matches(budget_dir=bdir) == {} and not os.path.exists(bdir)))
+
+    rows_t = _finalize_rows([
+        _fx_row('gpt-6.1-sol', 80.0, effort='high'),
+        _fx_row('claude-opus-5.5', 75.0, effort='high'),
+        _fx_row('multi-model', 70.0, effort='high'),
+        _fx_row('multi-model', 65.0, effort='low'),
+    ])
+    snap_t = {'manifest': {'edition': '4.1', 'snapshot_id': 'tbench@2026-09-01#aaaaaaaaaaaa',
+                           'as_of': '2026-09-01'}, 'rows': rows_t, 'prev_manifest': None}
+    rows_aa = _finalize_rows([_fx_row('kimi-k3', 60.0, effort='max'), _fx_row('gpt-6.1-sol', 70.0, effort='max')])
+    snap_aa = {'manifest': {'edition': 'coding-1', 'snapshot_id': 'aa@2026-09-01#bbbbbbbbbbbb',
+                            'as_of': '2026-09-01'}, 'rows': rows_aa, 'prev_manifest': None}
+    snaps = {'tbench': snap_t, 'aa': snap_aa}
+    local_agents = {
+        'rated-agent': {'model': 'gpt-6.1-sol', 'default_thinking': 'high'},
+        'anchor-agent': {'model': 'claude-opus-5.5', 'default_thinking': 'high'},
+        'new-exact': {'model': 'gpt-6.1-sol', 'default_thinking': 'high'},
+        'new-effort': {'model': 'multi-model', 'default_thinking': 'low'},
+        'new-fuzzy': {'model': 'gpt-6.1-luna', 'default_thinking': 'high'},
+        'new-none': {'model': 'qqq-nope-unrelated', 'default_thinking': 'high'},
+        'bad-entry': 'not-a-mapping',
+    }
+    rated = {'rated-agent': 3, 'anchor-agent': 5}
+
+    def fake_load(source: str, *, budget_dir: Optional[str] = None) -> Any:
+        return snaps.get(source)
+
+    def run_call(sources: Sequence[str]) -> Dict[str, Any]:
+        with _mock_attr(module, 'load_current_snapshot', fake_load):
+            return match_unrated_agents(local_agents, rated, sources=sources, budget_dir=bdir, now=1234.0)
+
+    first: Dict[str, Any] = {}
+
+    def run_first() -> bool:
+        nonlocal first
+        first = run_call(('tbench',))
+        rec = first['tbench']
+        m = rec['matches']
+        pos = m['new-exact']['position'] or {}
+        return (rec['checked_unrated_count'] == 4 and rec['skipped_rated_count'] == 2
+                and 'rated-agent' not in m and 'anchor-agent' not in m and 'bad-entry' not in m
+                and m['new-exact']['status'] == 'matched' and m['new-exact']['match_kind'] == 'exact'
+                and pos.get('board_rank') == 1 and pos.get('matched_anchors_k', 0) >= 1
+                and set(pos) == {'board_rank', 'board_n', 'percentile', 'status', 'matched_anchors_k',
+                                 'tau_b', 'below', 'above', 'tied', 'cohort_note'})
+    check('new model matches: rated skipped, exact matched with position', run_first)
+
+    def check_effort() -> bool:
+        m = first['tbench']['matches']
+        me = m['new-effort']
+        row = next(r for r in rows_t if r['row_key'] == me['selected_row_key'])
+        return (me['status'] == 'effort_matched' and row['effort'] == 'low'
+                and me['position'] is not None and first['tbench']['matched_count'] == 2)
+    check('new model matches: multi-effort disambiguated by default_thinking', check_effort)
+
+    def check_fuzzy() -> bool:
+        m = first['tbench']['matches']
+        mf, mn = m['new-fuzzy'], m['new-none']
+        return (mf['status'] == 'needs_confirm' and mf['selected_row_key'] is None and mf['position'] is None
+                and 1 <= len(mf['candidates']) <= 4 and mf['top_candidate'] is not None
+                and mn['status'] == 'no_match' and mn['selected_row_key'] is None and mn['candidates'] == []
+                and first['tbench']['needs_confirm_count'] == 1 and first['tbench']['no_match_count'] == 1)
+    check('new model matches: fuzzy-only needs_confirm without auto-binding', check_fuzzy)
+
+    def check_persist_merge() -> bool:
+        second = run_call(('aa',))
+        loaded = load_new_model_matches(budget_dir=bdir)
+        loaded['tbench']['matches']['new-exact']['model'] = 'mutated'
+        again = load_new_model_matches(budget_dir=bdir)
+        target = os.path.join(cache_root(bdir), MATCH_CACHE_NAME)
+        ok = (set(second) == {'tbench', 'aa'} and set(loaded) == {'tbench', 'aa'}
+              and second['aa']['snapshot_id'] == 'aa@2026-09-01#bbbbbbbbbbbb'
+              and second['tbench']['snapshot_id'] == 'tbench@2026-09-01#aaaaaaaaaaaa'
+              and again['tbench']['matches']['new-exact']['model'] == 'gpt-6.1-sol')
+        # Symlinked match cache is refused without following it.
+        os.unlink(target)
+        outside = os.path.join(td, 'outside-matches.json')
+        with open(outside, 'w', encoding='utf-8') as stream:
+            stream.write('{"tbench": {"bad": 1}}')
+        os.symlink(outside, target)
+        refused = load_new_model_matches(budget_dir=bdir) == {}
+        os.unlink(target)
+        run_call(('tbench',))
+        return ok and refused and load_new_model_matches(budget_dir=bdir).get('tbench') is not None
+    check('new model matches: persist merges across sources and stays symlink-safe', check_persist_merge)
+
+
+def _test_match_hardening(check: Any, td: str) -> None:
+    module = sys.modules[__name__]
+
+    # #2: a 9th exact row at the configured effort must not be truncated out of disambiguation.
+    crowd_rows = _finalize_rows(
+        [_fx_row('crowded-model', 99.0, effort='high', harness='ha'),
+         _fx_row('crowded-model', 10.0, effort='high', harness='hb')]
+        + [_fx_row('crowded-model', 90.0 - i, effort='low', harness='l%d' % i) for i in range(7)])
+    crowd_snap = {'manifest': {'edition': '1', 'snapshot_id': 'tbench@2026-09-01#cccccccccccc', 'as_of': '2026-09-01'},
+                  'rows': crowd_rows, 'prev_manifest': None}
+
+    def check_ninth_row() -> bool:
+        bdir = os.path.join(td, 'nm-hardening-2')
+        with _mock_attr(module, 'load_current_snapshot', lambda s, *, budget_dir=None: crowd_snap):
+            res = match_unrated_agents(
+                {'a9': {'model': 'crowded-model', 'default_thinking': 'high'}}, {},
+                sources=('tbench',), budget_dir=bdir, persist=False)
+            # Also 9 exact rows all sharing the configured effort are never unique.
+            many_rows = _finalize_rows([
+                _fx_row('crowded-model', 50.0 + i, effort='high', harness='s%d' % i) for i in range(9)])
+            with _mock_attr(module, 'load_current_snapshot', lambda s, *, budget_dir=None: dict(
+                    crowd_snap, rows=many_rows)):
+                res_all = match_unrated_agents(
+                    {'a9all': {'model': 'crowded-model', 'default_thinking': 'high'}}, {},
+                    sources=('tbench',), budget_dir=bdir, persist=False)
+        m = res['tbench']['matches']['a9']
+        mall = res_all['tbench']['matches']['a9all']
+        return (m['status'] == 'needs_confirm' and m['selected_row_key'] is None and m['candidate_count'] == 9
+                and len(m['candidates']) == 4
+                and mall['status'] == 'needs_confirm' and mall['selected_row_key'] is None)
+    check('match hardening: 9th exact row at configured effort prevents false unique match', check_ninth_row)
+
+    # #3: stale snapshot_id and older matched_at are rejected under the persist lock.
+    snap_v1 = {'manifest': {'edition': '1', 'snapshot_id': 'tbench@2026-09-01#111111111111', 'as_of': '2026-09-01'},
+               'rows': crowd_rows[:10], 'prev_manifest': None}
+    snap_v2 = {'manifest': {'edition': '2', 'snapshot_id': 'tbench@2026-09-01#222222222222', 'as_of': '2026-09-01'},
+               'rows': crowd_rows[:10], 'prev_manifest': None}
+
+    def check_stale_guard() -> bool:
+        bdir = os.path.join(td, 'nm-hardening-3')
+        phase = {'current': snap_v1}
+
+        def fake_load(source: str, *, budget_dir: Optional[str] = None) -> Any:
+            return phase['current'] if source == 'tbench' else None
+
+        agents = {'a-new': {'model': 'crowded-model', 'default_thinking': 'high'}}
+        with _mock_attr(module, 'load_current_snapshot', fake_load):
+            # Real cache seeded at v2 (matched_at=5000); a stale v1 computation must not overwrite it.
+            seed = match_unrated_agents(agents, {}, sources=('tbench',), budget_dir=bdir, now=5000.0)
+            seed_id = seed['tbench']['snapshot_id']
+            # v2 persist while current snapshot stays v2 works (seed_id == v1 until we swap).
+            phase['current'] = snap_v2
+            res_v2 = match_unrated_agents(agents, {}, sources=('tbench',), budget_dir=bdir, now=6000.0)
+            v2_id = res_v2['tbench']['snapshot_id']
+            # Now compute from v1 snapshot by switching current AFTER matching produced starts.
+            calls = {'n': 0}
+
+            def racing_load(source: str, *, budget_dir: Optional[str] = None) -> Any:
+                calls['n'] += 1
+                # First call per match_unrated_agents source load returns v1; lock revalidation sees v2.
+                return snap_v1 if calls['n'] == 1 else snap_v2
+
+            with _mock_attr(module, 'load_current_snapshot', racing_load):
+                match_unrated_agents(agents, {}, sources=('tbench',), budget_dir=bdir, now=7000.0)
+            after_race = load_new_model_matches(budget_dir=bdir)
+            # Older matched_at on same snapshot_id must not overwrite a newer cached entry.
+            match_unrated_agents(agents, {}, sources=('tbench',), budget_dir=bdir, now=100.0)
+            after_older = load_new_model_matches(budget_dir=bdir)
+        return (seed_id == snap_v1['manifest']['snapshot_id']
+                and v2_id == snap_v2['manifest']['snapshot_id']
+                and after_race['tbench']['snapshot_id'] == v2_id
+                and after_race['tbench']['matched_at'] == 6000.0
+                and after_older['tbench']['matched_at'] == 6000.0)
+    check('match hardening: stale snapshot_id and older matched_at rejected under lock', check_stale_guard)
+
+    # #4: MAX_CACHE_JSON compaction and hard skip never leave an oversized file on disk.
+    def check_size_cap() -> bool:
+        bdir = os.path.join(td, 'nm-hardening-4')
+        agents = {'agent-%03d' % i: {'model': 'crowded-model', 'default_thinking': 'high'} for i in range(12)}
+        with _mock_attr(module, 'load_current_snapshot', lambda s, *, budget_dir=None: crowd_snap):
+            first = match_unrated_agents(agents, {}, sources=('tbench',), budget_dir=bdir, now=100.0)
+        target = os.path.join(cache_root(bdir), MATCH_CACHE_NAME)
+        with open(target, 'rb') as stream:
+            normal_bytes = stream.read()
+        compact_cap = max(4000, len(normal_bytes) // 2)
+        with _mock_attr(module, 'MAX_CACHE_JSON', compact_cap), \
+                _mock_attr(module, 'load_current_snapshot', lambda s, *, budget_dir=None: crowd_snap):
+            match_unrated_agents(agents, {}, sources=('tbench',), budget_dir=bdir, now=200.0)
+            with open(target, 'rb') as stream:
+                compact_bytes = stream.read()
+            compact_loaded = load_new_model_matches(budget_dir=bdir)
+            # Now shrink the cap below even the compact payload: target must stay byte-identical.
+            tiny_cap = max(256, len(compact_bytes) // 2)
+            with _mock_attr(module, 'MAX_CACHE_JSON', tiny_cap):
+                fallback = match_unrated_agents(
+                    dict(agents, extra={'model': 'crowded-model', 'default_thinking': 'high'}), {},
+                    sources=('tbench',), budget_dir=bdir, now=300.0)
+            with open(target, 'rb') as stream:
+                after_skip_bytes = stream.read()
+        m0 = compact_loaded['tbench']['matches']['agent-000']
+        return (len(normal_bytes) > compact_cap and 0 < len(compact_bytes) <= compact_cap
+                and m0['position'] is None and m0['candidates'] == []
+                and after_skip_bytes == compact_bytes and 'extra' in fallback['tbench']['matches']
+                and not [n for n in os.listdir(os.path.dirname(target)) if n.startswith('.staging-matches-')])
+    check('match hardening: MAX_CACHE_JSON compaction and oversized skip keep target valid', check_size_cap)
 
 
 def _test_matching(check: Any) -> None:
@@ -2111,7 +2229,7 @@ def _test_position(check: Any) -> None:
 
 def _test_network(check: Any, raises: Any) -> None:
     for url in ('http://www.tbench.ai/', 'https://evil.example/', 'https://www.tbench.ai.evil.example/',
-                'https://user:pw' '@epoch.ai/', 'https://epoch.ai:8443/', 'file:///etc/hosts'):
+                'https://user:pw' '@tbench.ai/', 'https://tbench.ai:8443/', 'file:///etc/hosts'):
         check('network: {} is refused'.format(url), lambda url=url: raises(lambda: _check_url(url), 'refused')
               or raises(lambda: _check_url(url), 'allowlist'))
 

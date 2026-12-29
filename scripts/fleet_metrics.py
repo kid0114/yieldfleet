@@ -14,6 +14,7 @@ import re
 import shlex
 import sys
 import time
+from typing import Dict
 
 CANONICAL_ROLES = ('scout', 'fast-task', 'project-coding', 'review', 'advisor')
 ROLE_ALIASES = {'write': 'project-coding', 'audit': 'review', 'brainstorm': 'advisor', 'research': 'scout'}
@@ -159,6 +160,30 @@ def trusted_outcome(run, outcomes=None):
         label, source = run.get('outcome') or 'unrated', run.get('outcome_source') or ''
     trusted = label in OUTCOME_LABELS[:-1] and source in TRUSTED_OUTCOME_SOURCES
     return label, source, trusted
+
+
+def local_rated_counts(runs, outcomes=None) -> Dict[str, int]:
+    """All-time trusted rated production run counts per canonical string agent_id."""
+    counts: Dict[str, int] = {}
+    seen_runs = set()
+    for row in runs or ():
+        if not isinstance(row, Mapping):
+            continue
+        if is_observation_only(row) or row.get('run_kind') == 'micro_bench' or row.get('synthetic') is True:
+            continue
+        agent_id = str(row.get('agent_id') or '').strip()
+        if not agent_id:
+            continue
+        run_id = row.get('run_id')
+        run_key = run_id if isinstance(run_id, str) and run_id else None
+        if run_key is not None and run_key in seen_runs:
+            continue
+        outcome_rec = outcomes.get(run_key) if isinstance(outcomes, Mapping) and run_key is not None else None
+        if is_quality_eligible(row, outcome_rec):
+            counts[agent_id] = counts.get(agent_id, 0) + 1
+            if run_key is not None:
+                seen_runs.add(run_key)
+    return counts
 
 
 def execution_fact(run):
@@ -1555,6 +1580,35 @@ def run_self_tests():
     check('L0 timeout policy preserves the ordinary lightweight timeout',
           l0_policy['complexity_tier'] == 'L0' and l0_policy['base_timeout_s'] == 90
           and l0_policy['max_timeout_s'] == 180)
+    lrc_runs = [
+        {'run_id': 'r1', 'agent_id': 'agent-a', 'exit_class': 'ok', 'outcome': 'clean', 'outcome_source': 'user',
+         'outcome_evidence_kind': 'artifact_assessment'},
+        {'run_id': 'r1', 'agent_id': 'agent-a', 'exit_class': 'ok', 'outcome': 'clean', 'outcome_source': 'user'},  # duplicate
+        {'run_id': 'r2', 'agent_id': 'agent-a', 'exit_class': 'ok', 'outcome': 'unrated'},  # rated via outcomes override
+        {'run_id': 'r3', 'agent_id': 'agent-b', 'exit_class': 'ok', 'outcome': 'clean', 'outcome_source': 'inspector'},  # legacy no evidence_kind
+        {'run_id': 'r4', 'agent_id': 'agent-b', 'exit_class': 'ok', 'run_kind': 'micro_bench', 'outcome': 'clean', 'outcome_source': 'user'},
+        {'run_id': 'r5', 'agent_id': 'agent-b', 'exit_class': 'ok', 'synthetic': True, 'outcome': 'clean', 'outcome_source': 'user'},
+        {'run_id': 'r6', 'agent_id': 'agent-b', 'exit_class': 'ok', 'adapter': 'agy-native', 'outcome': 'clean', 'outcome_source': 'user'},
+        {'run_id': 'r7', 'agent_id': 'agent-b', 'exit_class': 'ok', 'telemetry_only': True, 'outcome': 'clean', 'outcome_source': 'user'},
+        {'run_id': 'r8', 'agent_id': 'agent-b', 'exit_class': 'ok', 'outcome': 'unrated', 'outcome_source': 'user'},
+        {'run_id': 'r9', 'agent_id': 'agent-b', 'exit_class': 'ok', 'outcome': 'clean', 'outcome_source': 'auto-exit'},
+        {'run_id': 'r10', 'agent_id': '', 'exit_class': 'ok', 'outcome': 'clean', 'outcome_source': 'user'},
+        {'run_id': 'r11', 'agent_id': 'agent-b', 'exit_class': 'ok', 'outcome': 'rework', 'outcome_source': 'orchestrator',
+         'outcome_evidence_kind': 'auto_rework'},
+        {'run_id': 'r12', 'agent_id': 'agent-b', 'exit_class': 'ok', 'outcome': 'takeover', 'outcome_source': 'orchestrator',
+         'outcome_evidence_kind': 'operational_takeover'},
+        {'run_id': 'r13', 'agent_id': 'agent-b', 'exit_class': 'error', 'outcome': 'fail', 'outcome_source': 'user',
+         'outcome_evidence_kind': 'artifact_assessment'},
+        {'run_id': 'r14', 'agent_id': 'agent-b', 'exit_class': 'ok', 'outcome': 'unrated'},  # auto_rework via outcomes override
+        None, 'not-a-dict', 42,
+    ]
+    lrc_outcomes = {
+        'r2': {'label': 'rework', 'source': 'orchestrator', 'ts': 1.0, 'evidence_kind': 'artifact_assessment'},
+        'r14': {'label': 'rework', 'source': 'orchestrator', 'ts': 2.0, 'evidence_kind': 'auto_rework'},
+    }
+    lrc = local_rated_counts(lrc_runs, lrc_outcomes)
+    check('local_rated_counts skips non-production/unrated/auto_rework/non-OK rows and deduplicates run_id',
+          lrc == {'agent-a': 2, 'agent-b': 1} and local_rated_counts(None) == {})
     from contextlib import redirect_stdout
     import io
     l0_output = io.StringIO()

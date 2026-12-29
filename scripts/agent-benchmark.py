@@ -133,6 +133,46 @@ def _load_feeds_module() -> Any:
         return None
 
 
+def _load_module_from_path(name: str, path: str) -> Any:
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load module from {}".format(path))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _auto_match_unrated(feeds: Any, source: str) -> Dict[str, Any]:
+    """Best-effort unrated-new-model matching after refresh; never fails the refresh."""
+    try:
+        match_fn = getattr(feeds, "match_unrated_agents", None)
+        if not callable(match_fn):
+            return {}
+        reg_mod = _load_module_from_path("yf_reg_for_match", os.path.join(SCRIPT_DIR, "agent-registry.py"))
+        budget_mod = _load_module_from_path("yf_budget_for_match", os.path.join(SCRIPT_DIR, "agent-budget.py"))
+        fm = _load_module_from_path("yf_metrics_for_match", os.path.join(SCRIPT_DIR, "fleet_metrics.py"))
+        registry = reg_mod.load_registry(reg_mod._config_path("agents.json", "AGY_AGENTS_REGISTRY", fallback=True))
+        local_agents = registry.get("agents") if isinstance(registry, dict) else {}
+        runs = budget_mod.load_runs(limit=None, days=None)
+        outcomes = budget_mod.load_outcomes()
+        rated_counts = fm.local_rated_counts(runs, outcomes)
+        bench_status = collect_status().get("agents")
+        try:
+            routing_mod = _load_module_from_path(
+                "yf_routing_for_match", os.path.join(SCRIPT_DIR, "agent-routing.py"))
+            baselines = routing_mod.all_agent_baselines(reg_mod, registry=registry)
+        except Exception:
+            baselines = None
+        matched = match_fn(local_agents or {}, rated_counts,
+                           sources=None if source == "all" else (source,),
+                           bench_status=bench_status, baselines=baselines, persist=True)
+        return matched if isinstance(matched, dict) else {}
+    except Exception:
+        return {}
+
+
 def validate_agent_id(agent: Any) -> str:
     if not isinstance(agent, str) or not AGENT_ID_RE.fullmatch(agent):
         raise ValueError("invalid agent id: {!r} (expected ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$)".format(agent))
@@ -1971,7 +2011,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hint.add_argument("--json", action="store_true")
 
     p_refresh = sub.add_parser("refresh", help="Refresh external benchmark reference feeds (lazy fleet_bench_feeds)")
-    p_refresh.add_argument("--source", choices=("tbench", "epoch", "aa", "swebench_live", "all"), default="all")
+    p_refresh.add_argument("--source", choices=("tbench", "aa", "swebench_live", "all"), default="all")
     p_refresh.add_argument("--force", action="store_true")
     p_refresh.add_argument("--json", action="store_true")
 
@@ -2080,20 +2120,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
         if args.command == "refresh":
             feeds = _load_feeds_module()
-            refresh_fn = getattr(feeds, "refresh", None) if feeds is not None else None
+            refresh_fn = ((getattr(feeds, "refresh_source", None) or getattr(feeds, "refresh", None))
+                          if feeds is not None else None)
             if not callable(refresh_fn):
                 raise BenchmarkError(
-                    "fleet_bench_feeds module is unavailable or lacks refresh(); "
+                    "fleet_bench_feeds module is unavailable or lacks refresh_source(); "
                     "cannot refresh external benchmark feeds"
                 )
-            result = refresh_fn(source=args.source, force=args.force)
+            result = refresh_fn(args.source, force=args.force)
+            refreshed_ok = (
+                bool(result.get("ok")) or any(
+                    isinstance(v, dict) and v.get("ok")
+                    for v in (result.get("sources") or {}).values()
+                )
+            ) if isinstance(result, dict) else bool(result)
+            new_matches = _auto_match_unrated(feeds, args.source) if refreshed_ok else {}
+            payload = (dict(result, new_model_matches=new_matches) if isinstance(result, dict)
+                       else {"result": result, "new_model_matches": new_matches})
             if args.json:
-                _emit_json(result if isinstance(result, dict) else {"result": result})
+                _emit_json(payload)
             else:
                 print("refresh: source={} force={} ok".format(args.source, args.force))
                 print("  result: {}".format(
                     json.dumps(result, ensure_ascii=True, sort_keys=True)[:400]
                     if isinstance(result, (dict, list)) else result))
+                m_count = sum(int(v.get("matched_count", 0)) for v in new_matches.values() if isinstance(v, dict))
+                c_count = sum(int(v.get("needs_confirm_count", 0)) for v in new_matches.values() if isinstance(v, dict))
+                print("  new_model_matches: {} matched, {} need confirmation across {} source(s)".format(
+                    m_count, c_count, len(new_matches)))
             return 0
         if args.command == "compare":
             data = compare_same_thinking(args.thinking, pack_version=args.pack_version)
@@ -3498,7 +3552,7 @@ def self_test() -> int:
                         out_ref = io.StringIO()
                         with contextlib.redirect_stdout(out_ref):
                             rc_ref = main([
-                                "record-ref", "cli-agent", "--source", "epoch", "--snapshot-id", "epoch-v3",
+                                "record-ref", "cli-agent", "--source", "aa", "--snapshot-id", "aa-v1",
                                 "--row-key", "r9", "--model-label", "m", "--effort", "low",
                                 "--harness", "cli", "--score", "77.5", "--ci95", "2.0", "--json",
                             ])
@@ -3519,6 +3573,37 @@ def self_test() -> int:
                                 and rc_refresh == 2)
             check("record-ref/compare CLI work and refresh fails cleanly when feeds module is absent",
                   _ref_compare_refresh_cli)
+
+            def _refresh_cli_calls_refresh_source() -> bool:
+                fake_feeds = mock.Mock()
+                fake_feeds.refresh_source = mock.Mock(return_value={"ok": True, "source": "tbench"})
+                with mock.patch.object(mod, "_load_feeds_module", return_value=fake_feeds), \
+                        mock.patch.object(mod, "_auto_match_unrated",
+                                          return_value={"tbench": {"matched_count": 2}}) as match_mock:
+                    out_json = io.StringIO()
+                    with contextlib.redirect_stdout(out_json):
+                        rc_json = main(["refresh", "--source", "tbench", "--force", "--json"])
+                    data = json.loads(out_json.getvalue())
+                    calls_after_json = fake_feeds.refresh_source.call_count
+                    out_text = io.StringIO()
+                    with contextlib.redirect_stdout(out_text):
+                        rc_text = main(["refresh", "--source", "tbench"])
+                    text_ok = (rc_text == 0 and "new_model_matches: 2 matched" in out_text.getvalue()
+                               and fake_feeds.refresh_source.call_count == calls_after_json + 1)
+                fake_feeds.refresh_source.reset_mock()
+                fake_feeds.refresh_source.return_value = {"ok": False}
+                with mock.patch.object(mod, "_load_feeds_module", return_value=fake_feeds), \
+                        mock.patch.object(mod, "_auto_match_unrated", side_effect=AssertionError("not ok")) as m_fail:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        rc_fail = main(["refresh", "--source", "tbench", "--json"])
+                    failed_skips_match = m_fail.call_count == 0
+                return (rc_json == 0 and data.get("ok") is True
+                        and data.get("new_model_matches") == {"tbench": {"matched_count": 2}}
+                        and fake_feeds.refresh_source.call_count == 1
+                        and calls_after_json == 1 and text_ok and rc_fail == 0 and failed_skips_match
+                        and match_mock.call_count == 2)
+            check("refresh CLI calls feeds.refresh_source with new_model_matches and zero network",
+                  _refresh_cli_calls_refresh_source)
 
             def _ledger_cost_join_best_effort() -> bool:
                 with _new_temp_dir(prefix="selftest-ledger-join-") as td:

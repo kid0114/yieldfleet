@@ -2232,6 +2232,11 @@ class FleetHTTPServer(ThreadingHTTPServer):
         self._partial_failures = 0
         self._scheduler_thread: Optional[threading.Thread] = None
         self.scheduler_ticks = 0
+        self._feeds_lock = threading.Lock()
+        self._feeds_in_flight = False
+        self._feeds_thread: Optional[threading.Thread] = None
+        self._feeds_last_check_mono = 0.0
+        self._feeds_retry_after: Dict[str, float] = {}
         super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
         # Start only after a successful bind so a failed port probe never leaks a thread.
         if self.auto_refresh and self.auto_refresh_poll_sec > 0:
@@ -2251,7 +2256,28 @@ class FleetHTTPServer(ThreadingHTTPServer):
         return dict(ok=True, pack_version=summary['pack_version'],
                     living_benchmarks=summary['living_benchmarks'], probes=summary['probes'],
                     status=self.bench_mod.collect_status(agent=agent_id),
-                    jobs=self.benchmark_jobs_snapshot(agent_id), feeds=self.feeds_mod.feeds_summary())
+                    jobs=self.benchmark_jobs_snapshot(agent_id), feeds=self.feeds_mod.feeds_summary(),
+                    new_model_matches=self.feeds_mod.load_new_model_matches())
+
+    def match_unrated_feeds(self, sources=None) -> Dict[str, Any]:
+        """Best-effort unrated-only auto-match against cached leaderboards; never raises."""
+        try:
+            registry = self.reg_mod.load_registry(
+                self.reg_mod._config_path('agents.json', 'AGY_AGENTS_REGISTRY', fallback=True))
+            local_agents = registry.get('agents') if isinstance(registry, dict) else None
+            runs = self.budget_mod.load_runs(limit=None, days=None)
+            outcomes = self.budget_mod.load_outcomes()
+            fm = getattr(self.routing_mod, 'fleet_metrics', None)
+            if fm is None or not hasattr(fm, 'local_rated_counts'):
+                fm = _load_sibling('fleet_metrics.py', 'fleet_panel_metrics')
+            rated_counts = fm.local_rated_counts(runs, outcomes)
+            return self.feeds_mod.match_unrated_agents(
+                local_agents if isinstance(local_agents, dict) else {}, rated_counts,
+                sources=sources, bench_status=self.bench_mod.collect_status().get('agents'),
+                baselines=self.routing_mod.all_agent_baselines(self.reg_mod, registry=registry),
+                persist=True)
+        except Exception:
+            return {}
 
     def benchmark_position_payload(self, source, agent_id=None, model=None, row_key=None) -> Dict[str, Any]:
         """Cache-only leaderboard position; raises LookupError for an unregistered agent without a model."""
@@ -2873,6 +2899,8 @@ class FleetHTTPServer(ThreadingHTTPServer):
         with self.frontier_lock:
             self._frontier_threads = [t for t in self._frontier_threads if t.is_alive()]
             frontier_workers = list(self._frontier_threads)
+        with self._feeds_lock:
+            feeds_worker = self._feeds_thread
         # Never hold the state/job locks while a worker's finally block drains.
         for bench_worker in bench_workers + frontier_workers:
             if bench_worker is not threading.current_thread():
@@ -2889,6 +2917,8 @@ class FleetHTTPServer(ThreadingHTTPServer):
             fx_worker.join(timeout=2.0)
         if heatmap_worker and heatmap_worker is not threading.current_thread() and heatmap_worker.is_alive():
             heatmap_worker.join(timeout=2.0)
+        if feeds_worker and feeds_worker is not threading.current_thread() and feeds_worker.is_alive():
+            feeds_worker.join(timeout=2.0)
 
     def _valid_fx_rec(self, rec: Any) -> Optional[Dict[str, Any]]:
         if not isinstance(rec, dict):
@@ -3219,8 +3249,73 @@ class FleetHTTPServer(ThreadingHTTPServer):
                 wait_s = self._scheduler_wait_seconds(snap, self._raw_overrides(), now=now)
             except Exception:
                 pass  # the loop must outlive a corrupt snapshot or a collector failure
+            try:
+                self.maybe_auto_refresh_feeds(now=time.time())
+            except Exception:
+                pass  # leaderboard auto-refresh never disturbs budget scheduling
+            except Exception:
+                pass  # the loop must outlive a corrupt snapshot or a collector failure
             self.scheduler_ticks += 1
             self.stop_event.wait(wait_s)  # set by shutdown/server_close -> wakes instantly
+
+    def maybe_auto_refresh_feeds(self, *, now: float) -> bool:
+        """Refresh already-cached stale leaderboard snapshots in a background thread.
+
+        Opt-in only: never fetches un-fetched sources, skips demand-driven servers, and
+        backs off failing sources for 1h (checks at most every 300s).
+        """
+        if not self.auto_refresh or self.auto_refresh_poll_sec <= 0 or self.stop_event.is_set():
+            return False
+        with self._feeds_lock:
+            if self._feeds_in_flight:
+                return False
+            mono = time.monotonic()
+            if self._feeds_last_check_mono > 0 and mono - self._feeds_last_check_mono < 300.0:
+                return False
+            self._feeds_last_check_mono = mono
+            summary = self.feeds_mod.feeds_summary()
+            stale = tuple(
+                s for s in self.feeds_mod.SOURCES
+                if isinstance(summary.get(s), dict)
+                and summary[s].get('available') is True
+                and summary[s].get('age_s') is not None
+                and summary[s]['age_s'] >= self.feeds_mod.TTL_S
+                and mono >= self._feeds_retry_after.get(s, 0.0)
+            )
+            if not stale:
+                return False
+            self._feeds_in_flight = True
+            worker = threading.Thread(target=self._feeds_refresh_worker, args=(stale,),
+                                      name="fleet-feeds-refresh", daemon=True)
+            self._feeds_thread = worker
+            try:
+                worker.start()
+            except Exception:
+                self._feeds_in_flight = False
+                return False
+            return True
+
+    def _feeds_refresh_worker(self, sources: Tuple[str, ...]) -> None:
+        ok_sources = []
+        try:
+            for source in sources:
+                if self.stop_event.is_set():
+                    break
+                try:
+                    result = self.bench_fetch_fn(source, force=False)
+                except Exception:
+                    result = None
+                with self._feeds_lock:
+                    if isinstance(result, dict) and result.get('ok'):
+                        ok_sources.append(source)
+                        self._feeds_retry_after.pop(source, None)
+                    else:
+                        self._feeds_retry_after[source] = time.monotonic() + 3600.0
+            if ok_sources and not self.stop_event.is_set():
+                self.match_unrated_feeds(sources=tuple(ok_sources))
+        finally:
+            with self._feeds_lock:
+                self._feeds_in_flight = False
 
     def maybe_auto_refresh(self, snap: Any, *, now: float) -> None:
         if not self.auto_refresh or not self._snapshot_needs_refresh(snap, now=now)[0]:
@@ -4572,8 +4667,10 @@ class FleetHandler(BaseHTTPRequestHandler):
                     raise ValueError('force must be a boolean')
                 # Slow external HTTP: hold no server lock; the feed cache does its own locking.
                 result = self.server.bench_fetch_fn(source, force=force)
+                matched = self.server.match_unrated_feeds(sources=None if source == 'all' else (source,))
                 self._send_raw_json(200, dict(ok=bool(result.get('ok')), source=source, result=result,
-                                              feeds=self.server.feeds_mod.feeds_summary()))
+                                              feeds=self.server.feeds_mod.feeds_summary(),
+                                              new_model_matches=matched))
                 return
             aid = self._validate_canonical_agent(body)
             if aid is None:
@@ -9657,14 +9754,98 @@ def run_self_tests() -> int:
                           and bench_fetch.call_args.args == ('all',) and bench_fetch.call_args.kwargs == {'force': False}
                           and fetched['result'] == {'ok': True, 'source': 'all', 'locked': False}
                           and set(fetched['feeds']) == set(feeds.SOURCES)))
-            c_fetch, fetched = benchmark_post('fetch', {'source': 'epoch', 'force': True})
+            c_fetch, fetched = benchmark_post('fetch', {'source': 'aa', 'force': True})
             tests.append(('benchmark fetch passes source and force through',
-                          c_fetch == 200 and fetched['source'] == 'epoch'
-                          and bench_fetch.call_args.args == ('epoch',) and bench_fetch.call_args.kwargs == {'force': True}))
+                          c_fetch == 200 and fetched['source'] == 'aa'
+                          and bench_fetch.call_args.args == ('aa',) and bench_fetch.call_args.kwargs == {'force': True}))
             with patch.object(srv, 'bench_fetch_fn', return_value={'ok': False, 'error': 'offline'}):
                 c_fetch, fetched = benchmark_post('fetch', {'source': 'tbench'})
             tests.append(('benchmark fetch reports a failed refresh as 200 with ok=false',
                           c_fetch == 200 and fetched['ok'] is False and fetched['result']['error'] == 'offline'))
+
+            with patch.object(srv, 'match_unrated_feeds', return_value={'aa': {'matched_count': 1}}) as mm:
+                c_mm_one, mm_one = benchmark_post('fetch', {'source': 'aa', 'force': True})
+                one_sources = mm.call_args.kwargs.get('sources')
+                c_mm_all, mm_all = benchmark_post('fetch', {})
+                all_sources = mm.call_args.kwargs.get('sources')
+            tests.append(('benchmark fetch returns top-level new_model_matches and keeps feeds keys intact',
+                          c_mm_one == 200 and mm_one['new_model_matches'] == {'aa': {'matched_count': 1}}
+                          and one_sources == ('aa',) and c_mm_all == 200
+                          and mm_all['new_model_matches'] == {'aa': {'matched_count': 1}} and all_sources is None
+                          and set(mm_one['feeds']) == set(feeds.SOURCES)
+                          and 'new_model_matches' not in mm_one['feeds']))
+            with patch.object(feeds, 'load_new_model_matches', return_value={'aa': {'cached': True}}):
+                _, bpayload = http_req(base + '/api/benchmarks')
+            tests.append(('benchmarks_payload exposes cached new_model_matches without changing feeds keys',
+                          bpayload.get('new_model_matches') == {'aa': {'cached': True}}
+                          and set(bpayload['feeds']) == set(feeds.SOURCES)))
+
+            def _auto_refresh_feeds_behavior() -> bool:
+                ttl = feeds.TTL_S
+                orig_poll = srv.auto_refresh_poll_sec
+                orig_auto = srv.auto_refresh
+                saved_retry = dict(srv._feeds_retry_after)
+                saved_last = srv._feeds_last_check_mono
+                try:
+                    summary_mixed = {
+                        'tbench': {'available': False, 'age_s': None},
+                        'aa': {'available': True, 'age_s': 10.0},
+                        'swebench_live': {'available': True, 'age_s': ttl + 10.0},
+                    }
+                    # Demand-driven server (poll=0) never auto-refreshes feeds.
+                    srv.auto_refresh = True
+                    srv.auto_refresh_poll_sec = 0
+                    with patch.object(srv, 'bench_fetch_fn', return_value={'ok': True}) as bf0:
+                        poll0_ok = srv.maybe_auto_refresh_feeds(now=time.time()) is False and not bf0.called
+
+                    srv.auto_refresh_poll_sec = 30.0
+                    srv._feeds_last_check_mono = 0.0
+                    srv._feeds_retry_after.clear()
+                    with patch.object(feeds, 'feeds_summary', return_value=summary_mixed), \
+                            patch.object(srv, 'bench_fetch_fn', return_value={'ok': True}) as bf1, \
+                            patch.object(srv, 'match_unrated_feeds', return_value={}) as mf1:
+                        started = srv.maybe_auto_refresh_feeds(now=time.time())
+                        if srv._feeds_thread is not None:
+                            srv._feeds_thread.join(timeout=5.0)
+                        once_ok = (started and not srv._feeds_in_flight and bf1.call_count == 1
+                                   and bf1.call_args.args == ('swebench_live',)
+                                   and bf1.call_args.kwargs == {'force': False}
+                                   and mf1.call_count == 1
+                                   and mf1.call_args.kwargs.get('sources') == ('swebench_live',))
+                        # 300s check interval throttles an immediate second trigger.
+                        srv._feeds_last_check_mono = time.monotonic()
+                        throttled = not srv.maybe_auto_refresh_feeds(now=time.time()) and bf1.call_count == 1
+
+                    # Failure records a 3600s per-source backoff and skips match_unrated_feeds.
+                    summary_fail = dict(summary_mixed, aa={'available': True, 'age_s': ttl + 50.0},
+                                        swebench_live={'available': True, 'age_s': 1.0})
+                    srv._feeds_last_check_mono = 0.0
+                    with patch.object(feeds, 'feeds_summary', return_value=summary_fail), \
+                            patch.object(srv, 'bench_fetch_fn', return_value={'ok': False, 'error': 'down'}) as bf_fail, \
+                            patch.object(srv, 'match_unrated_feeds', return_value={}) as mf_fail:
+                        started_fail = srv.maybe_auto_refresh_feeds(now=time.time())
+                        if srv._feeds_thread is not None:
+                            srv._feeds_thread.join(timeout=5.0)
+                        fail_ok = (started_fail and bf_fail.call_count == 1
+                                   and bf_fail.call_args.args == ('aa',) and mf_fail.call_count == 0
+                                   and srv._feeds_retry_after.get('aa', 0.0) > time.monotonic())
+                    srv._feeds_last_check_mono = 0.0
+                    with patch.object(feeds, 'feeds_summary', return_value=summary_fail), \
+                            patch.object(srv, 'bench_fetch_fn', return_value={'ok': True}) as bf_backoff:
+                        backed_off = not srv.maybe_auto_refresh_feeds(now=time.time()) and not bf_backoff.called
+
+                    # Missing/corrupt registry never raises out of match_unrated_feeds.
+                    with patch.object(srv.reg_mod, 'load_registry', side_effect=ValueError('corrupt')):
+                        corrupt_ok = srv.match_unrated_feeds() == {}
+                    return (poll0_ok and once_ok and throttled and fail_ok and backed_off and corrupt_ok)
+                finally:
+                    srv.auto_refresh_poll_sec = orig_poll
+                    srv.auto_refresh = orig_auto
+                    srv._feeds_retry_after.clear()
+                    srv._feeds_retry_after.update(saved_retry)
+                    srv._feeds_last_check_mono = saved_last
+            tests.append(('maybe_auto_refresh_feeds skips unfetched/fresh, refreshes stale once, backs off failures',
+                          _auto_refresh_feeds_behavior()))
             fetches_before = bench_fetch.call_count
             for label, payload in (('unknown source', {'source': 'other'}), ('list source', {'source': ['tbench']}),
                                    ('null source', {'source': None}), ('non-boolean force', {'force': 1}),
@@ -9737,7 +9918,7 @@ def run_self_tests() -> int:
                 ('score', (True, None, '70', -1, 100.5, float('nan'), 10 ** 400)), ('ci95', (True, -1, float('inf'), '2')),
                 ('match', ('fuzzy_suggest', None, ['exact'])), ('source', ('all', 3)),
                 ('model_label', ('bad\ud800', '', 'two\nlines', 'x' * 201)), ('row_key', (None,)),
-                ('snapshot_id', ('../../x', 'epoch@2026-01-01#0123456789ab')), ('agent_id', ('../bad',)),
+                ('snapshot_id', ('../../x', 'aa@2026-01-01#0123456789ab')), ('agent_id', ('../bad',)),
                 ('surprise', (True,))) for value in values]
             for label, change in invalid_refs:
                 tests.append(('benchmark ref rejects ' + label[:60], benchmark_post('ref', dict(ref_body, **change))[0] == 400

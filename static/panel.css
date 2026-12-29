@@ -6856,6 +6856,7 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
 .cal-feed-row .btn { flex: none; min-height: 36px; margin-left: auto; white-space: nowrap; }
 .cal-feed-info { display: flex; flex: 1 1 180px; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; font-size: 12px; line-height: 1.45; color: var(--muted); overflow-wrap: anywhere; }
 .cal-tag { display: inline-flex; align-items: center; flex: none; min-height: 20px; padding: 1px 7px; border: 1px solid var(--border-strong); border-radius: 999px; color: var(--muted); font-size: 11px; font-weight: 550; line-height: 1.4; white-space: nowrap; }
+.cal-feed-info .cal-tag { flex: 0 1 auto; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .cal-tag.is-warn { border-color: var(--amber-border); background: var(--amber-soft); color: var(--amber-text); }
 .cal-tag.is-ok { border-color: var(--accent-border); background: var(--accent-soft); color: var(--text); }
 .cal-tag.is-bad { border-color: var(--red-border); background: var(--red-soft); color: var(--red-text); }

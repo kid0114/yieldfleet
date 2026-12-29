@@ -17052,7 +17052,7 @@
 
   function calReset(agentId) {
     calTeardown();
-    state.cal = { token: ++calSeq, loadSeq: 0, agentId, status: null, probes: [], feeds: null, job: null, loading: false, loadError: "",
+    state.cal = { token: ++calSeq, loadSeq: 0, agentId, status: null, probes: [], feeds: null, newModelMatches: null, job: null, loading: false, loadError: "",
       pollError: "", runError: "", hintError: "", posting: false, savingHint: false, finished: false, startedLocal: 0, timer: 0,
       source: "tbench", view: "mine", levels: null, timeout: null, fetching: "", fetchError: "", savingRef: false,
       savedModel: agentId ? String(state.overview?.agents?.registry?.agents?.[agentId]?.model || "").trim() : "",
@@ -17095,7 +17095,7 @@
   const calNewer = (a, b) => !a ? b || null : !b ? a : calMs(b.ts) >= calMs(a.ts) ? b : a;
   function calMergeStatus(prev, next) {
     const refs = {};
-    ["tbench", "epoch", "aa", "swebench_live"].forEach(source => {
+    ["tbench", "aa", "swebench_live"].forEach(source => {
       const ref = calNewer(prev?.external_refs?.[source], calObj(next?.external_refs?.[source]));
       if (ref) refs[source] = ref;
     });
@@ -17140,6 +17140,7 @@
     if (calObj(data?.living_benchmarks)) calLiving = data.living_benchmarks;
     if (Array.isArray(data?.probes)) cal.probes = data.probes;
     if (calObj(data?.feeds)) cal.feeds = data.feeds;
+    if (calObj(data?.new_model_matches)) cal.newModelMatches = data.new_model_matches;
     if (!cal.agentId) return;
     const status = calObj(data?.status);
     if (status && (!status.agent_id || status.agent_id === cal.agentId)) cal.status = calMergeStatus(cal.status, status);
@@ -17557,6 +17558,7 @@
     }
     if (!calCurrent(token)) return;
     if (calObj(data?.feeds)) cal.feeds = data.feeds;
+    if (calObj(data?.new_model_matches)) cal.newModelMatches = { ...cal.newModelMatches, ...data.new_model_matches };
     const result = calObj(data?.result);
     const why = String(result?.error || failure);
     if (cal.source === source && (failure || result?.ok === false)) {
@@ -17649,7 +17651,35 @@
       finite(feed.row_count) ? tr(`${feed.row_count} rows`, `${feed.row_count} 条`) : ""].filter(Boolean).join(" · ");
     const changed = data?.edition_changed || feed.edition_changed;
     const prev = data?.prev_edition || feed.prev_edition;
-    return `<span class="cal-tag tabular">${esc(badge)}</span>${changed ? `<span class="cal-tag is-warn" title="${esc(prev ? `${prev} → ${edition}` : "")}">${esc(tr("Edition updated", "榜单已换版"))}</span>` : ""}`;
+    let matchTag = "";
+    const m = calObj(cal.newModelMatches?.[cal.source]);
+    if (m) {
+      const entry = cal.agentId && !calModelDirty() ? calObj(m.matches?.[cal.agentId]) : null;
+      const effortOk = entry?.status !== "effort_matched" || !entry.default_thinking
+        || String(entry.default_thinking).toLowerCase() === String(calDefaultThinking() || "").toLowerCase();
+      if (entry && effortOk && (entry.status === "matched" || entry.status === "effort_matched")) {
+        const title = entry.status === "effort_matched"
+          ? ` title="${esc(tr("Matched by model and default thinking level (advisory only).", "已按模型与默认思考档自动匹配（仅供参考）。"))}"`
+          : "";
+        matchTag = `<span class="cal-tag is-ok"${title}>${esc(tr("Auto-matched (unrated)", "新模型自动匹配"))}</span>`;
+      } else if (entry?.status === "needs_confirm") {
+        matchTag = `<span class="cal-tag is-warn">${esc(tr("Confirm match (unrated)", "新模型待确认"))}</span>`;
+      } else if ((finite(m.checked_unrated_count) && m.checked_unrated_count > 0) || (finite(m.skipped_rated_count) && m.skipped_rated_count > 0)) {
+        const matched = finite(m.matched_count) ? m.matched_count : 0;
+        const checked = finite(m.checked_unrated_count) ? m.checked_unrated_count : 0;
+        const skipped = finite(m.skipped_rated_count) ? m.skipped_rated_count : 0;
+        const label = tr(
+          `New: ${matched}/${checked} · Rated skipped: ${skipped}`,
+          `新模型 ${matched}/${checked} · 跳过已评 ${skipped}`,
+        );
+        const title = tr(
+          "Auto-refresh only matches unrated models; older rated models are skipped.",
+          "刷新时仅对尚无本地评级的新模型自动匹配，跳过已有运行评级的旧模型。",
+        );
+        matchTag = `<span class="cal-tag" title="${esc(title)}">${esc(label)}</span>`;
+      }
+    }
+    return `<span class="cal-tag tabular">${esc(badge)}</span>${changed ? `<span class="cal-tag is-warn" title="${esc(prev ? `${prev} → ${edition}` : "")}">${esc(tr("Edition updated", "榜单已换版"))}</span>` : ""}${matchTag}`;
   }
 
   function renderCalBoard() {
