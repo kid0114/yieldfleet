@@ -83,16 +83,16 @@ See the [**full 16-pair EN/ZH gallery & docs index (`docs/README.md`)**](docs/RE
 <table>
   <tr>
     <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/control-en.png"><img src="docs/images/control-en.png" alt="Control and Dispatch Ladder" width="100%" /></a>
-      <br /><sub><b>Control &amp; Dispatch Ladder</b></sub>
+      <a href="docs/images/ladder-desktop-en.png"><img src="docs/images/ladder-desktop-en.png" alt="4x5 L1-L4 Dispatch Ladder Grid" width="100%" /></a>
+      <br /><sub><b>4×5 Dispatch Ladder (<code>100 × p_safe</code>)</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/ladder-mobile-en.png"><img src="docs/images/ladder-mobile-en.png" alt="Mobile Dispatch Ladder Bands" width="100%" /></a>
+      <br /><sub><b>Mobile Dispatch Ladder (<code>390px</code>)</b></sub>
     </td>
     <td width="33.3%" align="center" valign="top">
       <a href="docs/images/pareto-en.png"><img src="docs/images/pareto-en.png" alt="Role x Specialty Pareto Frontier" width="100%" /></a>
       <br /><sub><b>Pareto Frontier (Speed × Quality)</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/overall-score-en.png"><img src="docs/images/overall-score-en.png" alt="Per-Tier Capability Cards" width="100%" /></a>
-      <br /><sub><b>Per-Tier Capability Cards</b></sub>
     </td>
   </tr>
   <tr>

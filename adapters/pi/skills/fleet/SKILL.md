@@ -1,38 +1,47 @@
 ---
 name: yieldfleet
 description: >-
-  YieldFleet (agy-fleet) multi-subscription routing and worker dispatch for Pi: check pool budgets,
-  plan role/specialty assignments, dispatch disjoint parallel workers, inspect runs, close workflows,
-  and operate the zero-token /fleet control panel and local WebUI.
+  YieldFleet (agy-fleet) plugin-level dynamic economic multi-agent routing for Pi: check rolling
+  5h/7d/14d/30d pool budgets, plan L0-L4 role/specialty assignments, run opt-in yf benchmark
+  probes, enforce scheduled time windows and optional English gate rules, dispatch disjoint
+  parallel workers, inspect runs, close workflows, and operate the zero-token /fleet control panel.
 ---
 
 # YieldFleet in Pi
 
-Use the Pi-native `/fleet` and `/yf` extension commands for zero-token interactive control, and the `aw` CLI (`agy-fleet`'s short launcher) from bash when orchestrating workers yourself.
+Use the Pi-native `/fleet` and `/yf` extension commands for zero-token interactive control, and the `yf` / `aw` CLI from Pi's shell tool when orchestrating workers yourself.
 
 ## Zero-token slash commands (Pi extension)
 
 - `/fleet` or `/fleet panel`: start/reuse the local WebUI (`http://127.0.0.1:18920`) and show its link. Run `/fleet stop` to stop the daemon.
 - `/fleet status`, `/fleet budget [refresh]`, `/fleet agents`, `/fleet workers`, `/fleet ledger`: pool, roster, and worker status.
-- `/fleet only <agents> [2d]` (or `/fleet only off`), `/fleet session-only <agents> [2h]`: temporarily restrict helper pools to burn expiring quota.
-- `/fleet gate <on|off|ask|auto|deny>`: adjust the English gate mode.
-- `/yf budget --brief`, `/yf plan --role <role> --specialty <spec>`, `/yf list`, `/yf workers`, `/yf status`, `/yf workflow status`: fast read-only `aw` / gate shortcuts.
+- `/fleet only <agents> [2d]` (or `/fleet only off`), `/fleet session-only <agents> [2h]`, `/fleet exclude <agents> [2h]`: temporarily restrict helper pools to burn expiring quota or pause a pool.
+- `/fleet gate <on|off|ask|auto|deny>`: toggle the optional zero-token English inter-agent prompt gate.
+- `/yf budget --brief`, `/yf quota --brief`, `/yf plan --role <role> [--specialty <spec>] [--complexity-tier L0..L4]`, `/yf list`, `/yf discover [--json|--all|--harness <h>]`, `/yf benchmark <list|status> [agent] [--json]`, `/yf inspect <run_id> [--json]`, `/yf workers`, `/yf status`, `/yf workflow status`: fast read-only shortcuts (`bench` alias also accepted).
 
-Output is shown via `ctx.ui.notify` and never consumes model tokens. Slash commands have a 30-second execution timeout and pass Pi's current session ID as `conversationId`, so `/fleet session-only` applies to the current Pi session. An externally provided `ANTIGRAVITY_CONVERSATION_ID` (e.g. Pi launched inside an Antigravity session) takes precedence for both `/fleet` commands and bash `aw`/`yf` calls.
+Output is shown via `ctx.ui.notify` and never consumes model tokens. Slash commands have a 30-second execution timeout and pass Pi's current session ID as `conversationId`, so `/fleet session-only` applies to the current Pi session. On Windows, the extension resolves `py -3` / `python` and routes `/yf` natively through `scripts/yf_win.py`.
 
-## Orchestrating workers with `aw`
+## Automatic `tool_call` guardrail hook
 
-Resolve `aw` as `aw` on `PATH` (installed via `./install.sh --mode standalone`), or as `bin/aw` from the package root (four directories above this skill's directory). Never hardcode a user's home path.
+Before Pi runs a `bash` or `powershell` tool call, the extension invokes `scripts/fleet-gate.py --mode hook` (fail-open, 5s timeout) so all three guardrails match Antigravity:
+1. Active focus/burn pool rules (`/fleet only`, `/fleet session-only`, `/fleet exclude`).
+2. Per-pool / per-model scheduled time windows configured in the Control tab.
+3. Optional English inter-agent prompt gate (`/fleet gate on`, with `ask` confirmation dialog in interactive Pi UI).
 
-The extension exports Pi's session ID as `ANTIGRAVITY_CONVERSATION_ID` into the environment of Pi's bash tool, so plain `aw ...` / `yf ...` calls (both default CLI names) are bound to the current Pi session: `/fleet session-only` / `session-exclude` restrictions apply, workflows auto-bind, and runs group under this session in the WebUI Runs view. If `ANTIGRAVITY_CONVERSATION_ID` was already set externally, that value wins for both bash `aw`/`yf` calls and `/fleet` commands. Don't override or unset this variable yourself.
+## Orchestrating workers with `yf` / `aw`
 
-1. **Check budget first:** `aw budget --brief` — pick pools with surplus or expiring quota instead of exhausted ones.
-2. **Plan routing:** `aw plan --role <role> --specialty <specialty>` (add `--json` for structured output) to choose an economic candidate without manual guessing. Inspect the roster with `aw list`.
-3. **Dispatch disjoint workers in parallel:** give each concurrent worker a **non-overlapping ownership scope** and a self-contained prompt:
-   - Role-based runtime dispatch (built-in roles: `scout`, `fast-task`, `project-coding`, `review`, `advisor`): `aw run --role project-coding --owns src/api -- "<task spec, files owned, expected verification>"`
-   - Specific agent/alias dispatch: `aw <agent-or-alias> "short label" -- "<task spec>"`
-   - Never assign overlapping `--owns` paths to concurrent workers; keep shared integration edits in the main agent.
-4. **Inspect results:** `aw inspect <run_id>` (or `--json`) once a worker finishes; review diffs and run tests in the main session before accepting.
-5. **Close workflows:** `aw workflow status` to see open workflows, then `aw workflow done accepted --note "<summary>"` (or `changes_required` / `rejected` with concrete reasons). Rate worker outcomes with `aw rate <run_id> <clean|rework|takeover|fail> --note "<why>"` when useful.
+On POSIX use `yf` / `aw` on `PATH` (or `bin/aw` four directories above this skill); on Windows use `yf.cmd` / `aw.cmd` (or `scripts/yf_win.py`). Never hardcode a user's home path.
 
-Never edit registry, budget, or ledger state files by hand — always go through `aw` or `/fleet`.
+The extension exports Pi's session ID as `ANTIGRAVITY_CONVERSATION_ID` into Pi's shell environment (without clobbering an externally set ID), so `/fleet session-only`, workflows, and WebUI Runs grouping bind to this Pi session automatically.
+
+1. **Check budget first:** `yf budget --brief` — pick pools with surplus or expiring quota (scale-invariant across 7d/14d/30d cycles).
+2. **Plan routing (`L0–L4`):** `yf plan --role <role> --specialty <specialty>` (add `--complexity-tier L0` for pure lookup/doc search on `scout`; `--json` for structured output). Dynamic economic routing updates `p_rank`, rolling-window `λ`, and latency calibration (`g_role`) automatically.
+3. **Optional capability calibration:** `yf benchmark list`, `yf benchmark status [agent]`, `yf benchmark run <agent> --tiers L0,L1,L2` (opt-in, zero background tokens), or `yf benchmark record-hint <agent> --source "..."`.
+4. **Dispatch disjoint workers in parallel:** give each concurrent worker exclusive `--owns` paths:
+   - Role-based runtime dispatch (`scout`, `fast-task`, `project-coding`, `review`, `advisor`): `yf run --role project-coding --owns src/api -- "<task spec, files owned, expected verification>"`
+   - Explicit pin override: `yf <agent> "short label" -- "<task spec>"`
+   - Never assign overlapping `--owns` paths to concurrent workers.
+5. **Inspect results:** `yf inspect <run_id>` (or `--json`); review diffs and run tests before accepting.
+6. **Close workflows:** `yf workflow status`, then `yf workflow done accepted --note "<summary>"` (or `changes_required` / `rejected`). Rate execute/fix runs with `yf rate <run_id> <clean|rework|takeover|fail> --note "<why>"`.
+
+Never edit registry, budget, or ledger state files by hand — always go through `yf` / `aw` or `/fleet`.

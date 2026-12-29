@@ -13,7 +13,7 @@
     "near-tie EC; #1 won on reset horizon / Loss": "EC 几乎打平；第一名凭重置周期 / Loss 胜出",
     "Diagnostics: Expected Loss": "诊断：期望损失 (Loss)", "Breakdown metric": "拆解指标",
     "Expected Cost (EC) is the primary, authoritative ranker. Expected Loss is diagnostic telemetry and a secondary tie-breaker: inside the near-tie band (within 5% and $0.03 of the best EC), it decides only after the reset-horizon day bucket.": "期望成本（EC）是首要且权威的排序依据。期望损失（Loss）用于诊断遥测，并作为次级平局裁定：仅在几乎打平区间内（与最优 EC 相差不超过 5% 且不超过 $0.03），先比较重置周期（按天分档），再比较 Loss。",
-    "Confidence-adjusted reliability · 100 × p_rank": "置信校正可靠度 · 100 × p_rank",
+    "Confidence-adjusted reliability · 100 × p_safe": "置信校正可靠度 · 100 × p_safe",
     "Spotlight agent": "聚光灯", "Clear spotlight": "清除聚光灯", "Near tie": "几乎打平",
     "Loading dispatch ladder…": "正在加载调度阶梯…", "Retry ladder": "重试阶梯",
     "Why #2 lost to #1": "第二名为何不敌第一名", "Quota / Cash (pre-burn)": "配额 / 现金（抵扣前）", "Trial Credit": "试用抵扣",
@@ -7235,11 +7235,18 @@
   }
 
   function syncRoutingViewMode() {
-    const mode = state.routing.ladder.viewMode;
+    const ld = state.routing.ladder;
+    const mode = ld.viewMode;
     // The Loss diagnostic lives only inside EC Breakdown; leaving that view always returns to EC.
     if (mode !== "detail") state.routing.preview = "expected_cost";
+    const detailOpen = mode !== "detail" && Boolean(ld.selectedCell && (!ld.data || ld.data.grid?.[ld.selectedCell.tier]?.[ld.selectedCell.role]?.applicable));
+    const moneyRelevant = mode === "detail" || (mode === "ladder" && ld.gridView === "dispatch") || detailOpen;
     const box = $("rtVizBox");
-    if (box) box.dataset.rtView = mode;
+    if (box) {
+      box.dataset.rtView = mode;
+      box.dataset.rtGridView = ld.gridView;
+      box.dataset.rtMoney = moneyRelevant ? "1" : "0";
+    }
     $("rtViewModeSeg")?.querySelectorAll("button[data-view]").forEach(btn => {
       const active = btn.dataset.view === mode;
       btn.classList.toggle("on", active);
@@ -7268,7 +7275,11 @@
   // Evidence follows local ratings only; executions are listed apart so runs never look like ratings.
   const ladderGroupLabel = group => t(group === "established" ? "Established" : group === "provisional" ? "Provisional" : "Est.");
   const ladderCount = value => finite(value) ? String(value) : "—";
-  const ladderCounts = e => tr(`${ladderCount(e.local_run_count)} runs · ${ladderCount(e.local_rated_count)} rated`, `${ladderCount(e.local_run_count)} 次运行 · ${ladderCount(e.local_rated_count)} 次评级`);
+  const ladderCounts = e => {
+    const r = ladderCount(e.local_run_count);
+    const rated = ladderCount(e.local_rated_count);
+    return tr(`${r} ${r === "1" ? "run" : "runs"} · ${rated} rated`, `${r} 次运行 · ${rated} 次评级`);
+  };
   const ladderEstimated = e => e?.evidence_group !== "established" && e?.evidence_group !== "provisional";
   const ladderMuted = e => e && ladderEstimated(e) ? " is-estimated" : "";
 
@@ -7284,10 +7295,14 @@
 
   function ladderEvidenceHtml(e, compact = false) {
     const estimated = ladderEstimated(e);
-    const symbol = estimated ? "◌" : e.evidence_group === "provisional" ? "◐" : "●";
+    const group = estimated ? "estimated" : e.evidence_group === "provisional" ? "provisional" : "established";
+    const symbol = estimated ? "○" : group === "provisional" ? "◐" : "●";
     const label = ladderGroupLabel(e.evidence_group);
     const full = `${label} · ${ladderCounts(e)}`;
-    return `<span class="rt-evidence${estimated ? " is-estimated" : ""}" title="${esc(full)}"${compact ? ` aria-label="${esc(full)}"` : ""}>${symbol}${compact && !estimated ? "" : ` ${esc(label)}`}</span>`;
+    if (compact) {
+      return `<span class="rt-evidence is-compact is-${group}" role="img" title="${esc(full)}" aria-label="${esc(full)}"><span class="rt-ev-sym" aria-hidden="true">${symbol}</span></span>`;
+    }
+    return `<span class="rt-evidence is-${group}" title="${esc(full)}"><span class="rt-ev-sym" aria-hidden="true">${symbol}</span> ${esc(label)}</span>`;
   }
 
   // Selected task class for reliability: the Control role selection, else project coding. A complexity
@@ -7362,24 +7377,31 @@
   }
 
   function ladderCandidateRow(c, position) {
-    if (!c) return `<div class="rt-grid-candidate">—</div>`;
+    if (!c) return `<div class="rt-grid-candidate is-empty">—</div>`;
     const rank = ladderRank(c, position);
     const winner = rank === 1;
-    return `<div class="rt-grid-candidate${ladderPairSpot(c) ? " is-spotlight" : ""}" data-ladder-row="${esc(c.pair_id)}"><span class="rt-grid-medal">${winner ? `<span aria-hidden="true">♛</span><span class="sr-only">#1</span>` : `#${esc(rank)}`}</span>${ladderPairButton(c)}${ladderEvidenceHtml(c, true)}
-      <span class="rt-grid-candidate-cost">${ladderThinkingChip(c)}${winner ? ladderPriceHtml(c) : `<span class="tabular">${esc(ladderSignedMoney(c.delta_to_winner))}</span>`}</span>${!winner && c.near_tie ? `<span class="rt-near-tie" title="${esc(t("near-tie EC; #1 won on reset horizon / Loss"))}">${esc(t("Near tie"))}</span>` : ""}</div>`;
+    const burn = winner && finite(c.burn_credit) && c.burn_credit > 0.01;
+    const priceHtml = winner
+      ? `<strong class="rt-grid-price tabular" title="${esc(`${t("Modeled risk-adjusted EC")} · ${t("Modeled estimate, not a provider invoice.")}`)}">${esc(finite(c.ec) ? fmtMoney(c.ec) : "—")}</strong>`
+      : `<span class="rt-grid-delta tabular" title="${esc(tr("Difference vs #1", "与第一名差额"))}">${esc(ladderSignedMoney(c.delta_to_winner))}</span>`;
+    const metaParts = [
+      ladderThinkingChip(c),
+      burn ? `<span class="rt-burn-meta tabular" title="${esc(c.burn_reason || tr("Expiring-surplus credit", "临期剩余额度抵扣"))}"><span class="rt-burn-tag">🔥</span>${finite(c.ec_base) ? `<del>${esc(fmtMoney(c.ec_base))}</del>` : ""}</span>` : "",
+      !winner && c.near_tie ? `<span class="rt-near-tie" title="${esc(t("near-tie EC; #1 won on reset horizon / Loss"))}">${esc(t("Near tie"))}</span>` : "",
+    ].filter(Boolean).join("");
+    return `<div class="rt-grid-candidate${ladderPairSpot(c) ? " is-spotlight" : ""}" data-ladder-row="${esc(c.pair_id)}"><div class="rt-grid-cand-main"><span class="rt-grid-medal">${winner ? `<span aria-hidden="true">♛</span><span class="sr-only">#1</span>` : `#${esc(rank)}`}</span>${ladderPairButton(c)}<span class="rt-grid-cand-right">${priceHtml}${ladderEvidenceHtml(c, true)}</span></div>${metaParts ? `<div class="rt-grid-cand-meta">${metaParts}</div>` : ""}</div>`;
   }
 
   function ladderReliabilityRow(e, position) {
-    if (!e) return `<div class="rt-grid-candidate">—</div>`;
+    if (!e) return `<div class="rt-grid-candidate is-empty">—</div>`;
     const spot = e.agent_id === state.routing.ladder.spotlightAgent;
-    return `<div class="rt-grid-candidate${spot ? " is-spotlight" : ""}${ladderMuted(e)}"><span class="rt-grid-medal is-plain" aria-hidden="true">#${position}</span><button type="button" class="rt-agent-link mono" data-ladder-spotlight="${esc(e.agent_id)}" aria-pressed="${spot}">${esc(e.agent_id)}</button>${ladderEvidenceHtml(e, true)}
-      <span class="rt-grid-candidate-cost"><strong class="rt-grid-score tabular" title="${esc(t("Confidence-adjusted reliability"))}">${esc(ladderScoreText(e.reliability_score))}</strong> <span class="tabular">${esc(ladderCounts(e))}</span></span></div>`;
+    return `<div class="rt-grid-candidate${spot ? " is-spotlight" : ""}${ladderMuted(e)}"><div class="rt-grid-cand-main"><span class="rt-grid-medal is-plain">#${position}</span><button type="button" class="rt-agent-link mono" data-ladder-spotlight="${esc(e.agent_id)}" aria-pressed="${spot}">${esc(e.agent_id)}</button><span class="rt-grid-cand-right"><strong class="rt-grid-score tabular" title="${esc(t("Confidence-adjusted reliability"))}">${esc(ladderScoreText(e.reliability_score))}</strong>${ladderEvidenceHtml(e, true)}</span></div><div class="rt-grid-cand-meta"><span class="tabular">${esc(ladderCounts(e))}</span></div></div>`;
   }
 
   function ladderCellHtml(data, tier, role) {
     const cell = data.grid[tier]?.[role.id];
     const label = ladderRoleLabel(role);
-    if (!cell?.applicable) return `<article class="rt-grid-cell is-unavailable"><div class="rt-grid-mobile-role">${esc(label)}</div><span>—</span><small>${esc(tr(`Floor ${cell?.role_floor || role.floor || "—"}`, `底线 ${cell?.role_floor || role.floor || "—"}`))}</small></article>`;
+    if (!cell?.applicable) return `<article class="rt-grid-cell is-unavailable"><div class="rt-grid-mobile-role">${esc(label)}</div><span class="rt-grid-unavail-dash" aria-hidden="true">—</span><small>${esc(tr(`Floor ${cell?.role_floor || role.floor || "—"}`, `底线 ${cell?.role_floor || role.floor || "—"}`))}</small></article>`;
     const ld = state.routing.ladder;
     const selected = ld.selectedCell?.tier === tier && ld.selectedCell?.role === role.id;
     const byDispatch = ld.gridView === "dispatch";
@@ -7388,7 +7410,8 @@
     const isSpot = byDispatch ? ladderPairSpot : c => c.agent_id === ld.spotlightAgent;
     // Only append a row when the spotlight is not already one of the two shown.
     const spotIdx = rows.slice(0, 2).some(isSpot) ? -1 : rows.findIndex(isSpot);
-    return `<article class="rt-grid-cell${selected ? " is-selected" : ""}" data-ladder-cell-tier="${esc(tier)}" data-ladder-cell-role="${esc(role.id)}"><button type="button" class="rt-cell-open" data-ladder-tier="${esc(tier)}" data-ladder-role="${esc(role.id)}" aria-expanded="${selected}" aria-controls="rtLadderDetail" title="${esc(tr(`Open Dispatch Now for ${tier} · ${label}`, `查看 ${tier} · ${label} 即时调度`))}"><span>${esc(label)}</span><span>${esc(tier)} ↗</span></button>
+    const openTitle = tr(`Open Dispatch Now for ${tier} · ${label}`, `查看 ${tier} · ${label} 即时调度`);
+    return `<article class="rt-grid-cell${selected ? " is-selected" : ""}" data-ladder-cell-tier="${esc(tier)}" data-ladder-cell-role="${esc(role.id)}"><button type="button" class="rt-cell-open" data-ladder-tier="${esc(tier)}" data-ladder-role="${esc(role.id)}" aria-expanded="${selected}" aria-controls="rtLadderDetail" title="${esc(openTitle)}" aria-label="${esc(openTitle)}"><span class="rt-cell-open-role">${esc(label)}</span><span class="rt-cell-open-action" aria-hidden="true"><span class="rt-cell-open-tier">${esc(tier)}</span> ↗</span></button>
       ${row(rows[0], 0)}${row(rows[1], 1)}${spotIdx > 0 ? row(rows[spotIdx], spotIdx) : ""}
       ${cell.pinned ? `<span class="rt-ladder-pin">${esc(tr(`Pinned: ${cell.pinned}`, `已固定：${cell.pinned}`))}</span>` : ""}</article>`;
   }
@@ -7431,7 +7454,12 @@
       const cols = Math.max(1, data.roles.length);
       return `<div class="rt-grid-matrix" style="--rt-role-count:${cols}"><div class="rt-grid-corner">${esc(tr("Tier / Role", "等级 / 职能"))}</div>${data.roles.map(r => `<div class="rt-grid-colhead">${esc(ladderRoleLabel(r))}</div>`).join("")}${tiers.map(tier => `<div class="rt-grid-rail rt-tier-${tier}${ld.activeTier === tier ? " is-active" : ""}"><strong>${tier}</strong><small>${ladderFootprint(data, tier, true)}</small></div>${data.roles.map(role => ladderCellHtml(data, tier, role)).join("")}`).join("")}</div>`;
     }
-    return `<div class="rt-grid-bands">${tiers.map(tier => `<details class="rt-tier-band rt-tier-${tier}${ld.activeTier === tier ? " is-active" : ""}" data-ladder-band="${tier}"${(ld.openTiers || ["L2", "L3"]).includes(tier) ? " open" : ""}><summary><strong>${tier}</strong><span class="rt-tier-footprint">${esc(ld.spotlightAgent ? ladderFootprint(data, tier) : tr(`${data.roles.filter(r => data.grid[tier]?.[r.id]?.applicable).length} dispatch roles`, `${data.roles.filter(r => data.grid[tier]?.[r.id]?.applicable).length} 个可派职能`))}</span></summary><div class="rt-tier-cells">${data.roles.map(role => ladderCellHtml(data, tier, role)).join("")}</div></details>`).join("")}</div>`;
+    return `<div class="rt-grid-bands">${tiers.map(tier => {
+      const foot = ld.spotlightAgent
+        ? ladderFootprint(data, tier)
+        : tr(`${data.roles.filter(r => data.grid[tier]?.[r.id]?.applicable).length} dispatch roles`, `${data.roles.filter(r => data.grid[tier]?.[r.id]?.applicable).length} 个可派职能`);
+      return `<details class="rt-tier-band rt-tier-${tier}${ld.activeTier === tier ? " is-active" : ""}" data-ladder-band="${tier}"${(ld.openTiers || ["L2", "L3"]).includes(tier) ? " open" : ""}><summary><strong>${tier}</strong><span class="rt-tier-footprint" title="${esc(foot)}">${esc(foot)}</span></summary><div class="rt-tier-cells">${data.roles.map(role => ladderCellHtml(data, tier, role)).join("")}</div></details>`;
+    }).join("")}</div>`;
   }
 
   function ladderDeltaBreakdown(delta) {
@@ -7561,12 +7589,15 @@
       return;
     }
     const seg = (attr, label, items, active) => `<div class="hm-seg" role="group" aria-label="${esc(label)}">${items.map(([v, txt]) => `<button type="button" ${attr}="${v}" class="${v === active ? "on" : ""}" aria-pressed="${v === active}">${esc(txt)}</button>`).join("")}</div>`;
-    const legend = [
-      tr("● Established (8+ rated)", "● 充分实测（8+ 评级）"), tr("◐ Provisional (1–7)", "◐ 初步实测（1–7）"), tr("◌ Est. (0)", "◌ 估算（0）"),
-      ...(!comp && ld.gridView === "dispatch" ? [tr("🔥 Burn discount", "🔥 临期抵扣")] : []),
-    ].map(item => `<span class="nowrap">${esc(item)}</span>`).join(" · ");
+    const legendItems = [
+      ["established", "●", tr("Established (8+ rated)", "充分实测（8+ 评级）")],
+      ["provisional", "◐", tr("Provisional (1–7)", "初步实测（1–7）")],
+      ["estimated", "○", tr("Est. (0)", "估算（0）")],
+    ].map(([grp, sym, txt]) => `<span class="nowrap"><span class="rt-ev-sym is-${grp}" aria-hidden="true">${sym}</span> ${esc(txt)}</span>`);
+    if (!comp && ld.gridView === "dispatch") legendItems.push(`<span class="nowrap">${esc(tr("🔥 Burn discount", "🔥 临期抵扣"))}</span>`);
+    const legend = legendItems.join("");
     const caption = comp || ld.gridView === "reliability"
-      ? `<p class="rt-ladder-caption"><strong>${esc(t("Confidence-adjusted reliability · 100 × p_rank"))}</strong> <span>${esc(tr("p_rank = chance of finishing within the standard timeout × lower-bound clean rate.", "p_rank = 标准时限内完成的概率 × 一次通过率的置信下限。"))}</span></p>` : "";
+      ? `<p class="rt-ladder-caption"><strong>${esc(t("Confidence-adjusted reliability · 100 × p_safe"))}</strong><span class="rt-ladder-caption-sep" aria-hidden="true"> · </span><span class="rt-ladder-formula">${esc(tr("p_safe = chance of finishing within the standard timeout × lower-bound clean rate.", "p_safe = 标准时限内完成的概率 × 一次通过率的置信下限。"))}</span></p>` : "";
     setHtml($("rtLadderControls"), (comp
       ? `<label class="rt-spotlight-label"><span>${esc(t("Task class"))}</span><select class="field" data-ladder-class>${data.roles.map(r => `<option value="${esc(r.id)}"${r.id === ladderClass(data).role.id ? " selected" : ""}>${esc(ladderRoleLabel(r))}</option>`).join("")}</select></label>${seg("data-ladder-filter", tr("Evidence filter", "证据筛选"), [["all", t("All")], ["rated", t("Rated only")]], ld.ratedOnly ? "rated" : "all")}${ladderSpotlightPill()}`
       : `${seg("data-ladder-gridview", tr("Grid view", "网格视图"), [["reliability", t("Reliability")], ["dispatch", t("Dispatch Now")]], ld.gridView)}<label class="rt-spotlight-label"><span>${esc(t("Spotlight agent"))}</span><select class="field" data-ladder-spotlight-select><option value="">${esc(tr("All", "全部模型"))}</option>${data.agents.map(a => `<option value="${esc(a.agent_id)}"${a.agent_id === ld.spotlightAgent ? " selected" : ""}>${esc(a.agent_id)}</option>`).join("")}</select></label>${ladderSpotlightPill()}`)

@@ -83,16 +83,16 @@ yf budget --brief
 <table>
   <tr>
     <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/control-zh.png"><img src="docs/images/control-zh.png" alt="控制面板与调度策略" width="100%" /></a>
-      <br /><sub><b>控制面板与调度阶梯</b></sub>
+      <a href="docs/images/ladder-desktop-zh.png"><img src="docs/images/ladder-desktop-zh.png" alt="4×5 L1–L4 阶梯网格" width="100%" /></a>
+      <br /><sub><b>4×5 阶梯网格（<code>100 × p_safe</code>）</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/ladder-mobile-zh.png"><img src="docs/images/ladder-mobile-zh.png" alt="手机端阶梯网格" width="100%" /></a>
+      <br /><sub><b>手机端阶梯网格（<code>390px</code>）</b></sub>
     </td>
     <td width="33.3%" align="center" valign="top">
       <a href="docs/images/pareto-zh.png"><img src="docs/images/pareto-zh.png" alt="角色 × 专长帕累托前沿" width="100%" /></a>
       <br /><sub><b>帕累托前沿（速度 × 质量）</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/overall-score-zh.png"><img src="docs/images/overall-score-zh.png" alt="分层能力卡片" width="100%" /></a>
-      <br /><sub><b>分层能力卡片</b></sub>
     </td>
   </tr>
   <tr>

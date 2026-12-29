@@ -1,10 +1,11 @@
 # YieldFleet Pi Adapter
 
-Thin Pi package (`adapters/pi/yieldfleet.ts` + `yieldfleet` skill) over YieldFleet's `scripts/` and `bin/aw` — zero core duplication, zero external npm runtime dependencies.
+Thin cross-platform Pi package (`adapters/pi/yieldfleet.ts` + `yieldfleet` skill) over YieldFleet's `scripts/`, `bin/aw`, and `scripts/yf_win.py` — zero core duplication, zero external npm runtime dependencies.
 
 ## Prerequisite
 
-Run `./install.sh --mode standalone` so `bin/aw` and `scripts/` are configured (or use a repo checkout directly with `python3` on `PATH`).
+- **macOS / Linux:** Run `./install.sh --mode standalone` so `yf` / `aw` and `scripts/` are installed (or use a repo checkout directly with `python3` on `PATH`).
+- **Windows:** Run `.\install.ps1 -Mode standalone` (requires Python 3.9+; `Git Bash` is only needed for `yf run` worker delegation). The Pi extension resolves `py -3` / `python` and calls `scripts/yf_win.py` natively.
 
 ## (a) Try locally (1 command)
 
@@ -24,12 +25,13 @@ pi install https://github.com/kid0114/yieldfleet
 
 Pi reads the root `package.json` `"pi"` manifest and auto-loads the extension and skill.
 
-## Commands & skill
+## Commands, Guardrail Hook & Skill
 
-- `/fleet [subcommand]` — zero-token control via `scripts/fleet-gate.py --mode slash` (bare `/fleet` opens WebUI; `/fleet status`, `budget`, `workers`, `gate ...`, etc.).
-- `/yf <budget [--brief] | plan ... | list | workers | status | workflow status>` — read-only `bin/aw` passthrough (argv-array spawn, 30s timeout, metacharacters rejected; `workers`/`status` use `/fleet`).
-- `/skill:yieldfleet` — guides the agent on budget checks, `aw plan`, disjoint `aw run` workers, `aw inspect`, and `aw workflow done`.
+- `/fleet [subcommand]` — zero-token control via `scripts/fleet-gate.py --mode slash` (bare `/fleet` opens WebUI; `/fleet status`, `budget`, `workers`, `only`, `session-only`, `exclude`, `gate ...`).
+- `/yf <budget|quota [--brief] | plan ... | list | discover [--json|--all|--harness <h>] | benchmark <list|status> [agent] [--json] | inspect <run_id> [--json] | workers | status | workflow status>` — read-only passthrough (`bench` alias supported; `--complexity-tier L0..L4` works on `plan`).
+- **`tool_call` guardrail hook** — intercepts Pi `bash` / `powershell` tool calls via `scripts/fleet-gate.py --mode hook` (fail-open, 5s timeout) to enforce focus-pool rules, per-pool/per-model scheduled time windows, and the optional English inter-agent prompt gate (`ask` shows an interactive confirm dialog when UI is available).
+- `/skill:yieldfleet` — guides the agent on dynamic economic routing, `L0–L4` tiers, `yf benchmark`, disjoint `yf run` workers, `yf inspect`, and `yf workflow done`.
 
-## Session propagation
+## Session Propagation
 
-The extension exports Pi's session ID as `ANTIGRAVITY_CONVERSATION_ID` into Pi's process environment on `session_start` / `before_agent_start`, so `aw` / `yf` (the default CLI names) invoked from Pi's bash tool inherit it. This makes `/fleet session-only` / `session-exclude`, workflow auto-binding, and WebUI Runs session grouping (`parent_conv_id`) work from Pi. An `ANTIGRAVITY_CONVERSATION_ID` already set by an outer host (e.g. Pi launched inside an Antigravity session) is never overwritten; the extension only clears the value it set itself on `session_shutdown`.
+The extension exports Pi's session ID as `ANTIGRAVITY_CONVERSATION_ID` into Pi's process environment on `session_start` / `before_agent_start` (and sets `FLEET_HOST=pi`), so `yf` / `aw` invoked from Pi's shell tool inherit it for `/fleet session-only`, workflow auto-binding, and WebUI Runs session grouping (`parent_conv_id`). An externally supplied `ANTIGRAVITY_CONVERSATION_ID` is never overwritten; the extension clears only the value it set itself on `session_shutdown`.
