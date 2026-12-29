@@ -4014,6 +4014,12 @@ def plan_for_role(budget_mod, reg_mod, role, *, specialty=None, simulate_no_burn
         winner.get('duration_model') or {}, recommended, complexity_tier)
     if timeout_budget_s is not None:
         hard_timeout = int(timeout_budget_s)
+    elif _number(winner.get('effective_timeout_s')) and winner['effective_timeout_s'] > 0:
+        hard_timeout = int(math.ceil(winner['effective_timeout_s']))
+    else:
+        override_timeout = ((policy.get('role_overrides') or {}).get(role) or {}).get('timeout_s')
+        if _number(override_timeout) and override_timeout > 0:
+            hard_timeout = int(math.ceil(override_timeout))
     command = None
     if ready:
         argv = [_cli_name(), winner['agent_id'], '<label>',
@@ -4328,6 +4334,21 @@ def run_self_tests():
         except ValueError:
             persisted_short_rejected = True
         check('P1 Timeout: persisted policy still rejects timeout_s below ten seconds', persisted_short_rejected)
+        routing_cfg_path = os.environ['AGY_ROUTING_CONFIG']
+        prior_routing_cfg = open(routing_cfg_path, 'rb').read() if os.path.exists(routing_cfg_path) else None
+        try:
+            save_policy({'role_overrides': {'project-coding': {'timeout_s': 240}}}, now=now, reg_mod=reg)
+            persisted_timeout_plan = plan_for_role(budget, reg, 'project-coding', now=now)
+        finally:
+            if prior_routing_cfg is None:
+                if os.path.exists(routing_cfg_path):
+                    os.unlink(routing_cfg_path)
+            else:
+                with open(routing_cfg_path, 'wb') as stream:
+                    stream.write(prior_routing_cfg)
+        check('P1 Timeout: persisted role_overrides timeout_s sets hard_timeout_s without a CLI budget',
+              persisted_timeout_plan['hard_timeout_s'] == 240
+              and persisted_timeout_plan['winner']['effective_timeout_s'] == 240)
         estimate_candidate = dict(billing_mode='subscription', weekly_eff_rem_pct=80, qw=2.0)
         check('L4 P0-4: measured subscription forecasts are conservative, bounded and absent for unknown/API pools',
               estimate_window_usage(estimate_candidate) == {'wk_pct': 1.0, 'h5_pct': 4.0}
@@ -7225,7 +7246,8 @@ def run_self_tests():
         for recommendation, model, expected in ((None, {}, (90, 180)), (1, {'a': 7, 'b': 1}, (60, 180)),
                                                  (3600, {'a': 7, 'b': 50000}, (300, 1200))):
             projection = copy.deepcopy(projected)
-            projection['roles']['scout']['winner'].update(recommended_timeout_s=recommendation, duration_model=model)
+            projection['roles']['scout']['winner'].update(recommended_timeout_s=recommendation, duration_model=model,
+                                                          effective_timeout_s=None)
             with patch(__name__ + '.evaluate_routing', return_value=projection):
                 bounded = plan_for_role(budget, reg, 'scout', now=now)
             check(f'plan timeout fallback/bounds handle recommendation={recommendation}',
@@ -7233,7 +7255,8 @@ def run_self_tests():
         for recommendation, model, expected in ((None, {}, (90, 600)),
                                                  (3600, {'a': 7, 'b': 50000}, (300, 1800))):
             projection = copy.deepcopy(projected)
-            projection['roles']['scout']['winner'].update(recommended_timeout_s=recommendation, duration_model=model)
+            projection['roles']['scout']['winner'].update(recommended_timeout_s=recommendation, duration_model=model,
+                                                          effective_timeout_s=None)
             with patch(__name__ + '.evaluate_routing', return_value=projection):
                 l4_plan = plan_for_role(budget, reg, 'scout', complexity_tier='L4', now=now)
                 canonical_min_override = plan_for_role(budget, reg, 'scout', now=now)

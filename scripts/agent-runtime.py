@@ -1123,9 +1123,8 @@ RESERVATION_HEARTBEAT_SEC = 60.0
 
 
 def _resolve_gpt_primary(session_dir: Optional[str] = None) -> str:
-    """Resolve dynamic GPT pins exactly like agent-delegate.sh, with legacy env fallbacks."""
-    fallback = (os.environ.get("AGENT_DELEGATE_GPT_PRIMARY")
-                or os.environ.get("AGY_GPT_PRIMARY") or "pi")
+    """Resolve dynamic GPT pins exactly like agent-delegate.sh (AGENT_DELEGATE_* env only)."""
+    fallback = os.environ.get("AGENT_DELEGATE_GPT_PRIMARY") or "pi"
     meta = _read_session_pin(session_dir)
     pinned = str((meta or {}).get("backend") or "").strip().lower()
     if pinned in ("pi", "omp"):
@@ -1143,7 +1142,7 @@ def _resolve_gpt_primary(session_dir: Optional[str] = None) -> str:
             return fallback
         if callable(active_rule):
             # Older fleet-gate exposes resolve_gpt_backend rather than the primary
-            # helper. Apply its rule exactly, while retaining the legacy AGY_* default.
+            # helper. Apply its rule exactly, retaining the AGENT_DELEGATE_* default.
             rule = active_rule(cfg, conv_id=conv_id)
             if rule:
                 agents = rule.get("agents") or []
@@ -1175,8 +1174,7 @@ def _resolve_pin(reg_mod, registry, spec, *, model_override=None, session_dir=No
     gpt_primary = _resolve_gpt_primary(session_dir=session_dir)
     aid, route, acfg, model = reg_mod._lookup_agent(
         registry, spec, model_override=model_override,
-        kimi_route=(os.environ.get("AGENT_DELEGATE_KIMI_ROUTE")
-                    or os.environ.get("AGY_KIMI_ROUTE") or "pi"),
+        kimi_route=(os.environ.get("AGENT_DELEGATE_KIMI_ROUTE") or "pi"),
         gpt_primary=gpt_primary)
     return aid, acfg, model
 
@@ -1249,10 +1247,11 @@ def _find_warm_sticky_agent(budget_mod, reg_mod, registry, runs, outcomes, works
     module_key = _derive_module_key(role, specialty, owns, module)
     root = os.environ.get("AGY_SESSION_STORE_DIR") or os.path.join(budget_mod._budget_dir(), "sessions")
     scope = str(os.environ.get("AGY_STICKY_SCOPE") or "conversation").strip().lower()
-    conv = "" if scope == "workspace" else str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    raw_conv = str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    conv = "" if scope == "workspace" else raw_conv
     agents, routes = registry.get("agents") or {}, registry.get("routes") or {}
     routing = _load_sibling("agent-routing.py", "rt_warm_routing")
-    ev = _effective_budget(budget_mod, reg_mod, routing, registry, now, conv_id=conv or None)
+    ev = _effective_budget(budget_mod, reg_mod, routing, registry, now, conv_id=raw_conv or None)
     focus_rule = routing._normalize_gate_rule(ev.get("gate_rule") or ev.get("gate_pool"))
     if focus_rule and focus_rule["expires_at"] is not None and focus_rule["expires_at"] <= now:
         focus_rule = None
@@ -1504,7 +1503,9 @@ def cmd_run(
             effective_specialty = args.specialty or (
                 (run_policy.get("role_overrides") or {}).get(role) or {}).get("specialty") or ""
             explicit = args.agent or (pinned_meta.get("agent_id") if pinned_meta else None)
-            if not explicit and not args.session and not getattr(args, "fresh", False):
+            has_policy_pin = (run_policy.get("mode") in ("guided", "manual")
+                              and bool(((run_policy.get("role_overrides") or {}).get(role) or {}).get("pin")))
+            if not has_policy_pin and not explicit and not args.session and not getattr(args, "fresh", False):
                 warm = _find_warm_sticky_agent(
                     budget_mod, reg_mod, reg_data, runs, outcomes, workspace, role, effective_specialty,
                     args.owns or [], getattr(args, "module", None), now,
@@ -1530,7 +1531,7 @@ def cmd_run(
             auto_selected = not explicit
             ordered = list(admission_decision.get("ordered_candidates") or [])
             winner = plan.get("winner") or {}
-            if plan.get("policy_mode") in ("guided", "manual"):
+            if auto_selected and plan.get("policy_mode") in ("guided", "manual"):
                 source = winner.get("source")
                 if (source == "pin_blocked_gate"
                         or (not winner.get("pair_id") and winner.get("pinned_unavailable_reason"))):
@@ -2086,6 +2087,15 @@ def run_self_tests() -> int:
     explicit_role = captured_admit(["--write"], "--role", "review")[1].get("role")
     check("P1-E08: omitted pin role follows write/eng, read-only and quick inference",
           inferred_roles == [expected for _, expected in role_cases] and explicit_role == "review")
+    alias_role_cases = [
+        (["--engineering", "--stateless"], "project-coding"),
+        (["--preset", "engineering"], "project-coding"),
+        (["--preset", "quick"], "scout"),
+        (["--preset", "quick", "--write"], "fast-task"),
+    ]
+    check("P1-E08: admit-pin infers engineering/preset roles identically to agent-delegate.sh",
+          [captured_admit(tail)[1].get("role") for tail, _ in alias_role_cases]
+          == [expected for _, expected in alias_role_cases])
 
     with tempfile.TemporaryDirectory(dir=os.environ.get("AGY_SCRATCH") or "/tmp") as pin_td:
         fresh_dir = os.path.join(pin_td, "fresh")
@@ -2139,11 +2149,15 @@ def run_self_tests() -> int:
             env.pop("AGENT_DELEGATE_KIMI_ROUTE", None)
             with patch(__name__ + "._load_sibling", side_effect=OSError("gate unavailable")):
                 _resolve_pin(fake_reg, {}, "gpt")
+        with patch.dict(os.environ, {"AGENT_DELEGATE_GPT_PRIMARY": "omp", "AGENT_DELEGATE_KIMI_ROUTE": "cli"}):
+            with patch(__name__ + "._load_sibling", side_effect=OSError("gate unavailable")):
+                _resolve_pin(fake_reg, {}, "gpt")
         check("P0-1B: pin routes prefer AGENT_DELEGATE_* and resolve active GPT backend through fleet-gate",
               lookup_calls[0]["kimi_route"] == "cli" and lookup_calls[0]["gpt_primary"] == "omp")
-        check("P0-1B: pinned session backend outranks gate/env and legacy AGY_* fallbacks remain supported",
-              lookup_calls[1]["gpt_primary"] == "pi" and lookup_calls[2]["gpt_primary"] == "omp"
-              and lookup_calls[2]["kimi_route"] == "cli")
+        check("P0-1B: pinned session backend outranks gate/env and legacy AGY_* vars are ignored",
+              lookup_calls[1]["gpt_primary"] == "pi" and lookup_calls[2]["gpt_primary"] == "pi"
+              and lookup_calls[2]["kimi_route"] == "pi" and lookup_calls[3]["gpt_primary"] == "omp"
+              and lookup_calls[3]["kimi_route"] == "cli")
 
     check("L4 E08: orphaned start rows classified lost never occupy the recovery probe",
           not has_active_recovery_probe([{"ev": "start", "status": "lost", "exit_class": "lost"}])
@@ -2877,6 +2891,22 @@ def run_self_tests() -> int:
             check("P1 Regression #1: guided/manual run admits the exact plan winner pair, not raw ordered_candidates[0]",
                   manual_pin_run[0] == 0 and manual_pin_run[1]['agent'] == pin_candidate['agent_id']
                   and manual_thinking == pin_candidate.get('thinking', ''))
+            warm_other_agent = next(c['agent_id'] for c in ordered_for_pin
+                                    if c['agent_id'] != pin_candidate['agent_id'])
+            policy_pin_warm_results = []
+            for pmode in ('guided', 'manual'):
+                reset_store()
+                rtmod.save_policy({'mode': pmode, 'role_overrides': {
+                    'project-coding': {'pin': pin_candidate['pair_id']}}}, reg_mod=rmod)
+                with patch(__name__ + '._find_warm_sticky_agent',
+                           return_value=(warm_other_agent, 'high')) as warm_pin_mock:
+                    pin_vs_warm_run = admitted_run(fresh=False, timeout=1200)
+                policy_pin_warm_results.append(
+                    pin_vs_warm_run[0] == 0 and not warm_pin_mock.called
+                    and pin_vs_warm_run[1] is not None
+                    and pin_vs_warm_run[1]['agent'] == pin_candidate['agent_id'])
+            check("P1 Regression #1: guided/manual policy pin beats and skips a different warm sticky session",
+                  policy_pin_warm_results == [True, True])
             fallback_winner_results = []
             for fallback_source in ('pin_fallback_cooldown', 'pin_fallback_time_window'):
                 reset_store()
@@ -2895,6 +2925,11 @@ def run_self_tests() -> int:
             check("P1 Regression #1: pin_blocked_gate fails closed with exit 3 and no delegate substitution",
                   blocked_pin_run[0] == 3 and blocked_pin_run[1] is None
                   and 'planned pin is unavailable' in blocked_pin_run[2])
+            reset_store()
+            explicit_unrelated_run = admitted_run(agent=warm_other_agent, timeout=1200)
+            check("P1 Regression #1: explicit --agent override is never vetoed by an unrelated blocked policy pin",
+                  explicit_unrelated_run[0] == 0 and explicit_unrelated_run[1] is not None
+                  and explicit_unrelated_run[1]['agent'] == warm_other_agent)
             rtmod.save_policy({'mode': 'auto', 'deny_agents': [], 'role_overrides': {
                 'project-coding': {'pin': None}}}, reg_mod=rmod)
 
@@ -3148,6 +3183,37 @@ def run_self_tests() -> int:
                         os.unlink(gate_path)
                 check("P1-WarmSession: active only/exclude gate rules reject an excluded warm sticky identity",
                       gate_warm_results == [None, None])
+                ws_warm_root = os.path.join(td, "l4-ws-warm-slots")
+                with patch.dict(os.environ, {"AGY_SESSION_STORE_DIR": ws_warm_root,
+                                             "ANTIGRAVITY_CONVERSATION_ID": "l4-warm-conv",
+                                             "AGY_STICKY_SCOPE": "workspace"}):
+                    ws_slot = _prepare_sticky_slot(
+                        bmod, [], {}, warm_workspace, "project-coding", "", ["app.py"], "l4-module",
+                        "sol", "write", l4_registry["agents"]["sol"]["model"], rmod,
+                        l4_registry["agents"], l4_registry["routes"])
+                    _safe_atomic_write_text(os.path.join(ws_slot["sticky_dir"], "meta.json"), json.dumps({
+                        "agent_id": "sol", "status": "ready", "turns": 1, "thinking": "high",
+                        "workspace": warm_workspace, "mode": "write",
+                        "model": l4_registry["agents"]["sol"]["model"]}))
+                    _record_sticky_result(ws_slot, warm_workspace, "project-coding",
+                                          l4_registry["agents"]["sol"]["model"], 0, "r_l4_ws_warm", "sol", False)
+                    os.close(ws_slot["lock_fd"])
+                    with open(gate_path, "w", encoding="utf-8") as stream:
+                        json.dump({"session_only": {"l4-warm-conv": {
+                            "agents": ["pi"], "mode": "exclude", "expires_at": None}}}, stream)
+                    try:
+                        ws_blocked_lookup = original_warm_lookup(
+                            bmod, rmod, l4_registry, [], {}, warm_workspace, "project-coding", "", ["app.py"],
+                            "l4-module", time.time(), "", policy=rtmod.load_policy(rmod))
+                        with patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "other-ws-conv"}):
+                            ws_other_lookup = original_warm_lookup(
+                                bmod, rmod, l4_registry, [], {}, warm_workspace, "project-coding", "", ["app.py"],
+                                "l4-module", time.time(), "", policy=rtmod.load_policy(rmod))
+                    finally:
+                        if os.path.exists(gate_path):
+                            os.unlink(gate_path)
+                check("P1-WarmSession: AGY_STICKY_SCOPE=workspace still applies session-scoped gate rules to warm slots",
+                      ws_blocked_lookup is None and ws_other_lookup is not None and ws_other_lookup[0] == "sol")
             reset_store()
 
             rc_hard, argv_hard = delegate_argv(specialty="backend-systems", timeout=120)
@@ -4100,8 +4166,9 @@ def main(argv=None) -> int:
             opts.add_argument("-m", "--model")
             opts.add_argument("-s", "--session")
             for flag in ("--json", "--quiet", "--fleet-only", "--is-resume",
-                         "--quick", "--ephemeral", "--eng", "--write", "--read-only"):
+                         "--quick", "--ephemeral", "--eng", "--engineering", "--write", "--read-only"):
                 opts.add_argument(flag, action="store_true")
+            opts.add_argument("--preset", default="")
             forwarded, _ = opts.parse_known_args(flags)
             for field in ("timeout", "role", "model"):
                 if getattr(forwarded, field) is not None:
@@ -4111,8 +4178,11 @@ def main(argv=None) -> int:
             args.session = forwarded.session
             args.is_resume = args.is_resume or _session_has_prior_turns(forwarded.session)
         if args.role is None:
-            write = bool(args.delegate_args and (forwarded.write or forwarded.eng) and not forwarded.read_only)
-            quick = bool(args.delegate_args and forwarded.quick)
+            preset = (forwarded.preset or "").strip().lower() if args.delegate_args else ""
+            is_eng = bool(forwarded.eng or forwarded.engineering or preset == "engineering") if args.delegate_args else False
+            is_quick = bool(forwarded.quick or preset == "quick") if args.delegate_args else False
+            write = bool(args.delegate_args and (forwarded.write or is_eng) and not forwarded.read_only)
+            quick = bool(args.delegate_args and is_quick)
             args.role = (("fast-task" if quick else "project-coding") if write
                          else ("scout" if quick else "review"))
         if args.timeout <= 0:
