@@ -15,10 +15,11 @@
   <img src="https://img.shields.io/badge/Platforms-macOS%2C%20Linux%20%26%20Windows-lightgrey.svg" alt="macOS, Linux & Windows" />
   <img src="https://img.shields.io/badge/Dependencies-Zero%20External-brightgreen.svg" alt="Zero External Deps" />
   <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX-DO-e5a00d?style=flat-square" alt="LINUX DO" /></a>
+  <a href="docs/QQ-GROUP.md"><img src="https://img.shields.io/badge/QQ%E7%BE%A4-1055633829-12B7F5" alt="QQ 交流群 1055633829" /></a>
 </p>
 
 <p>
-  <a href="README.md">English</a> · <b>简体中文</b> · <a href="docs/README.md">文档与截图索引</a> · <a href="docs/METRICS_AND_CHARTS.md">指标规范</a> · <a href="https://github.com/kid0114/agy-fleet-paper">技术报告</a>
+  <a href="README.md">English</a> · <b>简体中文</b> · <a href="docs/README.md">文档与截图索引</a> · <a href="docs/METRICS_AND_CHARTS.md">指标规范</a> · <a href="https://github.com/kid0114/agy-fleet-paper">技术报告</a> · <a href="docs/QQ-GROUP.md">QQ 群 1055633829</a>
 </p>
 
 <p>

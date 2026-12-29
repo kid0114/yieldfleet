@@ -13,6 +13,7 @@ This index organizes YieldFleet's technical references, architecture notes, and 
 | [`../README.md`](../README.md) | English overview, Quickstart (`macOS / Linux / Windows`), CLI quota matrix, routing economics, `L0` + `yf benchmark`, and launch benchmarks |
 | [`../README_zh.md`](../README_zh.md) | Simplified Chinese overview mirroring `README.md` |
 | [`METRICS_AND_CHARTS.md`](METRICS_AND_CHARTS.md) | Complete specification of Expected Cost (EC), Pareto planes, Bayesian capability posteriors, Execution Reliability, and WebUI chart calculations |
+| [`QQ-GROUP.md`](QQ-GROUP.md) | Community QQ group (`1055633829`) and QR code |
 | [`../defaults/benchmark_probes.json`](../defaults/benchmark_probes.json) | Versioned `L0–L4` capability-boundary micro-benchmark probe pack, scoring rules, and living-benchmark references (`AA Coding Agent Index v2.1`, `LiveBench 2.0`, `SWE-bench Pro`, `Terminal-Bench`) |
 | [`../defaults/routing.json`](../defaults/routing.json) | Default routing policy parameters, `L0–L4` tier bands, burn floors, and role/specialty settings |
 | [`../install.sh`](../install.sh) | POSIX installer (`--mode standalone` / `--mode agy-plugin`, `--dry-run`, `--uninstall`, `--purge`) |
