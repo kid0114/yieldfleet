@@ -4,7 +4,7 @@
 
 **Keep your CLIs. Route every task smarter.**
 
-Your coding subscriptions reset every 5 hours and every week — unused quota vanishes. YieldFleet drops directly into **Google Antigravity**, **Pi**, and the official CLIs you already use (Claude Code, OpenAI Codex CLI, Kimi, OMP, Muse) with **zero client fork and zero API proxy**, dynamically routing every task using rolling quota headroom, live Bayesian quality (`p_rank`), warm KV-cache sticky sessions, cross-family code review, `L0–L4` capability-boundary probing, and a desktop/mobile WebUI. Pure Python 3.9+ standard library, zero external dependencies.
+Your coding subscriptions run on rolling 5-hour/weekly/biweekly/monthly quota limits — unused headroom vanishes at reset, and hard tasks too often land on weak models. YieldFleet drops into Google Antigravity (`agy`), Pi (`pi-package`), Claude Code, OpenAI Codex CLI, Kimi, OMP, and Muse on macOS, Linux, and Windows 11 with pure Python 3.9+ stdlib, zero client fork, and zero API proxy. It combines dynamic economic routing (`p_rank`, `EC`), warm KV-cache sticky sessions, cross-family review, `L0–L4` + opt-in `Lx` capability probing, live zero-key leaderboards (`Terminal-Bench`, `AA Coding`, `LiveBench 2.0`), and a LAN/TUN mobile WebUI so every task goes to the right model before quota expires.
 
 <sub>Plugin-Level &amp; Non-Invasive &nbsp;|&nbsp; Dynamic Economic Routing &nbsp;|&nbsp; Antigravity Plugin · Pi Package · Standalone CLI &nbsp;|&nbsp; macOS · Linux · Windows 11</sub>
 
@@ -23,14 +23,12 @@ Your coding subscriptions reset every 5 hours and every week — unused quota va
 </p>
 
 <p>
-  <a href="#highlights">Highlights</a> ·
-  <a href="#screenshots">Screenshots</a> ·
   <a href="#quickstart">Quickstart</a> ·
-  <a href="#cli-quota-collection-matrix">Quota Matrix</a> ·
-  <a href="#routing-economics--safety">Economics</a> ·
-  <a href="#capability-testing-l0--yf-benchmark">Benchmarks</a> ·
-  <a href="#mobile--remote-webui">Mobile &amp; TUN</a> ·
-  <a href="#technical-report">Paper</a>
+  <a href="#why-yieldfleet">Why YieldFleet</a> ·
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#how-it-compares">How It Compares</a> ·
+  <a href="#deep-engineering-reference">Deep Engineering</a> ·
+  <a href="#technical-report--field-notes">Paper &amp; Metrics</a>
 </p>
 
 <br />
@@ -43,91 +41,6 @@ Your coding subscriptions reset every 5 hours and every week — unused quota va
 ---
 
 > **Primary reference runtime:** Most day-to-day testing and live experiments run inside **Google Antigravity** (`agy` CLI / Desktop / Remote Control), where all plugin hooks (`PreInvocation`, `PreToolUse` check-in timeout override & English gate, `PostToolUse`, and `Stop` native telemetry sync) are active end-to-end. Pi (`adapters/pi/yieldfleet.ts`) and standalone CLI modes are supported adapters; Pi's synchronous `tool_call` hook enforces focus-pool, time-window, and language gates, without Antigravity's async `NotificationTimeoutSeconds` timer override.
-
-**Start with automatic routing** (`yf` and `aw` are interchangeable):
-
-```bash
-yf run --role project-coding --owns scripts/ -- "Implement feature X."
-yf run --role review -- "Review the current changes."
-yf plan --role project-coding
-yf budget --brief
-```
-
-`run` selects and executes; `plan` previews the exact same decision policy without spawning a worker. Explicit pins such as `yf sol -- "Implement feature X."` are overrides: they keep the requested agent or return an admission error — never silently substitute another model.
-
-## What "Plugin-Level Dynamic Economics" Means
-
-- **Plugin-level (non-invasive drop-in):** Not an Electron desktop app, not an IDE fork, and not an HTTP proxy. YieldFleet installs directly as a lightweight **plugin** inside Google Antigravity (`agy-fleet`), a native Pi Package (`yieldfleet`), or a standalone CLI (`yf` / `aw`) invoking the official CLIs already authenticated on your machine — zero runtime bloat, zero traffic forwarding.
-- **What "Dynamic" means (four live axes, zero static tables):**
-  1. **Dynamic capability (`p_rank`):** Starts from calibrated priors and updates online via Bayesian posteriors from real outcomes (`clean` / `rework` / `takeover` / `fail`), latency, and timeout rates — stronger arms earn more work; degrading ones step back automatically.
-  2. **Dynamic economics (rolling window `λ`):** Each pool's effective cost continuously adjusts with live headroom — tightening as 5h burst drops (`50% → 20%`) and relaxing as expiring weekly/biweekly/monthly surplus nears reset (`h_equiv`), rather than chasing static per-token API list prices.
-  3. **Dynamic latency & timeout calibration:** Estimated duration and wait-time cost update from observed completion times, while workload-level calibration (`g_role ∈ [1.0, 2.5]`) raises expected latency automatically when real tasks consistently run longer than prior estimates; at runtime, `--dynamic-timeout` extends while steps progress and cuts silent stalls early.
-  4. **Dynamic workflow combos:** Cross-family review and `orchestrator → executor → reviewer` combinations adapt online from your actual ledger instead of hard-coding one model pair forever.
-- **Why "YieldFleet" (yield management, not DeFi):** Unused subscription quota expires at reset with zero carryover. *Yield* means airline/hotel-style perishable-capacity management — turning paid subscription time windows into finished engineering work before reset — and *Fleet* is the mix of local coding-agent CLIs coordinated together.
-
-## Highlights
-
-- **Multi-dimensional evaluation (no opaque black-box score):** View every model across three 2D Pareto planes, per-tier capability cards, Expected Cost (EC) breakdowns, and Bayesian prior → posterior drift — with sample count and tier coverage shown separately. The selected-class headline is unblended `100 × p_rank` (uncertainty-adjusted reliability), alongside **`Established · Provisional · Est.`** evidence markers (8+ rated · 1–7 rated · 0 rated).
-- **Zero cold-start lockout (`p_rank` vs `p_safe`) & exact-arm cross-account pooling:** Newly registered unrated models start from calibrated role/tier priors (`p_rank`) instead of being scored as zero or locked behind conservative bounds (`p_safe`). Identical model/thinking arms across linked accounts share empirical quality evidence while preserving harness-local health and duration adaptation.
-- **Scale-invariant pacing across 7d, 14d, and 30d cycles:** Weekly, biweekly (`336h`), and monthly (`720h`) subscription clocks normalize onto a canonical `168h` equivalent curve (`h_equiv`), paired with divide-and-conquer reset buckets (`0–6` day buckets inside 7 days; coarse `6.6 / 6.7 / 6.8` weekly tiers beyond 7 days) so distant monthly resets never churn day by day.
-- **Additive `L0` Lookup tier & opt-in `yf benchmark`:** Separate pure lookup, doc/book search, and log summarization (`L0`) from coding and review floors (`L1–L4`), and optionally probe new models with a deterministic local micro-benchmark pack grounded in `agy-fleet-paper` and rolling living benchmarks.
-- **Native Windows 11, macOS & Linux:** Full native Windows support via `install.ps1`, `bin/yf.cmd` / `bin/aw.cmd`, Win32 `LockFileEx`, `WinJobObject` / `taskkill /T`, physical-vs-tunnel `ipconfig` classification, and direct Node shim execution — alongside POSIX `install.sh` and pure XDG standalone isolation (no `~/.gemini` created in standalone mode).
-- **Lifecycle hygiene & pool controls:** Automatic zero-enabled-agent pool demotion (shows `No enabled agents`, preserves raw telemetry, drops `EXPIRING` priority), Discover `Inactive / Unsubscribed` detection with `Disable pool`, `Re-check disabled`, and `Re-enable pool` actions, `awaiting_clock` / `Start clock` trigger for untouched Antigravity pools, and 6-hour `allowance_unavailable` backoff for unsubscribed CLIs.
-- **Warm KV-cache affinity, write safety & 500k context cap:** Per-module sticky sessions (`--module` or inferred from `--owns`, opt out with `--fresh`) reuse warm caches for 24h and auto-rotate on 8 turns, **`min(500k, 80% window)` hard context cap** (120k soft limit on large-window models), branch switches, errors, or lock contention. Safe Turn-1 quota errors fail over once automatically; touched files or Turn 2+ exit **`75` (`HANDOFF_REQUIRED`)**.
-- **Cross-family review, dynamic timeouts & headless auto-archiving:** Reviews route to a different model family with a 2-round cap. Activity-aware `--dynamic-timeout` extends while output/tool steps advance and terminates silent stalls early. Headless `agy` worker conversations auto-label and auto-archive (transcripts preserved in Archive) so your main chat sidebar stays clean.
-- **Scheduled time windows per pool or model:** Assign weekday, clock-time, and timezone rules to specific quota pools or individual models directly from the Control tab — either **block during window** or **allow only in window** (live `Blocked now` badges appear on the quota overview when restricted).
-- **Optional enforced-English inter-agent gate (`/fleet gate`):** Off by default; enable with `/fleet gate on` (policies: `ask`, `auto`, or `deny`) to enforce natural English strictly on agent-to-agent briefs at **zero model tokens**, while keeping your own chat in any preferred language. Reduces non-ASCII token overhead and keeps instructions consistent across English-dominant models (an ergonomic and consistency setting, not a vendor-policy guarantee).
-
-## Screenshots
-
-See the [**full 16-pair EN/ZH gallery & docs index (`docs/README.md`)**](docs/README.md) for every view including Expected Cost breakdowns, Bayesian replay, Combos flow/scatter, Usage Heatmap, and Agent Registration Drawer.
-
-<table>
-  <tr>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/ladder-desktop-en.png"><img src="docs/images/ladder-desktop-en.png" alt="4x5 L1-L4 Dispatch Ladder Grid" width="100%" /></a>
-      <br /><sub><b>4×5 Dispatch Ladder (<code>100 × p_safe</code>)</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/ladder-mobile-en.png"><img src="docs/images/ladder-mobile-en.png" alt="Mobile Dispatch Ladder Bands" width="100%" /></a>
-      <br /><sub><b>Mobile Dispatch Ladder (<code>390px</code>)</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/pareto-en.png"><img src="docs/images/pareto-en.png" alt="Role x Specialty Pareto Frontier" width="100%" /></a>
-      <br /><sub><b>Pareto Frontier (Speed × Quality)</b></sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/runs-en.png"><img src="docs/images/runs-en.png" alt="Live Worker Runs and Dynamic Timeouts" width="100%" /></a>
-      <br /><sub><b>Live Runs &amp; Dynamic Timeouts</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/combos-en.png"><img src="docs/images/combos-en.png" alt="Multi-Agent Combos Flow" width="100%" /></a>
-      <br /><sub><b>Multi-Agent Combos Flow</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/mobile-budget-en.png"><img src="docs/images/mobile-budget-en.png" alt="Mobile Quota View" width="100%" /></a>
-      <br /><sub><b>Mobile Quota View (LAN / TUN)</b></sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/guardrails-en.png"><img src="docs/images/guardrails-en.png" alt="Scheduled Time Windows and English Gate" width="100%" /></a>
-      <br /><sub><b>Time Windows &amp; English Gate</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/ec-breakdown-en.png"><img src="docs/images/ec-breakdown-en.png" alt="5-Component Expected Cost Breakdown" width="100%" /></a>
-      <br /><sub><b>Expected Cost (EC) Breakdown</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/agents-drawer-en.png"><img src="docs/images/agents-drawer-en.png" alt="Role-First Agent Registration Drawer" width="100%" /></a>
-      <br /><sub><b>Role-First Agent Drawer</b></sub>
-    </td>
-  </tr>
-</table>
-
-> **Environment & branding note:** Screenshots come from daily dogfooding with Google Antigravity as the main orchestrator, so the top-left brand displays `agy-yfleet`. It adapts automatically to your host: `pi-yfleet` under Pi, `<host>-yfleet` via `FLEET_HOST`, or `YieldFleet` in standalone CLI mode.
 
 ## Quickstart
 
@@ -183,23 +96,106 @@ Inside Pi, use `/fleet`, `/yf`, and `/skill:yieldfleet`.
 
 **First-time setup:** Run `yf discover --json` to detect installed CLIs and native thinking levels, then keep only the subscriptions you hold in `agents.json` (or manage them from the WebUI **Agents** tab).
 
-## CLI Quota Collection Matrix
+**Start with automatic routing** (`yf` and `aw` are interchangeable):
 
-Quota collection runs on demand with **zero background polling and zero third-party proxy**. Credentials are never forwarded to any third-party server or persisted in ledgers.
+```bash
+yf run --role project-coding --owns scripts/ -- "Implement feature X."
+yf run --role review -- "Review the current changes."
+yf plan --role project-coding
+yf budget --brief
+```
 
-| Pool / CLI | Collection Path | Reset / Edge-State Handling |
-|---|---|---|
-| `agy` / `agy-3p` (`Antigravity`) | Official `agy usage --json` CLI (single active account, 0 LLM tokens) | Untouched pools with no reset timestamp show **`awaiting_clock`** with an explicit **`Start clock`** action |
-| `claude` (`Claude Code`) | Official `claude -p /usage --output-format json --no-session-persistence --model haiku --tools ""` | Supports `5h` and weekly windows; optional scheduled time windows |
-| `omp` (`OMP`) | Official `omp usage --json --redact` CLI | Reports provider windows including monthly/biweekly cycle durations when returned |
-| `muse` (`Muse`) | Official `muse usage --json` CLI | Structured `no_allowance` / `server_sent_no_usage` sets **`allowance_unavailable`** with 6h collector backoff |
-| `gpt-pi` (`Pi` / `openai-codex`) | `pi auth print-bearer-token --provider openai-codex` → direct HTTPS `wham/usage` (redirects blocked) | Separate billing pool from `gpt-omp` unless explicitly linked |
-| `codex` (`Codex CLI`) | Local `$CODEX_HOME/auth.json` (`~/.codex/auth.json`) `access_token` → direct HTTPS `wham/usage` (redirects blocked) | Skips `auth_mode == "apikey"` automatically |
-| Pools with missing reset / disabled agents | Local state + `RESET_UNKNOWN` / `No enabled agents` guards | `RESET_UNKNOWN` earns zero expiry discount; zero-enabled-agent pools keep telemetry but demote to last |
+`run` selects and executes; `plan` previews the exact same decision policy without spawning a worker. Explicit pins such as `yf sol -- "Implement feature X."` are overrides: they keep the requested agent or return an admission error — never silently substitute another model.
 
-Automated usage remains subject to each provider's terms of service.
+## Why YieldFleet
 
-## Routing Economics & Safety
+- **See what’s expiring before it vanishes** — Rolling `5h/7d/14d/30d` headroom drives a continuous pacing curve (`λ`, `h_equiv`) that blends 5h scarcity (`50% → 20%`) into a `5h guard` separate from weekly `EXPIRING` surplus, so expiring quota gets used without burning burst limits.
+- **Never burns weak models on hard work. Never silently swaps what you pinned.** — A healthy-anchor quality gate enforces absolute `p_rank` burn floors (`L1 0.58`, `L2 0.68`, `L3 0.75`, `L4 0.80`); explicit pins run the agent you named or return an admission error, with a one-line facts-only notice on guarded pins.
+- **Learns from your runs, not benchmark tweets** — Bayesian `p_rank` updates online from real outcomes, latency, and timeouts, with `Established · Provisional · Est.` evidence labels and sample counts shown separately; workload latency calibration (`g_role ∈ [1.0, 2.5]`) and `--dynamic-timeout` adapt to how long your tasks actually take.
+- **Live leaderboards anchor new models (`0` routing weight)** — Zero-key snapshots from `Terminal-Bench`, `AA Coding`, and `LiveBench 2.0` auto-fetch with `24h` conditional refresh (`ETag`) and unrated-only matching, alongside opt-in `L0–L4` local probes and frontier `Lx` capability probes.
+- **Warm caches, safe writes & 2-round cross-family review** — 24h sticky sessions reuse warm KV caches under a `min(500k, 80%)` context cap and rotate safely on branch switches, errors, or lock contention; clean Turn-1 quota errors fail over once, while touched files or Turn 2+ exit `75` (`HANDOFF_REQUIRED`) and reviews go to a different model family (2-round cap).
+- **Guardrails you control** — Per-pool and per-model scheduled time windows, an optional zero-token `/fleet gate` English check for inter-agent briefs, and pool lifecycle hygiene (`No enabled agents` demotion, `Inactive / Unsubscribed` cleanup, `awaiting_clock` clock activation).
+- **Leave your desk, keep watching the fleet** — A loopback-first WebUI with time-limited pairing codes for LAN / `TUN` mobile access, running natively on macOS, Linux, and Windows 11 with zero external dependencies.
+
+## Screenshots
+
+See the [**full 16-pair EN/ZH gallery & docs index (`docs/README.md`)**](docs/README.md) for every view including Expected Cost breakdowns, Bayesian replay, Combos flow/scatter, Usage Heatmap, and Agent Registration Drawer.
+
+<table>
+  <tr>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/ladder-desktop-en.png"><img src="docs/images/ladder-desktop-en.png" alt="4x5 L1-L4 Dispatch Ladder Grid" width="100%" /></a>
+      <br /><sub><b>4×5 Dispatch Ladder (<code>100 × p_safe</code>)</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/ladder-mobile-en.png"><img src="docs/images/ladder-mobile-en.png" alt="Mobile Dispatch Ladder Bands" width="100%" /></a>
+      <br /><sub><b>Mobile Dispatch Ladder (<code>390px</code>)</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/pareto-en.png"><img src="docs/images/pareto-en.png" alt="Role x Specialty Pareto Frontier" width="100%" /></a>
+      <br /><sub><b>Pareto Frontier (Speed × Quality)</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/runs-en.png"><img src="docs/images/runs-en.png" alt="Live Worker Runs and Dynamic Timeouts" width="100%" /></a>
+      <br /><sub><b>Live Runs &amp; Dynamic Timeouts</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/combos-en.png"><img src="docs/images/combos-en.png" alt="Multi-Agent Combos Flow" width="100%" /></a>
+      <br /><sub><b>Multi-Agent Combos Flow</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/mobile-budget-en.png"><img src="docs/images/mobile-budget-en.png" alt="Mobile Quota View" width="100%" /></a>
+      <br /><sub><b>Mobile Quota View (LAN / TUN)</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/guardrails-en.png"><img src="docs/images/guardrails-en.png" alt="Scheduled Time Windows and English Gate" width="100%" /></a>
+      <br /><sub><b>Time Windows &amp; English Gate</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/ec-breakdown-en.png"><img src="docs/images/ec-breakdown-en.png" alt="5-Component Expected Cost Breakdown" width="100%" /></a>
+      <br /><sub><b>Expected Cost (EC) Breakdown</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/agents-drawer-en.png"><img src="docs/images/agents-drawer-en.png" alt="Role-First Agent Registration Drawer" width="100%" /></a>
+      <br /><sub><b>Role-First Agent Drawer</b></sub>
+    </td>
+  </tr>
+</table>
+
+> **Environment & branding note:** Screenshots come from daily dogfooding with Google Antigravity as the main orchestrator, so the top-left brand displays `agy-yfleet`. It adapts automatically to your host: `pi-yfleet` under Pi, `<host>-yfleet` via `FLEET_HOST`, or `YieldFleet` in standalone CLI mode.
+
+## How It Compares
+
+YieldFleet, workbenches like Kettu, and API gateways solve complementary layers of the stack — many setups use them together:
+
+| Aspect | YieldFleet | Workbenches (Kettu) | API Gateways (magpie / LiteLLM / OpenRouter) |
+|---|---|---|---|
+| Layer & footprint | Plugin-level dynamic economic scheduler + Python 3.9+ stdlib CLI and local WebUI (no Electron, no pip deps) | Desktop and mobile multi-CLI workspace apps (macOS, Windows, Linux, mobile & web clients) | Local or hosted HTTP proxy service (multi-account subscription proxies like magpie; API gateways like LiteLLM / OpenRouter) |
+| Core question answered | *Which subscription pool and model should run this task right now?* | *Where do I launch, watch, and steer all my agent sessions side by side?* | *Which account, key, or upstream provider should this HTTP request go to?* |
+| Model & pool assignment | Automatic online selection (`p_rank` + live rolling-window pacing `λ` + burn floors) across 5h/7d/14d/30d subscription pools | Primarily chosen by you per session or workspace; works alongside agent CLIs and routing plugins | Caller-specified model, or gateway-side account pooling, price, and fallback routing rules |
+| Invocation path | Invokes official authenticated CLIs locally — zero client fork, zero API proxy | Manages local CLI processes, terminals, and workspaces/sessions | Intercepts and forwards HTTP API traffic through a proxy base URL |
+| Context & cache reuse | 24h sticky warm sessions (`min(500k, 80%)` cap) + KV-cache affinity | Session and workspace continuity per CLI session | Provider prompt caching and session affinity depend on the upstream/gateway |
+| Safety & review | Turn-1 failover, `--owns` scope, exit `75` (`HANDOFF_REQUIRED`), 2-round cross-family review | Interactive approvals, diff/terminal views, human-in-the-loop steering | Request retries, timeouts, rate limits, and key/account quotas |
+
+They compose naturally: a workbench like Kettu is a polished daily multi-agent window, YieldFleet schedules subscription-backed delegation inside Antigravity or Pi without touching API traffic, and an API gateway fits when you want metered or multi-account HTTP routing.
+
+## Deep Engineering Reference
+
+<details><summary><b>Deep Dive: What "Plugin-Level Dynamic Economics" Means &amp; Routing Math</b></summary>
+
+- **Plugin-level (non-invasive drop-in):** Not an Electron desktop app, not an IDE fork, and not an HTTP proxy. YieldFleet installs directly as a lightweight **plugin** inside Google Antigravity (`agy-fleet`), a native Pi Package (`yieldfleet`), or a standalone CLI (`yf` / `aw`) invoking the official CLIs already authenticated on your machine — zero runtime bloat, zero traffic forwarding.
+- **What "Dynamic" means (four live axes, zero static tables):**
+  1. **Dynamic capability (`p_rank`):** Starts from calibrated priors and updates online via Bayesian posteriors from real outcomes (`clean` / `rework` / `takeover` / `fail`), latency, and timeout rates — stronger arms earn more work; degrading ones step back automatically.
+  2. **Dynamic economics (rolling window `λ`):** Each pool's effective cost continuously adjusts with live headroom — tightening as 5h burst drops (`50% → 20%`) and relaxing as expiring weekly/biweekly/monthly surplus nears reset (`h_equiv`), rather than chasing static per-token API list prices.
+  3. **Dynamic latency & timeout calibration:** Estimated duration and wait-time cost update from observed completion times, while workload-level calibration (`g_role ∈ [1.0, 2.5]`) raises expected latency automatically when real tasks consistently run longer than prior estimates; at runtime, `--dynamic-timeout` extends while steps progress and cuts silent stalls early.
+  4. **Dynamic workflow combos:** Cross-family review and `orchestrator → executor → reviewer` combinations adapt online from your actual ledger instead of hard-coding one model pair forever.
+- **Why "YieldFleet" (yield management, not DeFi):** Unused subscription quota expires at reset with zero carryover. *Yield* means airline/hotel-style perishable-capacity management — turning paid subscription time windows into finished engineering work before reset — and *Fleet* is the mix of local coding-agent CLIs coordinated together.
+
+### Routing Economics &amp; Safety
 
 ```mermaid
 flowchart LR
@@ -218,15 +214,52 @@ flowchart LR
 - **Shared-pool atomic reservations:** Workers reserve estimated usage under a cross-process lock keyed by canonical billing identity so linked aliases share headroom and concurrent workers cannot double-spend known quota.
 - **Explicit pin notices:** Accepted conserving or burst-guarded pins emit one facts-only stderr line on Turn 1 of a new session (suppressed under JSON, quiet, `/fleet only`, and resumes); rejected/cooldown pins return an admission error.
 
-## Capability Testing (`L0` + `yf benchmark`)
+### Detailed Evaluation, Pooling &amp; Guardrail Notes
+
+- **Multi-dimensional evaluation (no opaque black-box score):** View every model across three 2D Pareto planes, per-tier capability cards, Expected Cost (EC) breakdowns, and Bayesian prior → posterior drift — with sample count and tier coverage shown separately. The selected-class headline is unblended `100 × p_rank` (uncertainty-adjusted reliability), alongside **`Established · Provisional · Est.`** evidence markers (8+ rated · 1–7 rated · 0 rated).
+- **Zero cold-start lockout (`p_rank` vs `p_safe`) & exact-arm cross-account pooling:** Newly registered unrated models start from calibrated role/tier priors (`p_rank`) instead of being scored as zero or locked behind conservative bounds (`p_safe`). Identical model/thinking arms across linked accounts share empirical quality evidence while preserving harness-local health and duration adaptation.
+- **Scale-invariant pacing across 7d, 14d, and 30d cycles:** Weekly, biweekly (`336h`), and monthly (`720h`) subscription clocks normalize onto a canonical `168h` equivalent curve (`h_equiv`), paired with divide-and-conquer reset buckets (`0–6` day buckets inside 7 days; coarse `6.6 / 6.7 / 6.8` weekly tiers beyond 7 days) so distant monthly resets never churn day by day.
+- **Additive `L0` Lookup tier & opt-in `yf benchmark`:** Separate pure lookup, doc/book search, and log summarization (`L0`) from coding and review floors (`L1–L4`), and optionally probe new models with a deterministic local micro-benchmark pack grounded in `agy-fleet-paper` and rolling living benchmarks.
+- **Native Windows 11, macOS & Linux:** Full native Windows support via `install.ps1`, `bin/yf.cmd` / `bin/aw.cmd`, Win32 `LockFileEx`, `WinJobObject` / `taskkill /T`, physical-vs-tunnel `ipconfig` classification, and direct Node shim execution — alongside POSIX `install.sh` and pure XDG standalone isolation (no `~/.gemini` created in standalone mode).
+- **Lifecycle hygiene & pool controls:** Automatic zero-enabled-agent pool demotion (shows `No enabled agents`, preserves raw telemetry, drops `EXPIRING` priority), Discover `Inactive / Unsubscribed` detection with `Disable pool`, `Re-check disabled`, and `Re-enable pool` actions, `awaiting_clock` / `Start clock` trigger for untouched Antigravity pools, and 6-hour `allowance_unavailable` backoff for unsubscribed CLIs.
+- **Warm KV-cache affinity, write safety & 500k context cap:** Per-module sticky sessions (`--module` or inferred from `--owns`, opt out with `--fresh`) reuse warm caches for 24h and auto-rotate on 8 turns, **`min(500k, 80% window)` hard context cap** (120k soft limit on large-window models), branch switches, errors, or lock contention. Safe Turn-1 quota errors fail over once automatically; touched files or Turn 2+ exit **`75` (`HANDOFF_REQUIRED`)**.
+- **Cross-family review, dynamic timeouts & headless auto-archiving:** Reviews route to a different model family with a 2-round cap. Activity-aware `--dynamic-timeout` extends while output/tool steps advance and terminates silent stalls early. Headless `agy` worker conversations auto-label and auto-archive (transcripts preserved in Archive) so your main chat sidebar stays clean.
+- **Scheduled time windows per pool or model:** Assign weekday, clock-time, and timezone rules to specific quota pools or individual models directly from the Control tab — either **block during window** or **allow only in window** (live `Blocked now` badges appear on the quota overview when restricted).
+- **Optional enforced-English inter-agent gate (`/fleet gate`):** Off by default; enable with `/fleet gate on` (policies: `ask`, `auto`, or `deny`) to enforce natural English strictly on agent-to-agent briefs at **zero model tokens**, while keeping your own chat in any preferred language. Reduces non-ASCII token overhead and keeps instructions consistent across English-dominant models (an ergonomic and consistency setting, not a vendor-policy guarantee).
+
+</details>
+
+<details><summary><b>CLI Quota Collection Matrix</b></summary>
+
+Quota collection runs on demand with **zero background polling and zero third-party proxy**. Credentials are never forwarded to any third-party server or persisted in ledgers.
+
+| Pool / CLI | Collection Path | Reset / Edge-State Handling |
+|---|---|---|
+| `agy` / `agy-3p` (`Antigravity`) | Official `agy usage --json` CLI (single active account, 0 LLM tokens) | Untouched pools with no reset timestamp show **`awaiting_clock`** with an explicit **`Start clock`** action |
+| `claude` (`Claude Code`) | Official `claude -p /usage --output-format json --no-session-persistence --model haiku --tools ""` | Supports `5h` and weekly windows; optional scheduled time windows |
+| `omp` (`OMP`) | Official `omp usage --json --redact` CLI | Reports provider windows including monthly/biweekly cycle durations when returned |
+| `muse` (`Muse`) | Official `muse usage --json` CLI | Structured `no_allowance` / `server_sent_no_usage` sets **`allowance_unavailable`** with 6h collector backoff |
+| `gpt-pi` (`Pi` / `openai-codex`) | `pi auth print-bearer-token --provider openai-codex` → direct HTTPS `wham/usage` (redirects blocked) | Separate billing pool from `gpt-omp` unless explicitly linked |
+| `codex` (`Codex CLI`) | Local `$CODEX_HOME/auth.json` (`~/.codex/auth.json`) `access_token` → direct HTTPS `wham/usage` (redirects blocked) | Skips `auth_mode == "apikey"` automatically |
+| Pools with missing reset / disabled agents | Local state + `RESET_UNKNOWN` / `No enabled agents` guards | `RESET_UNKNOWN` earns zero expiry discount; zero-enabled-agent pools keep telemetry but demote to last |
+
+Automated usage remains subject to each provider's terms of service.
+
+</details>
+
+<details><summary><b>Capability Testing (L0–L4, opt-in Lx &amp; Living Leaderboards)</b></summary>
 
 - **Additive `L0` Lookup / Search rung:** Keeps `L1–L4` contracts and the `4×5` Dispatch Ladder untouched while letting `scout` (and custom `min_tier=1` roles) explicitly tag trivial doc/book lookup, extraction, and summarization as `--complexity-tier L0` — strictly rejected on `fast-task`, `project-coding`, `review`, and `advisor` floors.
 - **Opt-in local micro-benchmark (`yf benchmark` / `yf bench`):** Zero background token spend. Runs 5 compact, deterministic, zero-network probes (`L0-lookup`, `L1-format`, `L2-bugfix`, `L3-invariant`, `L4-audit`) defined in [`defaults/benchmark_probes.json`](defaults/benchmark_probes.json) inside isolated temp dirs in `--stateless` mode, computing worker-first capability boundaries without penalizing fast `L0/L1/L2` models for missing `L4`.
 - **Weak decaying hint, never a permanent override:** Stored in `$AGY_BUDGET_DIR/benchmarks.jsonl` (`ev: "micro_bench"`). Only **compatible `micro_bench` records** nudge **unrated (`local_rated_count == 0`)** starter priors with clamped weight `k_bench ∈ [0.5, 3.0]` on exact matching thinking arms (never extrapolating `xhigh` to `low` or leaking generic records; stale alias shifts and timed-out tiers are excluded) while staying labeled `Est.` — local production ratings take over immediately once observed.
 - **Auto-fetched living leaderboards & relative anchor positioning (0 routing weight):** Opt-in `Fetch` pulls zero-key snapshots from **`tbench.ai` (Terminal-Bench)**, **Artificial Analysis Coding Agent Index**, and **LiveBench 2.0** (`livebench.ai`) into `$AGY_BUDGET_DIR/benchmark-cache/<source>/` (latest 2 snapshots retained, atomic swap, `24h` TTL / `ETag`, zero `eval`). Confirmed `external_ref` and manual `external_hint` records have **zero effective routing weight** — they only position a model **relative to your own registered anchors** within the same snapshot/cohort (CI-aware ties, Kendall $\tau_b$ rank agreement, no fractional `L2.7` interpolation).
 - **Same-thinking & multi-thinking sweeps:** Run up to 3 thinking levels sequentially in one job (uniform `180s` default timeout per probe for sweeps, separate `✓ / ✕ / ⏱` display, per-arm `arms[]` preserved without overwriting `default_thinking` Baseline).
+- **24h conditional refresh & unrated-only matching:** Running `yf benchmark refresh` (or the WebUI `Fetch` button) conditionally revalidates zero-key snapshots from **`Terminal-Bench` (`tbench.ai`)**, **`AA Coding` (Artificial Analysis Coding Agent Index)**, and **`LiveBench 2.0` (`livebench.ai`)** under a `24h` TTL / `ETag` policy (`--source` selects `tbench`, `aa`, `livebench`, or `all`; `--force` bypasses cache). After a successful refresh, automatic matching applies to **unrated models only** (`local_rated_count == 0`): single exact/alias matches (or multi-effort candidates uniquely resolved by `default_thinking`) bind automatically, while fuzzy-only or ambiguous matches stay `needs_confirm` — all with **`0` routing weight**.
+- **Opt-in `Lx` frontier probes (`0` routing weight):** Beyond `L0–L4`, three open-ended, execution-graded calibration probes — `Lx-recovery` (transactional store crash recovery), `Lx-schema` (JSON Schema Draft 2020-12 evaluator repair), and `Lx-protocol` (replicated state-machine protocol repair) — are defined in [`defaults/frontier/manifest.json`](defaults/frontier/manifest.json) (`frontier-v1`). List them with `yf benchmark frontier-list` and run them explicitly with `yf benchmark frontier <agent>`; they are benchmark-only (`routing_weight: 0.0`) and never touch `L0–L4` tiers, `max_tier`, `benchmarks.jsonl`, or routing priors.
 
-## Everyday Commands
+</details>
+
+<details><summary><b>Everyday Commands Reference</b></summary>
 
 | Command | Purpose |
 |---|---|
@@ -238,13 +271,18 @@ flowchart LR
 | `yf benchmark list` / `yf benchmark status` | Inspect `L0–L4` probes, living benchmarks, and recorded agent boundaries |
 | `yf benchmark run <agent> --tiers L0,L1,L2` | Opt-in capability-boundary probe run (`--dry-run` previews without writing) |
 | `yf benchmark record-hint <agent> --source "..."` | Store a version-stamped external benchmark hint (`--coding-score`, `--tps`, `--ttft-s`) |
+| `yf benchmark refresh` | Refresh `Terminal-Bench`, `AA Coding`, and `LiveBench 2.0` snapshots with `24h` TTL / `ETag` conditional requests (`--source` selects one feed, `--force` bypasses cache) and auto-match unrated models |
+| `yf benchmark compare --thinking <lvl>` | Compare agents on the exact same thinking arm (`<lvl>`) from recorded benchmark runs |
+| `yf benchmark frontier-list` | List the opt-in `frontier-v1` `Lx` probes (`Lx-recovery`, `Lx-schema`, `Lx-protocol`); run them with `yf benchmark frontier <agent>` (`0` routing weight) |
 | `yf discover --json` | Detect installed CLIs, native thinking levels, and inactive/disabled pools |
 | `yf inspect <run_id>` / `yf rate <run_id> clean --user` | Inspect telemetry or record ground-truth rating (`clean`, `rework`, `takeover`, `fail`) |
 | `yf workflow status` / `yf workflow done accepted` | Track review rounds and close workflows |
 | `yf panel` / `yf panel pair` | Open `http://127.0.0.1:18920` locally or pair a phone over LAN / TUN |
 | `/fleet gate on` / `/fleet gate off` | Toggle the optional zero-token English inter-agent prompt gate |
 
-## Mobile & Remote WebUI
+</details>
+
+<details><summary><b>Mobile &amp; Remote Access (LAN &amp; TUN)</b></summary>
 
 By default, `yf panel` binds strictly to `127.0.0.1:18920`.
 
@@ -254,17 +292,9 @@ By default, `yf panel` binds strictly to `127.0.0.1:18920`.
   - *Self-hosted WireGuard / ZeroTier:* `/fleet lan --networks 10.66.0.0/24` (replace with your subnet). Never expose port `18920` directly to the public internet.
 - **Temporary SSH tunnel:** `ssh -L 18920:127.0.0.1:18920 <host>`.
 
-## Comparison with Related Tools
+</details>
 
-| Aspect | YieldFleet | API Gateways (LiteLLM / OpenRouter) | Worktree GUIs (T3 Code / Orca) |
-|---|---|---|---|
-| Footprint | Python 3.9+ stdlib CLI + local WebUI (no Electron/Node/pip) | Local or hosted HTTP proxy | Electron / desktop GUI |
-| Main role | Outcome-adaptive routing across rolling 5h/7d/30d subscription pools | Metered HTTP API routing | Git worktree & interactive session UI |
-| Model assignment | Dynamic online selection (`p_rank` + live pacing) | Caller-specified or static fallback | Primarily manual per session/worktree |
-| Context reuse | 24h sticky warm sessions (500k cap) + KV-cache affinity | Provider prompt caching | Branch / worktree state |
-| Safety & review | Turn-1 failover, `--owns`, exit `75`, 2-round cross-family review | Request retries/timeouts | Human diff review |
-
-## Technical Report & Personal Logs
+## Technical Report & Field Notes
 
 Observations from **719 personal daily runs** across 8 subscription pools, plus offline replay on `CodeRouterBench` (single-user workload, not a randomized trial):
 
@@ -283,7 +313,9 @@ cd agy-fleet-paper
 ./reproduce.sh --verify-only
 ```
 
-## Scope, Local Execution & License
+## Community, Scope & License
+
+Join the community for setup help, routing configs, and release notes: QQ Group 1055633829 — see [docs/QQ-GROUP.md](docs/QQ-GROUP.md).
 
 YieldFleet invokes your installed official CLIs directly with zero API proxy or traffic forwarding, and syncs native Antigravity hooks in observation-only mode. It does not modify auth headers or bypass quotas. `scripts/fleet-sandbox.sh` isolates env vars and temp dirs for trusted tests — it is not an OS kernel sandbox for untrusted code. Use only with subscriptions you are authorized to run, subject to each provider's terms of service.
 

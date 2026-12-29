@@ -4,7 +4,7 @@
 
 **不换你的终端，把每份订阅用到刀刃上。**
 
-你的编程订阅每隔 5 小时、每周都在清零，没用完就作废。YieldFleet 不魔改客户端、不做 HTTP 代理中转，直接作为**插件级**工具挂进 **Google Antigravity**、**Pi** 与你本机已登录的官方 CLI（Claude Code、OpenAI Codex CLI、Kimi、OMP、Muse），围绕滚动额度余量、在线贝叶斯质量反馈（`p_rank`）、热 KV-Cache 粘性会话、跨模型家族审查、`L0–L4` 能力边界微基准与电脑 / 手机双端 WebUI 动态派活。纯 Python 3.9+ 标准库，零外部依赖。
+你的编程订阅受限于 5 小时 / 每周 / 双周 / 每月滚动额度，到期没用完就清零，难活还常被派给弱模型。YieldFleet 直接挂进 Google Antigravity（`agy`）、Pi（原生 `pi-package`）以及本机已登录的 Claude Code、OpenAI Codex CLI、Kimi、OMP、Muse，原生支持 macOS、Linux、Windows 11，采用纯 Python 3.9+ 标准库，零客户端魔改、零 API 代理中转。它以动态经济性路由（`p_rank`、`EC`）、热 KV-Cache 粘性会话、跨模型家族审查、`L0–L4` 与可选 `Lx` 能力探测、免 Key 实时榜单（`Terminal-Bench`、`AA Coding`、`LiveBench 2.0`）以及局域网 / TUN 手机 WebUI，在额度重置前把每一份订阅都用在刀刃上。
 
 <sub>插件级零入侵 &nbsp;|&nbsp; 动态经济性调度 &nbsp;|&nbsp; Antigravity 插件 · Pi Package · 独立 CLI &nbsp;|&nbsp; macOS · Linux · Windows 11</sub>
 
@@ -23,14 +23,12 @@
 </p>
 
 <p>
-  <a href="#核心特性">核心特性</a> ·
-  <a href="#界面预览">界面预览</a> ·
   <a href="#快速开始">快速开始</a> ·
-  <a href="#cli-配额采集矩阵">配额采集矩阵</a> ·
-  <a href="#路由经济性与安全边界">经济性与安全</a> ·
-  <a href="#能力边界测试l0-与-yf-benchmark">微基准测试</a> ·
-  <a href="#手机与远程访问局域网与-tun">手机与 TUN</a> ·
-  <a href="#技术报告与个人日志">技术报告</a>
+  <a href="#为什么选择-yieldfleet">为什么选择 YieldFleet</a> ·
+  <a href="#界面预览">界面预览</a> ·
+  <a href="#与相关工具对比">对比</a> ·
+  <a href="#深度工程参考">深度工程参考</a> ·
+  <a href="#技术报告与实测笔记">技术报告</a>
 </p>
 
 <br />
@@ -43,91 +41,6 @@
 ---
 
 > **主要实验与参考宿主：** 本项目的主要实验、日常实测与全链路 hook 均在 **Google Antigravity**（`agy` CLI / Desktop / Remote Control）上完成，`PreInvocation`、`PreToolUse`（`NotificationTimeoutSeconds` 动态覆盖与可选英语门控）、`PostToolUse` 与 `Stop` 原生遥测同步完整可用。Pi（`adapters/pi/yieldfleet.ts`）与独立 CLI 为兼容适配形态；Pi 的同步 `tool_call` 钩子支持聚焦池、时间窗口与语言门控，不包含 Antigravity 的异步检查定时器覆盖能力。
-
-**默认从自动路由开始**（`yf` 与 `aw` 参数一致）：
-
-```bash
-yf run --role project-coding --owns scripts/ -- "Implement feature X."
-yf run --role review -- "Review the current changes."
-yf plan --role project-coding
-yf budget --brief
-```
-
-`run` 自动选择并执行；`plan` 预览同一决策策略而不启动 Worker。显式指定如 `yf sol -- "Implement feature X."` 属于覆盖选项：保持指定 Agent 或返回准入错误，绝不悄悄替换模型。
-
-## 什么是「插件级 · 动态经济性」？
-
-- **插件级（零入侵挂载）：** 不是 Electron 桌面壳、不是魔改 IDE 分支、也不是 API 代理中转。YieldFleet 直接作为轻量**插件**装进 Google Antigravity（`agy-fleet`）、原生 Pi Package（`yieldfleet`）或独立 CLI（`yf` / `aw`），零外部依赖地调用你本机已登录的官方 CLI——装上即用，卸下不留痕迹。
-- **什么叫「动态」（四维在线自适应，告别静态分配表）：**
-  1. **能力与质量动态更新（`p_rank`）：** 从合理先验出发，随每次真实运行评级（`clean` / `rework` / `takeover` / `fail`）、耗时与超时率做在线贝叶斯后验修正——表现超预期就自动提权，退化就自动降权。
-  2. **经济性与配额成本动态波动（滚动窗口 `λ`）：** 每个订阅池的有效成本不是固定的 API 单价，而是随实时余量连续变化——5h 短时余量从 `50%` 降到 `20%` 时自动收紧护栏，周 / 双周 / 月度盈余临近重置时（`h_equiv` 曲线）自动降价优先消化。
-  3. **延迟与超时时间动态校准：** 模型预估耗时与等待成本随真实完成时间持续更新；当某类任务普遍跑得比先验预期更慢时，自动触发只升不降的负载校准（`g_role ∈ [1.0, 2.5]`）修正延迟估计；运行期 `--dynamic-timeout` 随输出和工具进展动态续期、遇静默提前终止。
-  4. **多 Agent 组合动态演进：** 跨模型家族审查与「主编排 → 执行器 → 审查器」组合同样随本地账本持续更新，不再写死单一固定搭档。
-- **为什么叫 YieldFleet（收益管理，非金融理财）：** **Yield** 取自航空/酒店业的易逝容量收益管理——未用完的包月额度重置归零、无法结转，目标是在重置前把已付费容量转化为实打实的工程产出；**Fleet** 指本机协同调度的多套编程 CLI。
-
-## 核心特性
-
-- **多维单 Agent 评估（拒绝黑盒单分）：** 在三个二维帕累托平面、分层能力卡片、期望成本（EC）拆解与贝叶斯先验 → 后验偏移视图中透明展示表现，样本量与覆盖率独立呈现。当前类别主分数为未混合的 `100 × p_rank`（考虑不确定性的可靠性），配合 **`充分实测 · 初步实测 · 估算`**（`Established · Provisional · Est.`：8+ 评级 · 1–7 评级 · 0 评级）证据标签。
-- **消除冷启动死锁（`p_rank` vs `p_safe`）与跨账号同臂共享：** 新登记零评分模型从合理的角色/层级先验（`p_rank`）出发，不再被误判为 0 分或被保守下界（`p_safe`）卡死。同一模型与推理档位在关联账号间共享经验质量证据，同时保留各 Harness 本地的健康度与耗时适配。
-- **7d / 14d / 30d 等比例节奏缩放与分治重置桶：** 周（`168h`）、双周（`336h`）与月度（`720h`）周期按比例归一化到标准 `168h` 等价时钟（`h_equiv`），配合分治重置分桶（7 天内按日分桶 `0–6`，超过 7 天收敛为 `6.6 / 6.7 / 6.8` 周级父桶），避免远期月额度按天无意义跳动。
-- **增量 `L0` 查检层级与可选 `yf benchmark`：** 将纯查书、文档检索、日志摘要（`L0`）与编码/审查安全门槛（`L1–L4`）分离；并支持按需运行零后台消耗的确定性微基准探针包（对齐 `agy-fleet-paper` 与滚动基准）。
-- **原生支持 Windows 11、macOS 与 Linux：** Windows 端提供 `install.ps1`、`bin/yf.cmd` / `bin/aw.cmd`、Win32 `LockFileEx`、`WinJobObject` / `taskkill /T`、物理/隧道网卡 `ipconfig` 分类及绕过 `cmd.exe` 的原生 Node 调用；POSIX 端支持 `install.sh` 与纯 XDG 独立模式（不创建 `~/.gemini`）。
-- **订阅池生命周期管理：** 当某池下可用 Agent 为零时自动降级至末尾（显示 `无可用 Agent`、保留原始遥测、取消 `EXPIRING` 优先）；Discover 自动归类 `已停用 / 未续费` 并提供 `禁用池`、`重新检查已禁用` 与 `重新启用`；未激活倒计时的 Antigravity 池显示 `激活倒计时` 按钮；无额度订阅 CLI 触发 6 小时 `allowance_unavailable` 退避。
-- **热 KV-Cache 亲和、写入保护与 500k 上下文硬上限：** 按模块维护粘性会话（`--module` 或从 `--owns` 推断，`--fresh` 可退出），24 小时内复用热缓存，并在 8 轮、**`min(500k, 80% 窗口)` 硬上下文上限**（大窗口模型 120k 软上限）、分支切换、出错或锁竞争时自动轮换。首轮干净配额错误自动故障转移一次；涉及文件改动或第 2 轮起退出 **`75`（`HANDOFF_REQUIRED`）**。
-- **跨家族审查、动态超时与无头会话自动归档：** 代码审查分配给不同模型家族且上限 2 轮；`--dynamic-timeout` 随输出与工具进展续期、遇静默提前终止；无头 `agy` Worker 会话自动打标并归档（完整记录保留在 Archive 中），避免刷屏侧边栏。
-- **按池 / 按模型定时时间窗：** 在控制页按星期、具体时段与时区为指定配额池或单个模型设置**定时屏蔽**或**仅时段内放行**规则（例如错峰避开高峰期或预留主力模型给白天工作），受限期间配额总览自动显示 **`当前屏蔽`** 标识。
-- **可选强制英语智能体间门控（`/fleet gate`）：** 默认关闭；通过 `/fleet gate on` 开启（支持 `ask` / `auto` / `deny` 模式），在本地钩子中以**零模型 Token** 约束 Agent 间任务简报使用自然英文，同时保留你与主编排器之间的中文或任意语言对话。用于降低非 ASCII Token 开销并保持跨英文主导模型指令一致（属人体工学与一致性选项，非厂商策略保证）。
-
-## 界面预览
-
-完整 16 组中英文双语截图与指标文档请查看 [**文档与截图总索引（`docs/README.md`）**](docs/README.md)。
-
-<table>
-  <tr>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/ladder-desktop-zh.png"><img src="docs/images/ladder-desktop-zh.png" alt="4×5 L1–L4 阶梯网格" width="100%" /></a>
-      <br /><sub><b>4×5 阶梯网格（<code>100 × p_safe</code>）</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/ladder-mobile-zh.png"><img src="docs/images/ladder-mobile-zh.png" alt="手机端阶梯网格" width="100%" /></a>
-      <br /><sub><b>手机端阶梯网格（<code>390px</code>）</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/pareto-zh.png"><img src="docs/images/pareto-zh.png" alt="角色 × 专长帕累托前沿" width="100%" /></a>
-      <br /><sub><b>帕累托前沿（速度 × 质量）</b></sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/runs-zh.png"><img src="docs/images/runs-zh.png" alt="实时运行与动态超时" width="100%" /></a>
-      <br /><sub><b>实时运行与动态超时</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/combos-zh.png"><img src="docs/images/combos-zh.png" alt="多智能体组合流向图" width="100%" /></a>
-      <br /><sub><b>多智能体组合流向图</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/mobile-budget-zh.png"><img src="docs/images/mobile-budget-zh.png" alt="手机端配额视图" width="100%" /></a>
-      <br /><sub><b>手机端配额视图（LAN / TUN）</b></sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/guardrails-zh.png"><img src="docs/images/guardrails-zh.png" alt="定时时间窗与英文门控" width="100%" /></a>
-      <br /><sub><b>定时时间窗与英文门控</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/ec-breakdown-zh.png"><img src="docs/images/ec-breakdown-zh.png" alt="五分量期望成本拆解" width="100%" /></a>
-      <br /><sub><b>期望成本（EC）拆解</b></sub>
-    </td>
-    <td width="33.3%" align="center" valign="top">
-      <a href="docs/images/agents-drawer-zh.png"><img src="docs/images/agents-drawer-zh.png" alt="角色化代理登记抽屉" width="100%" /></a>
-      <br /><sub><b>角色化代理登记抽屉</b></sub>
-    </td>
-  </tr>
-</table>
-
-> **运行环境与品牌说明：** 截图来自以 Google Antigravity 为主编排器的日常环境，因此左上角显示 `agy-yfleet`。面板会自动适配你的宿主：Pi 下为 `pi-yfleet`，设置 `FLEET_HOST` 时为 `<host>-yfleet`，独立 CLI 模式下为 `YieldFleet`。
 
 ## 快速开始
 
@@ -183,23 +96,106 @@ pi install https://github.com/kid0114/yieldfleet.git
 
 **初始配置：** 运行 `yf discover --json` 探测本机已安装 CLI 与原生思考档位，再在 `agents.json`（或 WebUI **代理**页）中仅保留你实际持有的订阅池。
 
-## CLI 配额采集矩阵
+**默认从自动路由开始**（`yf` 与 `aw` 参数一致）：
 
-额度采集按需触发，**无后台轮询、无第三方代理**。凭据绝不转发给任何第三方服务器，也绝不写入运行账本。
+```bash
+yf run --role project-coding --owns scripts/ -- "Implement feature X."
+yf run --role review -- "Review the current changes."
+yf plan --role project-coding
+yf budget --brief
+```
 
-| 池 / CLI | 采集方式 | 重置与边缘状态处理 |
-|---|---|---|
-| `agy` / `agy-3p`（`Antigravity`） | 官方 `agy usage --json` CLI（当前活跃单账号、0 LLM Token） | 未激活倒计时且无重置时间戳时标为 **`awaiting_clock`**，并提供 **`激活倒计时`** 按钮 |
-| `claude`（`Claude Code`） | 官方 `claude -p /usage --output-format json --no-session-persistence --model haiku --tools ""` | 支持 `5h` 与周窗口，支持定时时间窗屏蔽/放行 |
-| `omp`（`OMP`） | 官方 `omp usage --json --redact` CLI | 保留上游返回的周/双周/月度周期长度 |
-| `muse`（`Muse`） | 官方 `muse usage --json` CLI | 结构化 `no_allowance` / `server_sent_no_usage` 标记 **`allowance_unavailable`** 并退避 6 小时 |
-| `gpt-pi`（`Pi` / `openai-codex`） | `pi auth print-bearer-token --provider openai-codex` → 本机直连 `wham/usage`（禁用重定向） | 未显式关联时与 `gpt-omp` 独立计费 |
-| `codex`（`Codex CLI`） | 本机 `$CODEX_HOME/auth.json`（`~/.codex/auth.json`）`access_token` → 直连 `wham/usage`（禁用重定向） | 自动跳过 `auth_mode == "apikey"` |
-| 未知重置 / 无可用 Agent 的池 | 本地状态与 `RESET_UNKNOWN` / `无可用 Agent` 保护 | `RESET_UNKNOWN` 不给临期折扣；零可用池保留数据并排到末尾 |
+`run` 自动选择并执行；`plan` 预览同一决策策略而不启动 Worker。显式指定如 `yf sol -- "Implement feature X."` 属于覆盖选项：保持指定 Agent 或返回准入错误，绝不悄悄替换模型。
 
-自动化查询与使用仍须遵守各服务商的服务条款。
+## 为什么选择 YieldFleet
 
-## 路由经济性与安全边界
+- **在额度清零前看见并消化它** —— 围绕 5 小时 / 7 天 / 14 天 / 30 天（`5h/7d/14d/30d`）滚动余量连续调节经济曲线（`λ`、`h_equiv`），当 5h 余量从 50% 降到 20% 时触发独立的 `5h guard`（`5h 节流`），与周 `EXPIRING` 临期红利互不掩盖。
+- **难活绝不交给弱模型，指定模型绝不偷换** —— 健康锚点质量门与绝对 `p_rank` 烧额底线（`L1 0.58`、`L2 0.68`、`L3 0.75`、`L4 0.80`）兜底质量；显式指定要么跑你点名的模型，要么直接返回准入错误，受限指定仅给一行事实提示。
+- **从你的真实运行里学习，而不是看榜单跑分吹水** —— 贝叶斯 `p_rank` 按真实评级、耗时与超时在线更新，并用 `Established · Provisional · Est.`（`充分实测 · 初步实测 · 估算`）标明证据量；动态延迟校准（`g_role ∈ [1.0, 2.5]`）与 `--dynamic-timeout` 随真实任务时长自适应。
+- **实时榜单为新模型定位锚点（路由权重 `0`）** —— 自动拉取 `Terminal-Bench`、`AA Coding`、`LiveBench 2.0` 免 Key 快照（`24h` TTL / `ETag` 条件刷新、仅匹配未实测模型），配合按需本地 `L0–L4` 微基准与可选前沿 `Lx` 探针交叉参考。
+- **热缓存复用、安全写入与 2 轮跨家族审查** —— 24h 粘性会话在 `min(500k, 80%)` 上下文硬顶下复用热 KV-Cache，遇分支切换、报错或锁竞争自动轮换；首轮干净配额错误自动转移一次，涉及文件改动或第 2 轮起退出 `75`（`HANDOFF_REQUIRED`），审查交给不同模型家族（最多 2 轮）。
+- **由你掌控的护栏** —— 按池 / 按模型定时时间窗、默认关闭且零 Token 消耗的可选 `/fleet gate` 英文简报门控，以及干净的订阅池生命周期治理（`No enabled agents` / `无可用 Agent` 自动降级、`已停用 / 未续费` 归类清理、`awaiting_clock` 倒计时激活）。
+- **离开电脑，也能随时盯着舰队** —— 默认仅监听本机回环地址的 WebUI，扫码 / 输码即可安全配对局域网 / `TUN` 手机端；原生支持 macOS、Linux、Windows 11，零外部依赖。
+
+## 界面预览
+
+完整 16 组中英文双语截图与指标文档请查看 [**文档与截图总索引（`docs/README.md`）**](docs/README.md)。
+
+<table>
+  <tr>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/ladder-desktop-zh.png"><img src="docs/images/ladder-desktop-zh.png" alt="4×5 L1–L4 阶梯网格" width="100%" /></a>
+      <br /><sub><b>4×5 阶梯网格（<code>100 × p_safe</code>）</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/ladder-mobile-zh.png"><img src="docs/images/ladder-mobile-zh.png" alt="手机端阶梯网格" width="100%" /></a>
+      <br /><sub><b>手机端阶梯网格（<code>390px</code>）</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/pareto-zh.png"><img src="docs/images/pareto-zh.png" alt="角色 × 专长帕累托前沿" width="100%" /></a>
+      <br /><sub><b>帕累托前沿（速度 × 质量）</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/runs-zh.png"><img src="docs/images/runs-zh.png" alt="实时运行与动态超时" width="100%" /></a>
+      <br /><sub><b>实时运行与动态超时</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/combos-zh.png"><img src="docs/images/combos-zh.png" alt="多智能体组合流向图" width="100%" /></a>
+      <br /><sub><b>多智能体组合流向图</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/mobile-budget-zh.png"><img src="docs/images/mobile-budget-zh.png" alt="手机端配额视图" width="100%" /></a>
+      <br /><sub><b>手机端配额视图（LAN / TUN）</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/guardrails-zh.png"><img src="docs/images/guardrails-zh.png" alt="定时时间窗与英文门控" width="100%" /></a>
+      <br /><sub><b>定时时间窗与英文门控</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/ec-breakdown-zh.png"><img src="docs/images/ec-breakdown-zh.png" alt="五分量期望成本拆解" width="100%" /></a>
+      <br /><sub><b>期望成本（EC）拆解</b></sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/images/agents-drawer-zh.png"><img src="docs/images/agents-drawer-zh.png" alt="角色化代理登记抽屉" width="100%" /></a>
+      <br /><sub><b>角色化代理登记抽屉</b></sub>
+    </td>
+  </tr>
+</table>
+
+> **运行环境与品牌说明：** 截图来自以 Google Antigravity 为主编排器的日常环境，因此左上角显示 `agy-yfleet`。面板会自动适配你的宿主：Pi 下为 `pi-yfleet`，设置 `FLEET_HOST` 时为 `<host>-yfleet`，独立 CLI 模式下为 `YieldFleet`。
+
+## 与相关工具对比
+
+YieldFleet、Kettu 这类工作台、以及 API 网关解决的是技术栈里互补的三层问题，实际使用中完全可以组合搭配：
+
+| 维度 | YieldFleet | 多 CLI 工作台（Kettu） | API 网关（magpie / LiteLLM / OpenRouter） |
+|---|---|---|---|
+| 层级与形态 | 插件级动态经济性调度器 + Python 3.9+ 标准库 CLI 与本地 WebUI（无 Electron、无 pip 依赖） | 桌面与手机多端多 CLI 工作台应用（覆盖 macOS、Windows、Linux 及移动端 / Web） | 本地或托管 HTTP 代理服务（如 magpie 多账号订阅代理，或 LiteLLM / OpenRouter 网关） |
+| 回答的核心问题 | *这份任务此刻该派给哪个订阅池、哪个模型？* | *我在哪里并排启动、查看和接管所有 Agent 会话？* | *这个 HTTP 请求该发往哪个账号、Key 或上游服务商？* |
+| 模型与配额池分配 | 跨 5h/7d/14d/30d 订阅池在线自动选择（`p_rank` + 实时滚动节奏 `λ` + 质量底线） | 通常由用户按会话 / 工作区指定，可与 Agent CLI 及路由插件搭配使用 | 调用方指定模型，或按网关侧账号池、价格与回退规则路由 |
+| 调用路径 | 本机直接调用官方已登录 CLI——零客户端魔改、零 API 中转 | 管理本地 CLI 进程、终端与工作区 / 会话 | 通过代理 Base URL 拦截并转发 HTTP API 流量 |
+| 上下文与缓存复用 | 24h 热粘性会话（`min(500k, 80%)` 上限）+ KV-Cache 亲和 | 按 CLI 会话维护历史与工作区连续性 | 依赖上游提示词缓存与网关会话亲和策略 |
+| 安全与审查 | 首轮故障转移、`--owns` 路径约束、退出 `75`（`HANDOFF_REQUIRED`）、2 轮跨家族审查 | 交互式审批、终端 / diff 视图与人在回路接管 | 请求重试、超时、限流与 Key / 账号额度管理 |
+
+三者配合很自然：用 Kettu 这样的工作台做顺手的多 Agent 日常窗口，用 YieldFleet 在 Antigravity 或 Pi 内做不碰流量的订阅派活调度，在需要按量计费或多账号 HTTP 转发时再接 API 网关。
+
+## 深度工程参考
+
+<details><summary><b>深入解析：「插件级动态经济性」与路由数学</b></summary>
+
+- **插件级（零入侵挂载）：** 不是 Electron 桌面壳、不是魔改 IDE 分支、也不是 API 代理中转。YieldFleet 直接作为轻量**插件**装进 Google Antigravity（`agy-fleet`）、原生 Pi Package（`yieldfleet`）或独立 CLI（`yf` / `aw`），零外部依赖地调用你本机已登录的官方 CLI——装上即用，卸下不留痕迹。
+- **什么叫「动态」（四维在线自适应，告别静态分配表）：**
+  1. **能力与质量动态更新（`p_rank`）：** 从合理先验出发，随每次真实运行评级（`clean` / `rework` / `takeover` / `fail`）、耗时与超时率做在线贝叶斯后验修正——表现超预期就自动提权，退化就自动降权。
+  2. **经济性与配额成本动态波动（滚动窗口 `λ`）：** 每个订阅池的有效成本不是固定的 API 单价，而是随实时余量连续变化——5h 短时余量从 `50%` 降到 `20%` 时自动收紧护栏，周 / 双周 / 月度盈余临近重置时（`h_equiv` 曲线）自动降价优先消化。
+  3. **延迟与超时时间动态校准：** 模型预估耗时与等待成本随真实完成时间持续更新；当某类任务普遍跑得比先验预期更慢时，自动触发只升不降的负载校准（`g_role ∈ [1.0, 2.5]`）修正延迟估计；运行期 `--dynamic-timeout` 随输出和工具进展动态续期、遇静默提前终止。
+  4. **多 Agent 组合动态演进：** 跨模型家族审查与「主编排 → 执行器 → 审查器」组合同样随本地账本持续更新，不再写死单一固定搭档。
+- **为什么叫 YieldFleet（收益管理，非金融理财）：** **Yield** 取自航空/酒店业的易逝容量收益管理——未用完的包月额度重置归零、无法结转，目标是在重置前把已付费容量转化为实打实的工程产出；**Fleet** 指本机协同调度的多套编程 CLI。
+
+### 路由经济性与安全边界
 
 ```mermaid
 flowchart LR
@@ -218,15 +214,52 @@ flowchart LR
 - **共享池原子预留：** 按规范计费身份持有跨进程锁预留估算用量，关联别名共享余量，防止并发 Worker 重复透支已知额度。
 - **显式指定提示：** 被接受的保守/突发受限指定仅在新会话首轮向 stderr 输出一行事实说明（JSON、quiet、`/fleet only` 与续接时不输出）；拒绝/冷却直接返回准入错误。
 
-## 能力边界测试（`L0` 与 `yf benchmark`）
+### 详细评估、配额池与护栏说明
+
+- **多维单 Agent 评估（拒绝黑盒单分）：** 在三个二维帕累托平面、分层能力卡片、期望成本（EC）拆解与贝叶斯先验 → 后验偏移视图中透明展示表现，样本量与覆盖率独立呈现。当前类别主分数为未混合的 `100 × p_rank`（考虑不确定性的可靠性），配合 **`充分实测 · 初步实测 · 估算`**（`Established · Provisional · Est.`：8+ 评级 · 1–7 评级 · 0 评级）证据标签。
+- **消除冷启动死锁（`p_rank` vs `p_safe`）与跨账号同臂共享：** 新登记零评分模型从合理的角色/层级先验（`p_rank`）出发，不再被误判为 0 分或被保守下界（`p_safe`）卡死。同一模型与推理档位在关联账号间共享经验质量证据，同时保留各 Harness 本地的健康度与耗时适配。
+- **7d / 14d / 30d 等比例节奏缩放与分治重置桶：** 周（`168h`）、双周（`336h`）与月度（`720h`）周期按比例归一化到标准 `168h` 等价时钟（`h_equiv`），配合分治重置分桶（7 天内按日分桶 `0–6`，超过 7 天收敛为 `6.6 / 6.7 / 6.8` 周级父桶），避免远期月额度按天无意义跳动。
+- **增量 `L0` 查检层级与可选 `yf benchmark`：** 将纯查书、文档检索、日志摘要（`L0`）与编码/审查安全门槛（`L1–L4`）分离；并支持按需运行零后台消耗的确定性微基准探针包（对齐 `agy-fleet-paper` 与滚动基准）。
+- **原生支持 Windows 11、macOS 与 Linux：** Windows 端提供 `install.ps1`、`bin/yf.cmd` / `bin/aw.cmd`、Win32 `LockFileEx`、`WinJobObject` / `taskkill /T`、物理/隧道网卡 `ipconfig` 分类及绕过 `cmd.exe` 的原生 Node 调用；POSIX 端支持 `install.sh` 与纯 XDG 独立模式（不创建 `~/.gemini`）。
+- **订阅池生命周期管理：** 当某池下可用 Agent 为零时自动降级至末尾（显示 `无可用 Agent`、保留原始遥测、取消 `EXPIRING` 优先）；Discover 自动归类 `已停用 / 未续费` 并提供 `禁用池`、`重新检查已禁用` 与 `重新启用`；未激活倒计时的 Antigravity 池显示 `激活倒计时` 按钮；无额度订阅 CLI 触发 6 小时 `allowance_unavailable` 退避。
+- **热 KV-Cache 亲和、写入保护与 500k 上下文硬上限：** 按模块维护粘性会话（`--module` 或从 `--owns` 推断，`--fresh` 可退出），24 小时内复用热缓存，并在 8 轮、**`min(500k, 80% 窗口)` 硬上下文上限**（大窗口模型 120k 软上限）、分支切换、出错或锁竞争时自动轮换。首轮干净配额错误自动故障转移一次；涉及文件改动或第 2 轮起退出 **`75`（`HANDOFF_REQUIRED`）**。
+- **跨家族审查、动态超时与无头会话自动归档：** 代码审查分配给不同模型家族且上限 2 轮；`--dynamic-timeout` 随输出与工具进展续期、遇静默提前终止；无头 `agy` Worker 会话自动打标并归档（完整记录保留在 Archive 中），避免刷屏侧边栏。
+- **按池 / 按模型定时时间窗：** 在控制页按星期、具体时段与时区为指定配额池或单个模型设置**定时屏蔽**或**仅时段内放行**规则（例如错峰避开高峰期或预留主力模型给白天工作），受限期间配额总览自动显示 **`当前屏蔽`** 标识。
+- **可选强制英语智能体间门控（`/fleet gate`）：** 默认关闭；通过 `/fleet gate on` 开启（支持 `ask` / `auto` / `deny` 模式），在本地钩子中以**零模型 Token** 约束 Agent 间任务简报使用自然英文，同时保留你与主编排器之间的中文或任意语言对话。用于降低非 ASCII Token 开销并保持跨英文主导模型指令一致（属人体工学与一致性选项，非厂商策略保证）。
+
+</details>
+
+<details><summary><b>CLI 配额采集矩阵</b></summary>
+
+额度采集按需触发，**无后台轮询、无第三方代理**。凭据绝不转发给任何第三方服务器，也绝不写入运行账本。
+
+| 池 / CLI | 采集方式 | 重置与边缘状态处理 |
+|---|---|---|
+| `agy` / `agy-3p`（`Antigravity`） | 官方 `agy usage --json` CLI（当前活跃单账号、0 LLM Token） | 未激活倒计时且无重置时间戳时标为 **`awaiting_clock`**，并提供 **`激活倒计时`** 按钮 |
+| `claude`（`Claude Code`） | 官方 `claude -p /usage --output-format json --no-session-persistence --model haiku --tools ""` | 支持 `5h` 与周窗口，支持定时时间窗屏蔽/放行 |
+| `omp`（`OMP`） | 官方 `omp usage --json --redact` CLI | 保留上游返回的周/双周/月度周期长度 |
+| `muse`（`Muse`） | 官方 `muse usage --json` CLI | 结构化 `no_allowance` / `server_sent_no_usage` 标记 **`allowance_unavailable`** 并退避 6 小时 |
+| `gpt-pi`（`Pi` / `openai-codex`） | `pi auth print-bearer-token --provider openai-codex` → 本机直连 `wham/usage`（禁用重定向） | 未显式关联时与 `gpt-omp` 独立计费 |
+| `codex`（`Codex CLI`） | 本机 `$CODEX_HOME/auth.json`（`~/.codex/auth.json`）`access_token` → 直连 `wham/usage`（禁用重定向） | 自动跳过 `auth_mode == "apikey"` |
+| 未知重置 / 无可用 Agent 的池 | 本地状态与 `RESET_UNKNOWN` / `无可用 Agent` 保护 | `RESET_UNKNOWN` 不给临期折扣；零可用池保留数据并排到末尾 |
+
+自动化查询与使用仍须遵守各服务商的服务条款。
+
+</details>
+
+<details><summary><b>能力边界测试（L0–L4、可选 Lx 与实时活榜单）</b></summary>
 
 - **增量 `L0` 查检层级：** 在完全不破坏 `L1–L4` 契约与 `4×5` 调度阶梯的前提下，允许 `scout`（及自定义 `min_tier=1` 角色）显式指定 `--complexity-tier L0`，用于纯查书、检索、摘要任务；在 `fast-task`、`project-coding`、`review` 与 `advisor` 门槛下严格拒绝。
 - **按需本地微基准（`yf benchmark` / `yf bench`）：** 零后台 Token 消耗。在隔离临时目录与 `--stateless` 模式下运行 [`defaults/benchmark_probes.json`](defaults/benchmark_probes.json) 中 5 道零网络、确定性自动评分探针（`L0-lookup`、`L1-format`、`L2-bugfix`、`L3-invariant`、`L4-audit`），采用 Worker 优先边界评估，不因缺少 `L4` 惩罚快速 `L0/L1/L2` 模型。
 - **低权重衰减先验，绝不永久覆盖实测：** 实测结果写入 `$AGY_BUDGET_DIR/benchmarks.jsonl`（`ev: "micro_bench"`）。仅**同思考档精确匹配的 `micro_bench` 记录**会在模型尚无本地评级（`local_rated_count == 0`）时以钳位权重 `k_bench ∈ [0.5, 3.0]` 微调初始先验（严禁把 `xhigh` 外推到 `low`、严禁旧通用记录兜底，并自动忽略别名漂移后的过期记录与超时档位），保持 **`估算`**（`Est.`）标注；一旦产生真实评级，立即由本地实测主导。
 - **免 Key 自动拉榜与相对锚点区间定位（路由有效权重 = `0`）：** 手动点击「自动获取」或运行 `yf benchmark refresh`，从 **`tbench.ai`（Terminal-Bench）**、**Artificial Analysis Coding Agent Index（AA Coding）** 与 **LiveBench 2.0**（`livebench.ai`）拉取最新快照至 `$AGY_BUDGET_DIR/benchmark-cache/<source>/`（原子切换、保留最近 `2` 版、`24h` 缓存 / `ETag`、零 `eval`）。确认保存的 `external_ref` 与手填 `external_hint` **绝不直接修改路由权重**，仅在同快照、同口径下展示相对你本机已注册锚点的高低/并列区间（CI 重叠判并列、Kendall $\tau_b$ 一致度诊断、绝不插值 `L2.7`）。
 - **同思考档与多思考档扫测：** 支持一次串行运行最多 3 个思考档位（扫测默认统一 `180s` 探针超时、区分 `✓ / ✕ / ⏱`、按 `arms[]` 并存不覆盖默认思考档基线）。
+- **24h 条件刷新与仅未实测模型自动匹配：** 运行 `yf benchmark refresh`（或 WebUI 的「自动获取」按钮）可按 `24h` TTL / `ETag` 条件请求刷新 **`Terminal-Bench`（`tbench.ai`）**、**`AA Coding`（Artificial Analysis Coding Agent Index）** 与 **`LiveBench 2.0`（`livebench.ai`）** 的免 Key 快照（`--source` 可选 `tbench` / `aa` / `livebench` / `all`，`--force` 绕过缓存强制刷新）。刷新成功后仅对**本机未实测模型**（`local_rated_count == 0`）做自动匹配：唯一精确/别名匹配（或可由 `default_thinking` 唯一确定档位的多思考候选）自动关联，模糊或歧义匹配保留 `needs_confirm` 绝不自动绑定——所有外部榜单参考的路由有效权重均为 **`0`**。
+- **可选 `Lx` 前沿探针（路由权重 `0`）：** 在 `L0–L4` 之外，[`defaults/frontier/manifest.json`](defaults/frontier/manifest.json)（`frontier-v1`）另提供 3 道开放式、按执行结果评分的前沿校准探针：`Lx-recovery`（事务存储崩溃恢复）、`Lx-schema`（JSON Schema Draft 2020-12 求值器修复）与 `Lx-protocol`（复制状态机协议反例合成与修复）。可用 `yf benchmark frontier-list` 查看、用 `yf benchmark frontier <agent>` 显式运行；它们仅作基准测试（`routing_weight: 0.0`），绝不改动 `L0–L4` 层级、`max_tier`、`benchmarks.jsonl` 或路由先验。
 
-## 常用命令
+</details>
+
+<details><summary><b>常用命令参考</b></summary>
 
 | 命令 | 说明 |
 |---|---|
@@ -238,13 +271,18 @@ flowchart LR
 | `yf benchmark list` / `yf benchmark status` | 查看 `L0–L4` 探针、活基准参考与已记录的能力边界 |
 | `yf benchmark run <agent> --tiers L0,L1,L2` | 按需运行能力边界微基准（`--dry-run` 仅预览不落盘） |
 | `yf benchmark record-hint <agent> --source "..."` | 记录带版本时间戳的外部基准参考（`--coding-score`、`--tps`、`--ttft-s`） |
+| `yf benchmark refresh` | 以 `24h` TTL / `ETag` 条件请求刷新 `Terminal-Bench`、`AA Coding` 与 `LiveBench 2.0` 快照（`--source` 指定来源，`--force` 强制刷新），并自动匹配未实测模型 |
+| `yf benchmark compare --thinking <lvl>` | 按同一思考档位（`<lvl>`）横向对比各 Agent 的基准实测结果 |
+| `yf benchmark frontier-list` | 列出可选 `frontier-v1` `Lx` 探针（`Lx-recovery`、`Lx-schema`、`Lx-protocol`）；用 `yf benchmark frontier <agent>` 运行（路由权重均为 `0`） |
 | `yf discover --json` | 探测已安装 CLI、原生思考档位及已停用/未续费池 |
 | `yf inspect <run_id>` / `yf rate <run_id> clean --user` | 查看运行遥测或记录人工评级（`clean` / `rework` / `takeover` / `fail`） |
 | `yf workflow status` / `yf workflow done accepted` | 查看审查轮次并关闭工作流 |
 | `yf panel` / `yf panel pair` | 打开本地 `http://127.0.0.1:18920` 面板或配对手机局域网 / TUN 访问 |
 | `/fleet gate on` / `/fleet gate off` | 开关可选的零 Token 英文智能体间门控 |
 
-## 手机与远程访问（局域网与 TUN）
+</details>
+
+<details><summary><b>手机与远程访问（LAN 与 TUN）</b></summary>
 
 默认情况下，`yf panel` 严格绑定本机回环地址 `127.0.0.1:18920`。
 
@@ -254,17 +292,9 @@ flowchart LR
   - *自建 WireGuard / ZeroTier：* `/fleet lan --networks 10.66.0.0/24`（替换为你的内网段）；请勿将 `18920` 直接暴露到公网。
 - **临时 SSH 转发：** `ssh -L 18920:127.0.0.1:18920 <host>`。
 
-## 与相关工具对比
+</details>
 
-| 维度 | YieldFleet | API 网关（LiteLLM / OpenRouter） | 工作树 GUI（T3 Code / Orca） |
-|---|---|---|---|
-| 运行形态 | Python 3.9+ 标准库 CLI + 本地 WebUI（无 Electron/Node/pip） | 本地或托管 HTTP 代理 | Electron / 桌面 GUI |
-| 核心职责 | 跨 5h/7d/30d 包月订阅池的结果自适应路由 | 按 Token 计费的 HTTP API 路由 | Git 工作树与交互式会话管理 |
-| 模型分配 | 基于 `p_rank` 与实时节奏自动选择 | 调用方指定或静态回退 | 主要按会话/工作树手动指定 |
-| 上下文复用 | 24h 热粘性会话（500k 上限）+ KV-Cache 亲和 | 服务端提示词缓存 | 分支/工作树状态 |
-| 安全与审查 | 首轮转移、`--owns`、退出 `75`、2 轮跨家族审查 | 请求级重试/超时 | 人工检视 diff |
-
-## 技术报告与个人日志
+## 技术报告与实测笔记
 
 以下来自个人日常 **8 个订阅池、719 次运行** 的记录及 `CodeRouterBench` 离线回放（单一用户负载，非随机对照试验）：
 
@@ -283,7 +313,9 @@ cd agy-fleet-paper
 ./reproduce.sh --verify-only
 ```
 
-## 使用范围、本地运行与许可证
+## 社区、使用范围与许可证
+
+欢迎加入社区交流安装配置、调度策略与版本动态：QQ 群 1055633829（`QQ Group 1055633829`，入群说明见 [docs/QQ-GROUP.md](docs/QQ-GROUP.md)）。
 
 YieldFleet 直接调用本机已安装的官方 CLI，零 API 中转、零流量转发，并以只读观测模式同步原生 Antigravity 钩子；不修改鉴权请求头，不绕过配额限制。`scripts/fleet-sandbox.sh` 仅用于为可信测试隔离环境变量与临时目录，不是面向不可信代码的操作系统内核沙箱。请仅配合本人合法授权的订阅使用，并遵守各服务商的服务条款。
 
