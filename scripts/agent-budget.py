@@ -307,6 +307,8 @@ def parse_omp_usage_payload(payload: Dict[str, Any], now: Optional[float] = None
         if prov == "kimi-code":
             wk_rem: Optional[float] = None
             wk_reset: Optional[float] = None
+            mo_rem: Optional[float] = None
+            mo_reset: Optional[float] = None
             h5_rem: Optional[float] = None
             h5_reset: Optional[float] = None
             exhausted = False
@@ -316,6 +318,7 @@ def parse_omp_usage_payload(payload: Dict[str, Any], now: Optional[float] = None
                 lid = str(lim.get("id") or "").lower()
                 w = lim.get("window") if isinstance(lim.get("window"), dict) else {}
                 wid = str(w.get("id") or "").lower()
+                label = str(lim.get("label") or "").lower()
                 amt = lim.get("amount") if isinstance(lim.get("amount"), dict) else {}
                 rem = _extract_remaining_pct(amt)
                 res_at = _ms_or_sec_to_epoch(w.get("resetsAt"))
@@ -326,18 +329,36 @@ def parse_omp_usage_payload(payload: Dict[str, Any], now: Optional[float] = None
                         h5_rem = rem if h5_rem is None else min(h5_rem, rem)
                     if res_at:
                         h5_reset = res_at
-                elif wid in ("7d", "limit_7d", "1w") or "weekly" in str(lim.get("label") or "").lower():
+                elif wid in ("7d", "limit_7d", "1w") or "weekly" in label:
                     if rem is not None:
                         wk_rem = rem if wk_rem is None else min(wk_rem, rem)
                     if res_at:
                         wk_reset = res_at
+                elif wid in ("limit_month_total", "limit_month_code", "30d", "1m", "monthly") or "monthly" in label:
+                    if rem is not None:
+                        if (mo_rem is None or rem < mo_rem
+                                or (rem == mo_rem and res_at is not None
+                                    and (mo_reset is None or res_at < mo_reset))):
+                            mo_rem, mo_reset = rem, res_at
+                    elif mo_rem is None and mo_reset is None:
+                        mo_reset = res_at
+            # New Kimi plans report a dead 100%-remaining 7d stub alongside real monthly quota;
+            # keep 7d only when it is actively metering (or monthly limits are absent).
+            if mo_rem is not None and (wk_rem is None or wk_rem >= 99.9):
+                eff_wk_rem, eff_wk_reset = round(mo_rem, 1), mo_reset
+                weekly_window_hours, quota_period = MONTHLY_WINDOW_HOURS, "monthly"
+            else:
+                eff_wk_rem, eff_wk_reset = (round(wk_rem, 1) if wk_rem is not None else None), wk_reset
+                weekly_window_hours, quota_period = WEEKLY_WINDOW_HOURS, "weekly"
             out["kimi"] = {
                 "pool": "kimi",
                 "source": "omp usage",
                 "fetched_at": fetched_at,
                 "conf": "high",
-                "weekly_rem_pct": round(wk_rem, 1) if wk_rem is not None else None,
-                "weekly_resets_at": wk_reset,
+                "weekly_rem_pct": eff_wk_rem,
+                "weekly_resets_at": eff_wk_reset,
+                "weekly_window_hours": weekly_window_hours,
+                "quota_period": quota_period,
                 "window_5h_rem_pct": round(h5_rem, 1) if h5_rem is not None else None,
                 "window_5h_resets_at": h5_reset,
                 "exhausted": exhausted,
@@ -2192,9 +2213,18 @@ HARD_FLOOR_PCT = 2.0  # at or below this effective balance a window is binding: 
 NO_BURN_FLOOR_PCT = 4.0  # below this weekly balance no burn discount ever applies
 EXPIRING_LAMBDA_MAX = 0.75
 WEEKLY_WINDOW_HOURS = 168.0
+MONTHLY_WINDOW_HOURS = 720.0
 
 
-def weekly_pacing(eff_wk_rem: Any, wk_h: Any, *, fresh: bool = True, deficit_relief: bool = False) -> Dict[str, Any]:
+def _pool_window_hours(rec: Any) -> float:
+    wh = rec.get("weekly_window_hours") if isinstance(rec, dict) else None
+    if _finite_num(wh) and float(wh) > 0:
+        return float(wh)
+    return WEEKLY_WINDOW_HOURS
+
+
+def weekly_pacing(eff_wk_rem: Any, wk_h: Any, *, fresh: bool = True, deficit_relief: bool = False,
+                  window_hours: float = WEEKLY_WINDOW_HOURS) -> Dict[str, Any]:
     """Coupled bidirectional weekly curve: (effective remaining %, hours to reset) -> economic lambda.
 
     status: known | low_confidence | unknown_reset | stale_reset | unverified. Only `known`
@@ -2203,8 +2233,9 @@ def weekly_pacing(eff_wk_rem: Any, wk_h: Any, *, fresh: bool = True, deficit_rel
     """
     rem = float(eff_wk_rem) if _finite_num(eff_wk_rem) else None
     hours = float(wk_h) if _finite_num(wk_h) else None
+    win_h = float(window_hours) if _finite_num(window_hours) and float(window_hours) > 0 else WEEKLY_WINDOW_HOURS
     margin = 10.0 * (_clamp(hours / 48.0, 0.0, 1.0) if hours is not None else 1.0)
-    pace = 100.0 * hours / WEEKLY_WINDOW_HOURS if hours is not None and hours > 0 else None
+    pace = 100.0 * hours / win_h if hours is not None and hours > 0 else None
     net = rem - pace - margin if rem is not None and pace is not None else None
     h_start: Optional[float] = None
     if rem is None:
@@ -2224,15 +2255,16 @@ def weekly_pacing(eff_wk_rem: Any, wk_h: Any, *, fresh: bool = True, deficit_rel
             h_start = 72.0 + 24.0 * s
             x = _clamp(1.0 - hours / h_start, 0.0, 1.0)
             tau = _clamp((rem - 2.0) / 3.0, 0.0, 1.0)
-            # Early-week nudge for being ahead of pace (full 15% by day 3); the expiry curve adds the rest.
-            early = 0.15 * _clamp((rem - pace) / 25.0, 0.0, 1.0) * _clamp((WEEKLY_WINDOW_HOURS - hours) / 72.0, 0.0, 1.0)
+            # Early-window nudge for being ahead of pace; the expiry curve adds the rest near reset.
+            early_ramp_h = 72.0 * (win_h / WEEKLY_WINDOW_HOURS)
+            early = 0.15 * _clamp((rem - pace) / 25.0, 0.0, 1.0) * _clamp((win_h - hours) / early_ramp_h, 0.0, 1.0)
             late = 0.80 * s * (3.0 * x / (1.0 + 2.0 * x))
             lam = 1.0 - (early + late) * tau
             if rem < NO_BURN_FLOOR_PCT or not fresh:
                 lam = max(1.0, lam)
         else:
-            # Burst grace shrinks from 28pp early in the week (sprint days) to 10pp in the final 48h.
-            grace = (10.0 + 18.0 * _clamp((hours - 48.0) / 96.0, 0.0, 1.0)) * _clamp((rem - 12.0) / 38.0, 0.0, 1.0)
+            # Burst grace shrinks from 28pp early in the window to 10pp in the final 48h.
+            grace = (10.0 + 18.0 * _clamp((hours - 48.0) / max(1.0, win_h - 72.0), 0.0, 1.0)) * _clamp((rem - 12.0) / 38.0, 0.0, 1.0)
             lam = 1.0 + 1.6 * _clamp((pace - rem - grace) / 25.0, 0.0, 1.0)
             if deficit_relief:
                 lam = min(lam, 1.0)
@@ -2263,10 +2295,12 @@ def blend_pool_lambda(lambda_wk: float, b: float, guard: str = "") -> float:
     return max(1.0, lam) if guard == "UNVERIFIED" else lam
 
 
-def reset_bucket(pool_lambda: float, b: float, wk_h: Optional[float], eff_wk_rem: Optional[float]) -> float:
+def reset_bucket(pool_lambda: float, b: float, wk_h: Optional[float], eff_wk_rem: Optional[float], *,
+                 window_hours: float = WEEKLY_WINDOW_HOURS) -> float:
     """Canonical reset-urgency bucket (lower resets sooner), shared by ranking and display."""
+    win_h = float(window_hours) if _finite_num(window_hours) and float(window_hours) > 0 else WEEKLY_WINDOW_HOURS
     if pool_lambda > 1.0 or b > 0.0 or (
-            wk_h is not None and eff_wk_rem is not None and eff_wk_rem < 100.0 * wk_h / WEEKLY_WINDOW_HOURS):
+            wk_h is not None and eff_wk_rem is not None and eff_wk_rem < 100.0 * wk_h / win_h):
         return 7.0
     if wk_h is None or wk_h <= 0:  # an elapsed reset is unknown, never "most urgent"
         return 3.5
@@ -2779,11 +2813,12 @@ def classify_pool(
         and rc_hours_left <= CREDIT_EXPIRING_WINDOW_HOURS
     )
 
+    win_h = _pool_window_hours(rec)
     net_surplus: Optional[float] = None
     if _finite_num(eff_wk_rem) and wk_hours_left is not None:
         used_pct = _clamp(100.0 - float(eff_wk_rem), 0.0, 100.0)
-        elapsed_frac = _clamp((168.0 - wk_hours_left) / 168.0, 0.15, 0.98)
-        rem_frac = _clamp(wk_hours_left / 168.0, 0.0, 1.0)
+        elapsed_frac = _clamp((win_h - wk_hours_left) / win_h, 0.15, 0.98)
+        rem_frac = _clamp(wk_hours_left / win_h, 0.0, 1.0)
         projected_use = min((used_pct / elapsed_frac) * rem_frac, 100.0)
         net_surplus = round(float(eff_wk_rem) - projected_use - 10.0, 1)
 
@@ -2794,7 +2829,8 @@ def classify_pool(
     rc_cushion = rc_count >= 1 and not rc_expired
 
     pace_hours = (wk_reset - cur) / 3600.0 if _finite_num(wk_reset) else None
-    pacing = weekly_pacing(eff_wk_rem, pace_hours, fresh=conf in ("high", "med"), deficit_relief=rc_cushion)
+    pacing = weekly_pacing(eff_wk_rem, pace_hours, fresh=conf in ("high", "med"), deficit_relief=rc_cushion,
+                           window_hours=win_h)
     lambda_wk = pacing["lambda_wk"]
     # A rolled-over window is replenished; a live window without a reading stays unverified.
     has_h5 = (_finite_num(h5_rem) or _finite_num(h5_reset) or shared_h5_rem is not None
@@ -2808,7 +2844,7 @@ def classify_pool(
     low_weekly = weekly_conserve and 5.0 < eff_wk_rem <= 12.0
     crit_weekly = near_empty_weekly or low_weekly
     credit_cushioned = rc_cushion and not weekly_conserve and weekly_pacing(
-        eff_wk_rem, pace_hours)["lambda_wk"] >= CONSERVE_LAMBDA - 1e-9
+        eff_wk_rem, pace_hours, window_hours=win_h)["lambda_wk"] >= CONSERVE_LAMBDA - 1e-9
     burnable = eff_wk_rem is None or eff_wk_rem >= NO_BURN_FLOOR_PCT
 
     state = "NORMAL"
@@ -2924,6 +2960,8 @@ def classify_pool(
         reason = f"tail headroom (~{max(0.0, net_surplus + 10.0):.0f}% left at reset in {fmt_duration_compact(wk_hours_left * 3600)})"
 
     enriched = dict(rec)
+    enriched["weekly_window_hours"] = win_h
+    enriched["quota_period"] = str(rec.get("quota_period") or "weekly")
     enriched["extra_reset_at"] = extra_reset_at
     enriched["extra_reset_note"] = rec.get("extra_reset_note", "")
     enriched["extra_reset_hours_left"] = round(extra_hours_left, 2) if extra_hours_left is not None else None
@@ -2953,7 +2991,7 @@ def classify_pool(
         weekly_status=pacing["weekly_status"], weekly_opportunity=pacing["weekly_opportunity"],
         five_hour_guard=h5_guard, five_hour_blend=round(h5_blend, 6),
         lambda_wk=round(lambda_wk, 6), pool_lambda=round(pool_lambda, 6), h_start_hours=pacing["h_start_hours"],
-        reset_bucket=reset_bucket(pool_lambda, h5_blend, pace_hours, eff_wk_rem),
+        reset_bucket=reset_bucket(pool_lambda, h5_blend, pace_hours, eff_wk_rem, window_hours=win_h),
         reserved_wk_pct=float(reserved.get("wk_pct") or 0.0), reserved_h5_pct=float(reserved.get("h5_pct") or 0.0),
         in_flight_pool_count=int(reserved.get("in_flight") or 0),
     )
@@ -3270,7 +3308,8 @@ def _apply_family_redundancy(classified: Dict[str, Dict[str, Any]], reg_data: Op
                 n = 1 + len(peers)
                 cp["family_redundancy_n"] = n
                 cp["family_peer_wk_rem_pct"] = round(peer_spare, 1)
-                relieved = weekly_pacing(wk_rem, cp.get("weekly_hours_left"), deficit_relief=True)
+                relieved = weekly_pacing(wk_rem, cp.get("weekly_hours_left"), deficit_relief=True,
+                                         window_hours=_pool_window_hours(cp))
                 blend = cp.get("five_hour_blend") or 0.0
                 cp["lambda_wk"] = round(relieved["lambda_wk"], 6)
                 cp["weekly_opportunity"] = relieved["weekly_opportunity"]
@@ -4034,6 +4073,8 @@ def _display_rows(ev: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int, int]:
             "pool_lambda": info.get("pool_lambda"),
             "reset_bucket": info.get("reset_bucket"),
             "weekly_hours_left": info.get("weekly_hours_left"),
+            "weekly_window_hours": _pool_window_hours(info),
+            "quota_period": str(info.get("quota_period") or "weekly"),
             "weekly_expired": bool(info.get("weekly_expired")),
             "window_5h_expired": bool(info.get("window_5h_expired")),
             "awaiting_first_use": bool(info.get("awaiting_first_use")),
@@ -6585,7 +6626,7 @@ def aggregate_usage(snap, *, days=14, metric='worker_minutes', pool='', role='',
         rs = [r for r in runs if r['pool'] in aliases]
         rem, left = rec.get('weekly_rem_pct'), rec.get('weekly_hours_left')
         used = 100 - rem if _number(rem) else None
-        elapsed = 168 - left if _number(left) else None
+        elapsed = _pool_window_hours(rec) - left if _number(left) else None
         projected = max(0, rem - used / elapsed * left) if _number(rem) and elapsed is not None and elapsed > 0 and not rec['weekly_expired'] else None
         pool_burn.append({'pool': name, 'label': rec.get('label') or name, 'state': rec['state'],
                           'weekly_used_pct': used, 'weekly_rem_pct': rem, 'weekly_hours_left': left,
@@ -7935,6 +7976,129 @@ def _run_self_tests(real_codex_wham=None) -> int:
         and p_omp["gpt-omp"]["plan_type"] == "plus" and p_omp["gpt-omp"]["weekly_rem_pct"] == 79.0
         and p_omp["gpt-omp"]["reset_credits_count"] == 1
         and p_omp["grok"]["exhausted"] is True,
+    ))
+
+    def kimi_plan_payload(*, wk_pct=100.0, mo_entries=(), h5_pct=95.0, wk_hrs=48.0):
+        lims = []
+        if wk_pct is not None:
+            lims.append({
+                "id": "kimi-code:wk", "label": "Weekly limit",
+                "window": {"id": "7d", "resetsAt": int((base_now + wk_hrs * 3600) * 1000)},
+                "amount": {"remainingFraction": wk_pct / 100.0}, "status": "ok",
+            })
+        if h5_pct is not None:
+            lims.append({
+                "id": "kimi-code:h5", "label": "5h limit",
+                "window": {"id": "5h", "resetsAt": int((base_now + 3 * 3600) * 1000)},
+                "amount": {"remainingFraction": h5_pct / 100.0}, "status": "ok",
+            })
+        for idx, (wid, label, pct, hrs) in enumerate(mo_entries):
+            lims.append({
+                "id": f"kimi-code:mo{idx}", "label": label,
+                "window": {"id": wid, "resetsAt": int((base_now + hrs * 3600) * 1000)},
+                "amount": {"remainingFraction": pct / 100.0}, "status": "ok",
+            })
+        return {"reports": [{"provider": "kimi-code", "fetchedAt": int(base_now * 1000), "limits": lims}]}
+
+    km_rec = parse_omp_usage_payload(kimi_plan_payload(
+        wk_pct=100.0, h5_pct=52.0,
+        mo_entries=[("limit_month_total", "Monthly total", 80.04, 356.0),
+                    ("limit_month_code", "Monthly code", 85.12, 368.0)],
+    ), now=base_now)["kimi"]
+    km_c = classify_pool(km_rec, now=base_now)
+    km_brief = render_budget_brief(evaluate_all(
+        {"collected_at": base_now, "pools": {"kimi": km_rec}}, now=base_now, reg_data={}))
+    tests.append((
+        "kimi new-plan monthly pool uses min monthly balance, 30d cycle, NORMAL pacing and clean brief",
+        km_rec["weekly_rem_pct"] == 80.0 and km_rec["quota_period"] == "monthly"
+        and km_rec["weekly_window_hours"] == 720.0 and km_rec["weekly_window_hours"] != 168.0
+        and abs(km_rec["weekly_resets_at"] - (base_now + 356 * 3600)) < 0.01
+        and km_rec["window_5h_rem_pct"] == 52.0
+        and km_c["state"] == km_c["weekly_opportunity"] == "NORMAL"
+        and 0.80 <= km_c["lambda_wk"] <= 0.90 and km_c["reset_bucket"] == 6.5
+        and km_c["weekly_window_hours"] == 720.0 and km_c["quota_period"] == "monthly"
+        and "80%↻14d20h" in km_brief,
+    ))
+
+    km_day1 = classify_pool(parse_omp_usage_payload(kimi_plan_payload(
+        wk_pct=100.0, mo_entries=[("limit_month_total", "Monthly total", 100.0, 720.0)],
+    ), now=base_now)["kimi"], now=base_now)
+    tests.append((
+        "kimi monthly day-1 reset (100% @ 30d) is NORMAL lambda=1.0 bucket=6.5",
+        km_day1["state"] == "NORMAL" and km_day1["lambda_wk"] == 1.0 and km_day1["reset_bucket"] == 6.5,
+    ))
+
+    km_tail = classify_pool(parse_omp_usage_payload(kimi_plan_payload(
+        wk_pct=100.0, mo_entries=[("limit_month_total", "Monthly total", 80.0, 48.0)],
+    ), now=base_now)["kimi"], now=base_now)
+    tests.append((
+        "kimi monthly final 48h enters EXPIRING_SURPLUS with bucket 2.0",
+        km_tail["state"] == "EXPIRING_SURPLUS" and km_tail["weekly_opportunity"] == "EXPIRING_SURPLUS"
+        and km_tail["lambda_wk"] <= 0.75 and km_tail["reset_bucket"] == 2.0,
+    ))
+
+    km_def = classify_pool(parse_omp_usage_payload(kimi_plan_payload(
+        wk_pct=100.0, mo_entries=[("limit_month_total", "Monthly total", 20.0, 480.0)],
+    ), now=base_now)["kimi"], now=base_now)
+    tests.append((
+        "kimi monthly deficit (20% @ 20d) is paced into DEFICIT/CONSERVE",
+        km_def["lambda_wk"] > 1.0 and km_def["weekly_opportunity"] == "DEFICIT"
+        and km_def["state"] in ("DEFICIT", "CONSERVE"),
+    ))
+
+    km_paired = parse_omp_usage_payload(kimi_plan_payload(
+        wk_pct=100.0,
+        mo_entries=[("limit_month_total", "Monthly total", 20.0, 480.0),
+                    ("limit_month_code", "Monthly code", 95.0, 12.0)],
+    ), now=base_now)["kimi"]
+    km_paired_c = classify_pool(km_paired, now=base_now)
+    tests.append((
+        "kimi monthly parser keeps min monthly balance paired with its own reset timestamp",
+        km_paired["weekly_rem_pct"] == 20.0
+        and abs(km_paired["weekly_resets_at"] - (base_now + 480 * 3600)) < 0.01
+        and km_paired_c["state"] in ("DEFICIT", "CONSERVE")
+        and km_paired_c["weekly_opportunity"] == "DEFICIT"
+        and "EXPIRING_SURPLUS" not in (km_paired_c["state"], km_paired_c["weekly_opportunity"]),
+    ))
+
+    km_dual = parse_omp_usage_payload(kimi_plan_payload(
+        wk_pct=60.0, mo_entries=[("limit_month_total", "Monthly total", 80.0, 356.0)],
+    ), now=base_now)["kimi"]
+    km_no7d = parse_omp_usage_payload(kimi_plan_payload(
+        wk_pct=None, mo_entries=[("kimi_custom", "Monthly allowance", 75.0, 300.0)],
+    ), now=base_now)["kimi"]
+    tests.append((
+        "kimi active dual-metered 7d stays weekly while missing/label-only monthly is selected without 7d",
+        km_dual["weekly_rem_pct"] == 60.0 and km_dual["quota_period"] == "weekly"
+        and km_dual["weekly_window_hours"] == 168.0
+        and km_no7d["weekly_rem_pct"] == 75.0 and km_no7d["quota_period"] == "monthly"
+        and km_no7d["weekly_window_hours"] == 720.0,
+    ))
+    tests.append((
+        "legacy 7d-only kimi parser output stays weekly 168h",
+        p_omp["kimi"]["weekly_rem_pct"] == 94.9 and p_omp["kimi"]["quota_period"] == "weekly"
+        and p_omp["kimi"]["weekly_window_hours"] == 168.0,
+    ))
+
+    dead_collectors = {
+        "_collect_omp": Mock(return_value={}), "_collect_pi_wham": Mock(return_value={}),
+        "_collect_claude": Mock(return_value={}), "_collect_muse": Mock(return_value={}),
+        "_collect_agy_cache": Mock(return_value={}),
+    }
+    with patch.dict(globals(), dead_collectors):
+        km_carried_snap = collect_live_snapshot(
+            {"collected_at": base_now - 60, "pools": {"kimi": km_rec}}, now=base_now)
+    km_carried_ev = evaluate_all(km_carried_snap, now=base_now, reg_data={})
+    tests.append((
+        "monthly window_hours and quota_period survive snapshot carry-forward and evaluation merge",
+        km_carried_snap["pools"]["kimi"].get("weekly_window_hours") == 720.0
+        and km_carried_snap["pools"]["kimi"].get("quota_period") == "monthly"
+        and km_carried_ev["pools"]["kimi"]["weekly_window_hours"] == 720.0
+        and km_carried_ev["pools"]["kimi"]["quota_period"] == "monthly"
+        and _display_rows(km_carried_ev)[0][0]["quota_period"] == "monthly"
+        and _pool_window_hours({}) == 168.0
+        and _pool_window_hours({"weekly_window_hours": float("nan")}) == 168.0
+        and weekly_pacing(80.0, 356.0, window_hours=0)["lambda_wk"] == weekly_pacing(80.0, 356.0)["lambda_wk"],
     ))
 
     # 2. pi wham/usage parser + account deduplication with gpt-omp

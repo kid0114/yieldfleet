@@ -1649,7 +1649,10 @@ def _pool_overlay(pool, pools, focus, simulate, reg_mod, now):
     wk_hrs = primary.get('weekly_hours_left')
     if not _number(wk_hrs):
         wk_hrs = (wk_resets - now) / 3600 if _number(wk_resets) and wk_resets > now else None
-    weekly = pacing.weekly_pacing(eff_wk, wk_hrs, fresh=primary.get('conf') not in ('low', 'none'))
+    pool_window_fn = getattr(pacing, '_pool_window_hours', None)
+    win_h = pool_window_fn(primary) if callable(pool_window_fn) else pacing.WEEKLY_WINDOW_HOURS
+    weekly = pacing.weekly_pacing(eff_wk, wk_hrs, fresh=primary.get('conf') not in ('low', 'none'),
+                                  window_hours=win_h)
     if _finite_number(primary.get('lambda_wk')):
         # The classifier also knows saved-credit and family-redundancy relief.
         weekly.update(lambda_wk=float(primary['lambda_wk']),
@@ -1715,7 +1718,7 @@ def _pool_overlay(pool, pools, focus, simulate, reg_mod, now):
                 lambda_wk=round(lambda_wk, 6), pool_lambda=round(pool_lambda, 6),
                 weekly_opportunity=opportunity, five_hour_guard=h5_guard, five_hour_blend=round(blend, 6),
                 h_start_hours=weekly['h_start_hours'],
-                reset_bucket=pacing.reset_bucket(pool_lambda, blend, wk_hrs, eff_wk),
+                reset_bucket=pacing.reset_bucket(pool_lambda, blend, wk_hrs, eff_wk, window_hours=win_h),
                 linear_net_surplus_pct=(round(weekly['linear_net_surplus_pct'], 2)
                                         if weekly['linear_net_surplus_pct'] is not None else None),
                 weekly_eff_rem_pct=round(eff_wk, 2) if eff_wk is not None else None,
@@ -4539,6 +4542,13 @@ def run_self_tests():
               and overlay(surplus)['five_hour_guard'] == 'NONE' and overlay(surplus)['five_hour_blend'] == 0.0)
         check('reset bucket follows urgency and demotes guarded pools',
               large['reset_bucket'] == 0.0 and blended[2]['reset_bucket'] == 7.0 and undated['reset_bucket'] == 3.5)
+        monthly_tail = overlay(dict(state='EXPIRING_SURPLUS', weekly_rem_pct=25.0,
+                                    weekly_hours_left=48.0, weekly_window_hours=720.0))
+        check('P1: monthly pool reset bucket and pacing use 720h window instead of 168h default',
+              monthly_tail['reset_bucket'] == 2.0
+              and monthly_tail['weekly_opportunity'] == 'EXPIRING_SURPLUS'
+              and monthly_tail['reset_bucket'] == pacing.reset_bucket(
+                  monthly_tail['pool_lambda'], monthly_tail['five_hour_blend'], 48.0, 25.0, window_hours=720.0))
         siblings = {'gpt-pi': dict(state='NORMAL', shared_aliases=['gpt-omp', 'gpt-third']),
                     'gpt-omp': dict(state='COOLDOWN', shared_account_with='gpt-pi', cooldown_until=now + 3600),
                     'gpt-third': dict(state='NORMAL', shared_account_with='gpt-pi')}

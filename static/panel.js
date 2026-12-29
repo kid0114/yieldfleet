@@ -2622,7 +2622,7 @@
       return [
         { className: "cell-pool", html: `<div class="budget-pool-head"><span class="budget-pool-name mono">${esc(r.label || r.pool)}</span>${expiredBadge}${twPill}</div>${rangeVol}` },
         { className: "cell-status", html: statusHtml },
-        { className: "cell-weekly", html: telemetryUnknown ? quotaUnknownHtml : quotaCell(wkHeld ? r.weekly_eff_rem_pct : r.weekly_rem_pct, r.weekly_hours_left, r, true, joinNotes(wkHeld && heldNote(r.reserved_wk_pct), wkNote)) },
+        { className: "cell-weekly", html: telemetryUnknown ? quotaUnknownHtml : quotaCell(wkHeld ? r.weekly_eff_rem_pct : r.weekly_rem_pct, r.weekly_hours_left, r, true, joinNotes(wkHeld && heldNote(r.reserved_wk_pct), wkNote, r.quota_period === "monthly" ? esc(tr("Monthly", "月度")) : "")) },
         { className: "cell-5h", html: telemetryUnknown ? `<span class="muted">—</span>` : quotaCell(h5Held ? r.window_5h_eff_rem_pct : r.window_5h_rem_pct, r.window_5h_hours_left, r, false, joinNotes(h5Held && heldNote(r.reserved_h5_pct), h5Note)) },
         { className: "cell-agents", html: `<span class="mono">${agentsHtml}</span>${credits}${extraResetHtml}` },
         { className: "cell-action", html: canBurn(r) ? `<button type="button" class="btn ghost sm" data-burn-pool="${esc(r.pool)}">${esc(t("Focus 48h"))}</button>` : '<span class="muted">—</span>' },
