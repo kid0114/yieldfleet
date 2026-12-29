@@ -1154,8 +1154,11 @@ class _LegacyReadOnlyBudget:
                 gate_rule = legacy(readonly_cfg, conv_id=conv_id)
         # overrides.json is read raw (elapsed cooldowns unpruned): pass it as raw_overrides too so
         # an elapsed-but-unconfirmed cooldown keeps the pool refresh_pending/COOLDOWN (T128 P1 #3).
+        # In-flight and not-yet-reported usage is already spent for the next decision (read-only).
+        load_reservations = getattr(self.budget, 'load_reservations', None)
+        extra = {'reservations': load_reservations()} if callable(load_reservations) else {}
         return self.budget.evaluate_all(snap, overrides=overrides, reg_data=self.registry,
-                                        gate_pool=gate_rule, now=now, raw_overrides=overrides)
+                                        gate_pool=gate_rule, now=now, raw_overrides=overrides, **extra)
 
 
 def _median(values):
@@ -1506,10 +1509,51 @@ def _normalize_gate_rule(gate_pool_or_rule):
                 agents=agents, expires_at=float(expiry) if expiry is not None else None)
 
 
+def _seed_pacing_helper(budget_mod):
+    """Reuse the caller's already loaded budget module instead of importing a second copy."""
+    global _BUDGET_HELPER_CACHE
+    if _BUDGET_HELPER_CACHE is None and all(callable(getattr(budget_mod, name, None)) for name in (
+            'weekly_pacing', 'all_focus_pools_cooled')):
+        _BUDGET_HELPER_CACHE = budget_mod
+
+
+def _pacing_math():
+    """Shared pacing functions; there is no second copy of the policy to fall back to."""
+    helper = _budget_helper()
+    if helper is None or not callable(getattr(helper, 'weekly_pacing', None)):
+        raise RuntimeError('agent-budget.py pacing helpers are unavailable')
+    return helper
+
+
 def _pool_overlay(pool, pools, focus, simulate, reg_mod, now):
+    """Quota economics for one candidate pool, priced on reservation-adjusted balances.
+
+    The weekly curve, 5h blend and reset bucket come from agent-budget.py: classified records
+    already carry lambda_wk; bare records are priced here with the same functions. Opportunity,
+    guard and lambda stay independent outputs.
+    """
+    pacing = _pacing_math()
     own = pools.get(pool) or {}
     primary = pools.get(own.get('shared_account_with')) or own
-    related = [own, primary] + [pools.get(alias) or {} for alias in own.get('shared_aliases', [])]
+    related = [own, primary] + [pools.get(alias) or {}
+                                for rec in (own, primary) for alias in rec.get('shared_aliases') or []]
+    canonical_id = own.get('canonical_pool_id')
+    if canonical_id:
+        related += [rec for rec in pools.values() if isinstance(rec, dict)
+                    and rec.get('canonical_pool_id') == canonical_id and all(rec is not seen for seen in related)]
+
+    def effective(rec, key, reserved_key, reported):
+        if key in rec:
+            return rec[key] if _finite_number(rec[key]) else None
+        if not _finite_number(rec.get(reported)):
+            return None
+        return max(0.0, rec[reported] - (rec[reserved_key] if _finite_number(rec.get(reserved_key)) else 0.0))
+
+    def horizon_discount(hrs):
+        """Price of quota a saved credit, announced reset or manual focus asks to spend first."""
+        return round(0.02 + 0.23 * min(1.0, max(0.0, (hrs - 12.0) / 60.0)), 4) if _number(hrs) else 0.05
+
+    eff_wk = effective(primary, 'weekly_eff_rem_pct', 'reserved_wk_pct', 'weekly_rem_pct')
     cooldowns = [rec for rec in related if rec.get('state') == 'COOLDOWN']
     state = 'COOLDOWN' if cooldowns else primary.get('state', 'NORMAL')
     rule = _normalize_gate_rule(focus)
@@ -1526,8 +1570,8 @@ def _pool_overlay(pool, pools, focus, simulate, reg_mod, now):
         focused = bool(rule and in_list)
         focus_allowed = bool(rule is None or focused)
         focus_excluded = bool(rule is not None and not focused and not simulate)
-    h5_rem = None
-    burst_guarded = False
+    h5_rem = eff_h5 = None
+    has_h5 = scoped_h5 = False
     for rec in related:
         h5_resets = rec.get('window_5h_resets_at')
         # Each shared record's headroom/guard expires with its own 5h window.
@@ -1536,10 +1580,19 @@ def _pool_overlay(pool, pools, focus, simulate, reg_mod, now):
         rem = rec.get('window_5h_rem_pct')
         if _number(rem):
             h5_rem = min(h5_rem, rem) if h5_rem is not None else rem
+        eff = effective(rec, 'window_5h_eff_rem_pct', 'reserved_h5_pct', 'window_5h_rem_pct')
+        if eff is not None:
+            eff_h5 = min(eff_h5, eff) if eff_h5 is not None else eff
+        has_h5 = bool(has_h5 or eff is not None or _number(h5_resets)
+                      or rec.get('window_5h_status') == 'awaiting_update')
         conserving = rec.get('state') == 'CONSERVE' or (rec is primary and state == 'CONSERVE')
-        if (rec.get('burst_guarded') or (_number(rem) and rem < 50.0)
-                or (conserving and rec.get('conserve_scope') in ('5h', 'both'))):
-            burst_guarded = True
+        scoped_h5 = scoped_h5 or (conserving and rec.get('conserve_scope') in ('5h', 'both'))
+    blend, h5_guard = pacing.five_hour_blend(has_h5, eff_h5)
+    if scoped_h5 and blend < 1.0:
+        blend, h5_guard = 1.0, 'CONSERVE'
+    burst_guarded = blend > 0.0
+    if state != 'COOLDOWN' and any(value is not None and value <= pacing.HARD_FLOOR_PCT for value in (eff_wk, eff_h5)):
+        state = 'COOLDOWN'
     credits_count = max((int(rec.get('reset_credits_count') or 0)
                          for rec in related if not isinstance(rec.get('reset_credits_count'), bool)), default=0)
     credit_ends = [rec.get('reset_credits_soonest') for rec in related
@@ -1565,12 +1618,18 @@ def _pool_overlay(pool, pools, focus, simulate, reg_mod, now):
     wk_hrs = primary.get('weekly_hours_left')
     if not _number(wk_hrs):
         wk_hrs = (wk_resets - now) / 3600 if _number(wk_resets) and wk_resets > now else None
-    burn_candidate = (state == 'EXPIRING_SURPLUS' or has_expiring_credit
-                      or has_announced_reset or focused) and state != 'COOLDOWN'
-    # 5h burst guard pauses automatic burn (manual /fleet only focus still overrides).
-    burst_paused = burst_guarded and not focused
-    lambda_normal = 2.6 if state == 'CONSERVE' else (1.8 if burst_guarded else 1.0)
-    burn_requested = bool(burn_candidate and not burst_paused)
+    weekly = pacing.weekly_pacing(eff_wk, wk_hrs, fresh=primary.get('conf') not in ('low', 'none'))
+    if _finite_number(primary.get('lambda_wk')):
+        # The classifier also knows saved-credit and family-redundancy relief.
+        weekly.update(lambda_wk=float(primary['lambda_wk']),
+                      weekly_opportunity=primary.get('weekly_opportunity') or weekly['weekly_opportunity'])
+    lambda_wk, opportunity = weekly['lambda_wk'], weekly['weekly_opportunity']
+    if state == 'CONSERVE' and primary.get('conserve_scope') != '5h':
+        lambda_wk = max(lambda_wk, pacing.CONSERVE_LAMBDA)
+    burnable = eff_wk is None or eff_wk >= pacing.NO_BURN_FLOOR_PCT
+    horizon_burn = (has_expiring_credit or has_announced_reset) and burnable
+    focus_burn = focused and burnable
+    burn_candidate = state != 'COOLDOWN' and (opportunity == 'EXPIRING_SURPLUS' or horizon_burn or focus_burn)
     burn_reason = ('focus_pool' if focused else 'expiring_credit' if has_expiring_credit else
                    'announced_reset' if has_announced_reset and _number(extra_hrs)
                    and (not _number(wk_hrs) or extra_hrs <= wk_hrs) else 'expiring_surplus')
@@ -1578,20 +1637,28 @@ def _pool_overlay(pool, pools, focus, simulate, reg_mod, now):
                                     extra_hrs if has_announced_reset else None)
                      if _number(hrs) and hrs > 0]
     burn_hrs = min(burn_horizons) if burn_horizons else None
-    time_discount = (round(0.02 + 0.23 * min(1.0, max(0.0, (burn_hrs - 12.0) / 60.0)), 4)
-                     if _number(burn_hrs) else 0.05)
     net_surplus = primary.get('net_surplus_pct')
     if not _finite_number(net_surplus):
         net_surplus = own.get('net_surplus_pct')
-    surplus_urgency = None
-    discount = time_discount
-    if burn_reason == 'expiring_surplus' and _finite_number(net_surplus) and _number(burn_hrs):
-        usable_hrs = max(float(burn_hrs), 6.0)
-        surplus_urgency = round(min(1.0, max(0.0, (max(0.0, float(net_surplus)) / usable_hrs) / 2.5)), 4)
-        discount = round(0.25 - 0.23 * surplus_urgency, 4)
-    lambda_burn = discount if burn_requested else lambda_normal
+    # Neutral price: keeps deficits and the 5h guard, drops every burn discount.
+    horizon_hrs = [hrs for hrs, active in ((credit_hrs, has_expiring_credit), (extra_hrs, has_announced_reset))
+                   if active and _number(hrs) and hrs > 0]
+    lambda_normal = pacing.blend_pool_lambda(max(1.0, lambda_wk), blend, h5_guard)
+    if state == 'COOLDOWN':
+        lambda_burn = lambda_normal
+    elif focus_burn:
+        lambda_burn = horizon_discount(burn_hrs)  # manual focus deliberately overrides the 5h guard
+    else:
+        # The guard blends the discount away continuously; it never switches it off at 50%.
+        lambda_burn = pacing.blend_pool_lambda(
+            min(lambda_wk, horizon_discount(min(horizon_hrs, default=None))) if horizon_burn else lambda_wk,
+            blend, h5_guard)
+    burn_requested = bool(burn_candidate and lambda_burn < 1.0)
+    surplus_urgency = (round(min(1.0, max(0.0, (1.0 - lambda_wk) / 0.95)), 4)
+                       if burn_requested and burn_reason == 'expiring_surplus' else None)
     burn = bool(not simulate and burn_requested)
     lam = lambda_burn
+    pool_lambda = lambda_burn
     if simulate:
         # Legacy UI simulation deliberately removes focus/burn and burst pricing;
         # the strict same-focus counterfactual below instead uses lambda_normal.
@@ -1603,8 +1670,8 @@ def _pool_overlay(pool, pools, focus, simulate, reg_mod, now):
         until = rec.get('cooldown_until')
         ends = [until] if _number(until) and until > now else [rec.get('window_5h_resets_at'), rec.get('weekly_resets_at')]
         remaining.extend((end - now) / 3600 for end in ends if _number(end) and end > now)
-    return dict(pool_state=state, pool_telemetry_known=bool(own), lambda_pool=lam, is_burn=burn,
-                lambda_normal=lambda_normal, lambda_burn=lambda_burn, burn_requested=burn_requested,
+    return dict(pool_state=state, pool_telemetry_known=bool(own), lambda_pool=round(lam, 6), is_burn=burn,
+                lambda_normal=round(lambda_normal, 6), lambda_burn=round(lambda_burn, 6), burn_requested=burn_requested,
                 focus_allowed=focus_allowed, burn_reason=burn_reason,
                 burn_hours_left=round(burn_hrs, 2) if _number(burn_hrs) else None,
                 burst_guarded=burst_guarded,
@@ -1616,7 +1683,17 @@ def _pool_overlay(pool, pools, focus, simulate, reg_mod, now):
                 extra_reset_hours_left=round(extra_hrs, 2) if _number(extra_hrs) else None,
                 surplus_urgency=surplus_urgency,
                 cooldown_hours_left=min(remaining) if remaining else None,
-                focus_excluded=focus_excluded)
+                focus_excluded=focus_excluded,
+                canonical_pool_id=canonical_id or own.get('shared_account_with') or pool,
+                lambda_wk=round(lambda_wk, 6), pool_lambda=round(pool_lambda, 6),
+                weekly_opportunity=opportunity, five_hour_guard=h5_guard, five_hour_blend=round(blend, 6),
+                h_start_hours=weekly['h_start_hours'],
+                reset_bucket=pacing.reset_bucket(pool_lambda, blend, wk_hrs, eff_wk),
+                linear_net_surplus_pct=(round(weekly['linear_net_surplus_pct'], 2)
+                                        if weekly['linear_net_surplus_pct'] is not None else None),
+                weekly_eff_rem_pct=round(eff_wk, 2) if eff_wk is not None else None,
+                window_5h_eff_rem_pct=round(eff_h5, 2) if eff_h5 is not None else None,
+                in_flight_pool_count=max((int(rec.get('in_flight_pool_count') or 0) for rec in related), default=0))
 
 
 def _base_cost(candidate, role, base_quota, use_normal_lambda=False, cfg=None):
@@ -2277,6 +2354,7 @@ def prepare_routing_inputs(budget_mod, reg_mod, *, policy=None, conv_id=None, no
         _validate_patch(policy, check_billing_graph=False)
         policy = _normalize_overrides(_merge(_default_policy(), policy))
     view = budget_mod if callable(getattr(budget_mod, 'evaluate_budget', None)) else _LegacyReadOnlyBudget(budget_mod, reg_mod, registry)
+    _seed_pacing_helper(budget_mod)
     snap = view.get_snapshot(refresh=False, now=cur)
     ev = view.evaluate_budget(snap, now=cur, **({'conv_id': conv_id} if conv_id is not None else {}))
     return dict(now=cur, reg_data=registry, policy=policy, snapshot=snap, budget_ev=ev,
@@ -2687,7 +2765,7 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
                 # Clear subscription-only burn overlay flags on pay-as-you-go API pools
                 # while keeping independent focus_allowed / focus_excluded gates intact.
                 candidate.update(is_burn=False, burn_requested=False, burn_reason=None,
-                                 lambda_pool=1.0, lambda_burn=1.0, lambda_normal=1.0,
+                                 lambda_pool=1.0, lambda_burn=1.0, lambda_normal=1.0, pool_lambda=1.0,
                                  expiring_credit=False)
             elif pool_econ['priced']:
                 sub_amortized = round(direct_api * pool_econ['sub_rate'], 4)
@@ -3814,26 +3892,54 @@ def run_self_tests():
             return _pool_overlay('kimi', records, ('global', ['kimi'], None) if focused else None,
                                  simulate, reg, now)
 
-        surplus = dict(state='EXPIRING_SURPLUS', weekly_hours_left=10.0)
+        # A burn fixture needs real telemetry: a state label alone can no longer earn a discount.
+        burning = dict(state='EXPIRING_SURPLUS', weekly_rem_pct=95.0, weekly_hours_left=6.0)
+        not_burning = dict(state='NORMAL', weekly_rem_pct=None, weekly_hours_left=None)
+        pacing = _pacing_math()
+
+        def curve(rem, hrs):
+            return round(pacing.weekly_pacing(rem, hrs)['lambda_wk'], 6)
+
+        surplus = dict(state='EXPIRING_SURPLUS', weekly_hours_left=10.0, weekly_rem_pct=80.0)
         large = overlay(dict(surplus, net_surplus_pct=70.0))
-        small = overlay(dict(surplus, net_surplus_pct=2.0))
-        legacy = overlay(surplus)
-        check('A4: 70% versus 2% surplus in 10h calibrates lambda to magnitude',
-              large['lambda_pool'] == 0.02 < small['lambda_pool'] == 0.2316
-              and large['surplus_urgency'] == 1.0 and small['surplus_urgency'] == 0.08
+        small = overlay(dict(surplus, weekly_rem_pct=12.0, net_surplus_pct=2.0))
+        check('A4: large versus small surplus in 10h is priced by the shared weekly curve',
+              large['lambda_pool'] == curve(80, 10) < small['lambda_pool'] == curve(12, 10) <= 0.75
+              and large['surplus_urgency'] > small['surplus_urgency'] > 0
               and large['net_surplus_pct'] == 70.0 and small['net_surplus_pct'] == 2.0
               and large['burn_reason'] == small['burn_reason'] == 'expiring_surplus')
-        check('A4: missing surplus preserves time discount; zero surplus and short horizons are bounded',
-              legacy['lambda_pool'] == 0.02 and legacy['surplus_urgency'] is None
-              and legacy['net_surplus_pct'] is None
-              and overlay(dict(surplus, net_surplus_pct=0))['lambda_pool'] == 0.25
-              and overlay(dict(surplus, weekly_hours_left=1, net_surplus_pct=2))['surplus_urgency'] == 0.1333
-              and overlay(dict(state='EXPIRING_SURPLUS', net_surplus_pct=70))['lambda_pool'] == 0.05)
-        negative = overlay(dict(surplus, net_surplus_pct=-5.126))
-        check('audit #2: signed negative surplus clamps urgency to zero instead of taking the short-horizon discount',
-              negative['net_surplus_pct'] == -5.13 and negative['surplus_urgency'] == 0.0
-              and negative['lambda_pool'] == 0.25 > legacy['lambda_pool']
-              and negative['burn_reason'] == 'expiring_surplus')
+        unread = overlay(dict(state='EXPIRING_SURPLUS', weekly_hours_left=10.0, net_surplus_pct=70))
+        undated = overlay(dict(state='EXPIRING_SURPLUS', weekly_rem_pct=95.0, net_surplus_pct=70))
+        check('unknown balance or reset horizon never earns a weekly burn discount, whatever the state label says',
+              all(o['lambda_pool'] == 1.0 and not o['is_burn'] and o['surplus_urgency'] is None for o in (unread, undated)))
+        negative = overlay(dict(surplus, weekly_rem_pct=5.0, net_surplus_pct=-5.126))
+        check('audit #2: a signed negative surplus is reported and never discounted',
+              negative['net_surplus_pct'] == -5.13 and negative['lambda_pool'] > 1.0 and not negative['is_burn']
+              and negative['weekly_opportunity'] == 'DEFICIT')
+        reserved = overlay(dict(surplus, reserved_wk_pct=70.0, in_flight_pool_count=2))
+        floored = overlay(dict(surplus, weekly_eff_rem_pct=2.0))
+        check('overlay prices reservation-adjusted balances and exposes in-flight work',
+              reserved['weekly_eff_rem_pct'] == 10.0 and reserved['in_flight_pool_count'] == 2
+              and reserved['lambda_pool'] == curve(10, 10) > large['lambda_pool']
+              and floored['pool_state'] == 'COOLDOWN' and not floored['is_burn'])
+        low_tank = [overlay(dict(state='NORMAL', weekly_rem_pct=3.0, weekly_hours_left=1.0, extra_reset_hours_left=3), focused=f)
+                    for f in (False, True)]
+        check('B04: below 4% neither announced resets nor manual focus can apply a burn discount',
+              all(o['lambda_pool'] >= 1.0 and not o['is_burn'] for o in low_tank))
+        blended = [overlay(dict(surplus, window_5h_rem_pct=r)) for r in (50.0, 49.99, 40.0, 20.01, 20.0)]
+        check('B08/B09: 5h blend is continuous at 50% and 20%, conserves at 20% and keeps the opportunity visible',
+              abs(blended[0]['lambda_pool'] - blended[1]['lambda_pool']) < 0.001
+              and abs(blended[3]['lambda_pool'] - 2.6) < 0.001 and blended[4]['lambda_pool'] == 2.6
+              and blended[2]['five_hour_guard'] == 'BURST_GUARDED'
+              and all(o['weekly_opportunity'] == 'EXPIRING_SURPLUS' for o in blended)
+              and overlay(surplus)['five_hour_guard'] == 'NONE' and overlay(surplus)['five_hour_blend'] == 0.0)
+        check('reset bucket follows urgency and demotes guarded pools',
+              large['reset_bucket'] == 0.0 and blended[2]['reset_bucket'] == 7.0 and undated['reset_bucket'] == 3.5)
+        siblings = {'gpt-pi': dict(state='NORMAL', shared_aliases=['gpt-omp', 'gpt-third']),
+                    'gpt-omp': dict(state='COOLDOWN', shared_account_with='gpt-pi', cooldown_until=now + 3600),
+                    'gpt-third': dict(state='NORMAL', shared_account_with='gpt-pi')}
+        check('B13: a cooled alias blocks sibling aliases that only share its primary',
+              all(_pool_overlay(p, siblings, None, False, reg, now)['pool_state'] == 'COOLDOWN' for p in siblings))
         announced = overlay(dict(state='NORMAL', weekly_hours_left=100, extra_reset_hours_left=3))
         check('A4: announced reset in 3h supersedes a 100h weekly horizon',
               announced['is_burn'] and announced['lambda_pool'] == 0.02
@@ -3886,24 +3992,27 @@ def run_self_tests():
                           dict(announced_reset=True))['burn_reason'] == 'announced_reset')
         credited = dict(state='NORMAL', weekly_hours_left=100, window_5h_rem_pct=80,
                         reset_credits_count=1, reset_credits_soonest=now + 30 * 3600)
-        for guard in (dict(window_5h_rem_pct=49), dict(burst_guarded=True, window_5h_rem_pct=75)):
+        open_credit = overlay(credited)['lambda_pool']
+        for rem, discounted in ((49, True), (40, True), (30, False)):
+            guard = dict(window_5h_rem_pct=rem)
             guarded = overlay(credited, dict(guard, window_5h_resets_at=now + 3600))
             focus_guarded = overlay(credited, guard, focused=True)
             elapsed = overlay(credited, dict(guard, window_5h_resets_at=now))
-            check('A4: shared guard pauses expiring credits until focus or its own window expires ' + str(guard),
-                  guarded['burst_guarded'] and not guarded['is_burn'] and not guarded['burn_requested']
-                  and guarded['lambda_pool'] == 1.8
-                  and guarded['window_5h_rem_pct'] == guard['window_5h_rem_pct']
+            check('A4: shared guard blends away an expiring-credit discount until focus or its own window expires ' + str(guard),
+                  guarded['burst_guarded'] and guarded['five_hour_guard'] == 'BURST_GUARDED'
+                  and guarded['is_burn'] == guarded['burn_requested'] == discounted == (guarded['lambda_pool'] < 1.0)
+                  and math.isclose(guarded['lambda_pool'], open_credit + (50 - rem) / 30 * (2.6 - open_credit), abs_tol=1e-5)
+                  and guarded['window_5h_rem_pct'] == rem
                   and focus_guarded['burst_guarded'] and focus_guarded['is_burn']
                   and focus_guarded['burn_reason'] == 'focus_pool'
                   and elapsed['is_burn'] and not elapsed['burst_guarded']
                   and elapsed['window_5h_rem_pct'] == 80)
         stale_primary = overlay(dict(credited, window_5h_rem_pct=10, burst_guarded=True,
                                      window_5h_resets_at=now - 1),
-                                dict(window_5h_rem_pct=40, window_5h_resets_at=now + 3600))
+                                dict(window_5h_rem_pct=30, window_5h_resets_at=now + 3600))
         check('A4: elapsed primary 5h window cannot clear an active shared guard',
               stale_primary['burst_guarded'] and not stale_primary['is_burn']
-              and stale_primary['window_5h_rem_pct'] == 40)
+              and stale_primary['window_5h_rem_pct'] == 30)
         for scope in ('5h', 'both', 'weekly'):
             conserving = dict(credited, state='CONSERVE', conserve_scope=scope)
             conserved = overlay(conserving)
@@ -3924,31 +4033,25 @@ def run_self_tests():
                       and overlay(credited, scoped_guard, focused=True)['is_burn'])
         priority = overlay(dict(credited, extra_reset_hours_left=3, net_surplus_pct=2))
         weekly_first = overlay(dict(surplus, extra_reset_hours_left=20, net_surplus_pct=2))
-        check('A4: credit/focus reason priority keeps time discount; earlier weekly reset retains surplus pricing',
+        check('A4: credit/focus reason priority keeps time discount; an earlier weekly reset names the weekly surplus',
               priority['burn_reason'] == 'expiring_credit' and priority['lambda_pool'] == 0.02
               and priority['burn_hours_left'] == 3 and priority['surplus_urgency'] is None
               and overlay(dict(surplus, net_surplus_pct=2), focused=True)['lambda_pool'] == 0.02
-              and weekly_first['burn_reason'] == 'expiring_surplus' and weekly_first['lambda_pool'] == 0.2316)
-        shared_records = {'kimi': dict(state='EXPIRING_SURPLUS', weekly_hours_left=10),
-                          'alias': dict(shared_account_with='kimi', net_surplus_pct=2)}
+              and weekly_first['burn_reason'] == 'expiring_surplus' and weekly_first['lambda_pool'] <= curve(80, 10))
+        shared_records = {'kimi': dict(surplus), 'alias': dict(shared_account_with='kimi', net_surplus_pct=2)}
         shared_surplus = _pool_overlay('alias', shared_records, None, False, reg, now)
-        check('A4: child surplus falls back when primary lacks the field',
-              shared_surplus['net_surplus_pct'] == 2 and shared_surplus['lambda_pool'] == 0.2316)
+        check('A4: child surplus telemetry falls back when primary lacks the field; price follows the primary balance',
+              shared_surplus['net_surplus_pct'] == 2 and shared_surplus['lambda_pool'] == curve(80, 10))
         for invalid_surplus in (None, True, float('nan'), float('inf'), 'invalid'):
             shared_records['kimi']['net_surplus_pct'] = invalid_surplus
             fallback_surplus = _pool_overlay('alias', shared_records, None, False, reg, now)
             check('audit #5: invalid primary surplus falls back to child, including explicit None / ' + str(invalid_surplus),
-                  fallback_surplus['net_surplus_pct'] == 2
-                  and fallback_surplus['surplus_urgency'] == 0.08 and fallback_surplus['lambda_pool'] == 0.2316)
-        for signed_surplus in (0.0, -5.126):
+                  fallback_surplus['net_surplus_pct'] == 2 and fallback_surplus['lambda_pool'] == curve(80, 10))
+        for signed_surplus in (0.0, -5.126, 70):
             shared_records['kimi']['net_surplus_pct'] = signed_surplus
             valid_surplus = _pool_overlay('alias', shared_records, None, False, reg, now)
-            check('audit #5: valid zero/negative primary surplus takes precedence over child / ' + str(signed_surplus),
-                  valid_surplus['net_surplus_pct'] == round(signed_surplus, 2)
-                  and valid_surplus['surplus_urgency'] == 0.0 and valid_surplus['lambda_pool'] == 0.25)
-        shared_records['kimi']['net_surplus_pct'] = 70
-        check('A4: primary surplus takes precedence over child telemetry',
-              _pool_overlay('alias', shared_records, None, False, reg, now)['lambda_pool'] == 0.02)
+            check('audit #5: valid primary surplus takes precedence over child / ' + str(signed_surplus),
+                  valid_surplus['net_surplus_pct'] == round(signed_surplus, 2))
         check('A4: cooldown and simulation never activate announced-reset burn',
               not overlay(dict(state='COOLDOWN', extra_reset_hours_left=3))['is_burn']
               and not overlay(dict(state='CONSERVE', extra_reset_hours_left=3), simulate=True)['is_burn']
@@ -4380,19 +4483,17 @@ def run_self_tests():
         registry['agents']['kcode']['route'] = 'pi'
         with open(os.environ['AGY_AGENTS_REGISTRY'], 'w') as stream:
             json.dump(registry, stream)
-        snap['pools']['kimi']['state'] = 'EXPIRING_SURPLUS'
+        snap['pools']['kimi'].update(burning)
         burn, normal = evaluate(), evaluate(simulate_no_burn=True)
         b, nb = candidate(burn, 'project-coding', 'k3:high'), candidate(normal, 'project-coding', 'k3:high')
-        check('burn is an orthogonal quota overlay, simulation neutralizes it', b['lambda_pool'] == 0.05 and b['is_burn'] and nb['lambda_pool'] == 1 and not nb['is_burn'] and b['p_clean'] == nb['p_clean'] and b['ec']['quota'] < nb['ec']['quota'])
-        snap['pools']['kimi']['weekly_hours_left'] = 6.0
-        snap['pools']['claude'].update(state='EXPIRING_SURPLUS', weekly_hours_left=60.0)
+        check('burn is an orthogonal quota overlay, simulation neutralizes it', b['lambda_pool'] == curve(95, 6) and b['is_burn'] and nb['lambda_pool'] == 1 and not nb['is_burn'] and b['p_clean'] == nb['p_clean'] and b['ec']['quota'] < nb['ec']['quota'])
+        snap['pools']['claude'].update(burning, weekly_hours_left=60.0)
         timed_burn = evaluate()
         k_soon = candidate(timed_burn, 'project-coding', 'k3:high')
         c_later = candidate(timed_burn, 'project-coding', 'sonnet:high')
-        check('burn urgency scales with time to weekly reset', k_soon['lambda_pool'] == 0.02 and k_soon['lambda_pool'] < c_later['lambda_pool'] < 0.25 and k_soon['weekly_hours_left'] == 6.0)
-        snap['pools']['kimi'].pop('weekly_hours_left', None)
-        snap['pools']['claude'].pop('weekly_hours_left', None)
-        snap['pools']['claude']['state'] = 'NORMAL'
+        check('burn urgency scales with time to weekly reset', k_soon['lambda_pool'] == curve(95, 6) < c_later['lambda_pool'] == curve(95, 60) < 0.75 and k_soon['weekly_hours_left'] == 6.0)
+        for _pk in ('kimi', 'claude'):
+            snap['pools'][_pk].update(not_burning)
         focus = ('global', ['kimi'], now + 3600)
         focused, unburned = evaluate(), evaluate(simulate_no_burn=True)
         check('focus gates other pools only in live view', blocked(focused, 'scout', 'haiku:high')['reason'] == 'focus_pool' and candidate(unburned, 'scout', 'haiku:high')['lambda_pool'] == 1)
@@ -5117,7 +5218,7 @@ def run_self_tests():
         check('cyclic and chained shared_account_with links never create nested or cyclic runtime billing',
               all(guarded[pool]['billing_parent'] is None and guarded[pool]['billing_parent_source'] is None
                   for pool in ('gpt-pi', 'gpt-omp', 'codex')))
-        with patch.dict(snap['pools']['claude'], {'state': 'EXPIRING_SURPLUS'}):
+        with patch.dict(snap['pools']['claude'], burning):
             plan_burn = candidate(evaluate(plan_policy), 'scout', 'haiku:high')
         check('plan costs honor live lambda but normal base costs never discount future rescue work',
               plan_burn['sub_amortized_usd'] == plan_c['sub_amortized_usd']
@@ -5511,8 +5612,8 @@ def run_self_tests():
         snap['pools']['gpt-pi']['window_5h_rem_pct'] = 30.0
         burst_eval = evaluate()
         sol_burst = candidate(burst_eval, 'project-coding', 'sol:high')
-        check('5h burst guard (<50%) pauses automatic expiring-credit burn',
-              not sol_burst['is_burn'] and sol_burst['burst_guarded'] and sol_burst['lambda_pool'] == 2.6)
+        check('5h burst guard blends an expiring-credit burn into a surcharge by 30%',
+              not sol_burst['is_burn'] and sol_burst['burst_guarded'] and 1.0 < sol_burst['lambda_pool'] < 2.6)
         _h5_pool = {'state': 'NORMAL', 'window_5h_rem_pct': 10.0, 'reset_credits_count': 1,
                     'reset_credits_soonest': now + 30 * 3600}
         _h5_elapsed = _pool_overlay('zz', {'zz': dict(_h5_pool, window_5h_resets_at=now - 60, burst_guarded=True)},
@@ -5641,7 +5742,7 @@ def run_self_tests():
                   for r in large_trial['roles'].values() for c in r['candidates'] for engine in ('ec', 'loss')))
         rescue_policy = _merge(base, {'role_overrides': {'project-coding': {'escalate_to': 'k3:high'}}})
         rescue_normal = candidate(evaluate(rescue_policy), 'project-coding', 'spark:max')
-        snap['pools']['kimi']['state'] = 'EXPIRING_SURPLUS'
+        snap['pools']['kimi'].update(burning)
         rescue_burn = candidate(evaluate(rescue_policy), 'project-coding', 'spark:max')
         check('burning a rescue pool never discounts rework or timeout segments',
               rescue_normal['escalation_target_base_cost'] == rescue_burn['escalation_target_base_cost']
@@ -5653,7 +5754,7 @@ def run_self_tests():
               and all(c['lambda_pool'] == c['lambda_normal'] and not c['is_burn'] and c['burn_reason'] is None
                       and not c['is_trial'] and c['ec']['trial_credit'] == c['loss']['trial_credit'] == 0
                       for c in review_burn['candidates']))
-        snap['pools']['kimi']['state'] = 'NORMAL'
+        snap['pools']['kimi'].update(not_burning)
         quality_rows = [dict(run_id='q' + str(i), ts=i, exit_class='ok') for i in range(9)]
         quality_outcomes = {'q0': {'label': 'takeover', 'source': 'inspector'},
                             'q1': {'label': 'rework', 'source': 'user'},
@@ -5717,7 +5818,7 @@ def run_self_tests():
         # neutral no-inspection alternative without auto-switching in shadow mode.
         saved_focus = focus
         focus = None
-        snap['pools']['muse']['state'] = 'EXPIRING_SURPLUS'
+        snap['pools']['muse'].update(burning)
         warn_plan = evaluate(base)
         warn_role = warn_plan['roles']['project-coding']
         warn_insp = warn_role['inspector']
@@ -5725,7 +5826,7 @@ def run_self_tests():
               warn_role['winner']['pool'] == 'muse' and warn_insp['required'] and warn_insp['status'] == 'ready'
               and warn_insp['cross_family'] and not warn_insp['focus_exemption_needed']
               and warn_insp['delta_ec'] > 0.01 and warn_insp['economic_warning'])
-        snap['pools']['muse']['state'] = 'NORMAL'
+        snap['pools']['muse'].update(not_burning)
         focus = saved_focus
         counterfactual = evaluate(_merge(burn_pin, {'auto_trial': {'bonus_usd': 100, 'bonus_loss': 100}}))
         check('neutral references are independent of Auto-Trial credits and manual pins',
@@ -6023,7 +6124,7 @@ def run_self_tests():
               and _cand_or_none(new_plan, 'review', 'pi-neon:high')['capabilities']['readonly_verified'] is True)
         with patch.dict(snap['pools']['agy'], {'state': 'COOLDOWN', 'cooldown_until': now + 7200,
                                                'reset_credits_count': 1}), \
-                patch.dict(snap['pools']['pi-ultra'], {'state': 'EXPIRING_SURPLUS', 'reset_credits_count': 2}):
+                patch.dict(snap['pools']['pi-ultra'], dict(burning, reset_credits_count=2)):
             pi_priced = evaluate(_merge(base, {'pool_economics': {
                 'agy': {'monthly_usd': 30}, 'pi-ultra': {'billing_parent': 'agy'}}}))
         pi_candidate = candidate(pi_priced, 'project-coding', 'pi-neon:high')
@@ -8308,13 +8409,13 @@ def run_self_tests():
                   and s22_row['live_score'] > s0_row['live_score'])
 
             # Dual burn pricing with expiring-surplus subscription pools.
-            l_snap['pools']['p_sonnet']['state'] = 'EXPIRING_SURPLUS'
-            l_snap['pools']['p_k31']['state'] = 'EXPIRING_SURPLUS'
+            l_snap['pools']['p_sonnet'].update(burning)
+            l_snap['pools']['p_k31'].update(burning)
             try:
                 lad_burn = build_dispatch_ladder(l_budget, reg, policy=l_base_pol, now=now)
             finally:
-                l_snap['pools']['p_sonnet']['state'] = 'NORMAL'
-                l_snap['pools']['p_k31']['state'] = 'NORMAL'
+                l_snap['pools']['p_sonnet'].update(not_burning)
+                l_snap['pools']['p_k31'].update(not_burning)
             burn_cands = [
                 c for t in lad_burn['grid'].values() for cell in t.values()
                 if cell['applicable'] for c in cell['candidates']]
@@ -8412,7 +8513,7 @@ def run_self_tests():
                   and neg_cand['rank'] == 2 and neg_cand['delta_to_winner'] == -0.20
                   and neg_cand['near_tie'] is False)
 
-            # Regression P1 #1: burst-guarded pool (lambda=1.8) never inverts ec_base < ec.
+            # Regression P1 #1: burst-guarded pool (30% left, lambda=2.0667) never inverts ec_base < ec.
             l_snap['pools']['p_sonnet'].update(burst_guarded=True, window_5h_rem_pct=30.0)
             l_snap['pools']['p_k31'].update(burst_guarded=True, window_5h_rem_pct=30.0)
             try:
@@ -8431,9 +8532,9 @@ def run_self_tests():
                                for c in cell['candidates']]
             burst_sim_cands = [c for t in lad_burst_sim['grid'].values() for cell in t.values()
                                for c in cell['candidates']]
-            check('ladder: burst-guarded pool (lambda=1.8) keeps ec_base >= ec and zero burn_credit',
+            check('ladder: burst-guarded pool (30% left, lambda=2.0667) keeps ec_base >= ec and zero burn_credit',
                   len(burst_cands) > 0
-                  and all(c['lambda_pool'] == 1.8 and c['lambda_normal'] == 1.8 for c in burst_cands)
+                  and all(c['lambda_pool'] == c['lambda_normal'] == 2.066667 for c in burst_cands)
                   and all(c['ec_base'] >= c['ec'] and c['ec_base'] == c['ec']
                           and c['burn_credit'] == 0.0 and c['burn_score_boost'] == 0.0
                           for c in burst_cands)
@@ -8446,11 +8547,11 @@ def run_self_tests():
                                'max_n': 50, 'bonus_usd': 0.35, 'bonus_loss': 5.0,
                                'exclude_agents': ['opus', 'sol2']},
             })
-            l_snap['pools']['p_sonnet']['state'] = 'EXPIRING_SURPLUS'
+            l_snap['pools']['p_sonnet'].update(burning)
             try:
                 lad_asym = build_dispatch_ladder(l_budget, reg, policy=asym_pol, now=now)
             finally:
-                l_snap['pools']['p_sonnet']['state'] = 'NORMAL'
+                l_snap['pools']['p_sonnet'].update(not_burning)
             asym_cells = [cell for t in lad_asym['grid'].values() for cell in t.values()
                           if cell['applicable'] and cell['candidates']]
             asym_pairs = [(cell, c) for cell in asym_cells for c in cell['candidates'][1:]]
@@ -8572,7 +8673,7 @@ def run_self_tests():
                                observed_30d_api_usd={'p_sonnet': 900.0},
                                observed_30d_main_api_usd={'p_opus': 40.0})
             prep_same, prep_counts, eager_counts = [], [], []
-            l_snap['pools']['p_sonnet']['state'] = 'EXPIRING_SURPLUS'
+            l_snap['pools']['p_sonnet'].update(burning)
             try:
                 for _pol, _sim in ((l_base_pol, False), (l_base_pol, True), (prep_pol, False), (asym_pol, False)):
                     l_counts.clear()
@@ -8595,7 +8696,7 @@ def run_self_tests():
                         tier_same.append(json.dumps(via_prepared) == json.dumps(direct))
                         via_prepared['policy']['role_overrides'].clear()
             finally:
-                l_snap['pools']['p_sonnet']['state'] = 'NORMAL'
+                l_snap['pools']['p_sonnet'].update(not_burning)
             check('ladder: shared prepared inputs are bit-identical to loading every tier separately',
                   len(prep_same) == 4 and all(prep_same))
             check('ladder: prepared inputs load ledger, outcomes, prices and budget exactly once for all tiers',

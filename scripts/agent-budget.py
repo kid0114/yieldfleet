@@ -107,7 +107,6 @@ DEFAULT_AGY_QUOTA_CACHE = os.path.join(HOME, ".gemini", "antigravity-cli", "agy-
 DEFAULT_TTL_SEC = 300.0
 STALE_WARN_SEC = 900.0
 STALE_RESET_LAG_SEC = 60.0  # tolerate brief cache rollover/clock skew, not expired windows
-EXPIRING_WINDOW_HOURS = 65.0  # ~2.7 days (covers ~2.5-day burn-down window cleanly)
 CREDIT_EXPIRING_WINDOW_HOURS = 72.0  # saved reset credits expiring within 72h drive burn-first
 BOX_WIDTH = 74
 
@@ -2184,7 +2183,472 @@ def apply_overrides(
     return merged
 
 
-CONSERVE_REASON_5H = "5h window low (<20% left; short-term throttle to preserve review headroom)"
+# ---------------------------------------------------------------------------
+# Continuous weekly / five-hour pacing (pure policy math, shared with agent-routing.py)
+# ---------------------------------------------------------------------------
+
+CONSERVE_LAMBDA = 2.6
+HARD_FLOOR_PCT = 2.0  # at or below this effective balance a window is binding: ineligible
+NO_BURN_FLOOR_PCT = 4.0  # below this weekly balance no burn discount ever applies
+EXPIRING_LAMBDA_MAX = 0.75
+WEEKLY_WINDOW_HOURS = 168.0
+
+
+def weekly_pacing(eff_wk_rem: Any, wk_h: Any, *, fresh: bool = True, deficit_relief: bool = False) -> Dict[str, Any]:
+    """Coupled bidirectional weekly curve: (effective remaining %, hours to reset) -> economic lambda.
+
+    status: known | low_confidence | unknown_reset | stale_reset | unverified. Only `known`
+    telemetry may earn a discount. deficit_relief caps the deficit penalty at 1.0 (saved reset
+    credit or redundant family accounts) but never waives low-tank conservation.
+    """
+    rem = float(eff_wk_rem) if _finite_num(eff_wk_rem) else None
+    hours = float(wk_h) if _finite_num(wk_h) else None
+    margin = 10.0 * (_clamp(hours / 48.0, 0.0, 1.0) if hours is not None else 1.0)
+    pace = 100.0 * hours / WEEKLY_WINDOW_HOURS if hours is not None and hours > 0 else None
+    net = rem - pace - margin if rem is not None and pace is not None else None
+    h_start: Optional[float] = None
+    if rem is None:
+        lam, status = 1.0, "unverified"
+    elif hours is None:
+        status = "unknown_reset"
+        lam = 1.0 + 1.6 * _clamp((30.0 - rem) / 30.0, 0.0, 1.0)
+        if rem <= 12.0:
+            lam = max(CONSERVE_LAMBDA, lam)
+    elif hours <= 0:
+        # An elapsed timestamp proves neither the old balance nor a replenished one.
+        lam, status = 1.0, "stale_reset"
+    else:
+        status = "known" if fresh else "low_confidence"
+        if rem >= pace:
+            s = _clamp(net / min(40.0, max(rem, 1e-6)), 0.0, 1.0) if net > 0 else 0.0
+            h_start = 72.0 + 24.0 * s
+            x = _clamp(1.0 - hours / h_start, 0.0, 1.0)
+            tau = _clamp((rem - 2.0) / 3.0, 0.0, 1.0)
+            # Early-week nudge for being ahead of pace (full 15% by day 3); the expiry curve adds the rest.
+            early = 0.15 * _clamp((rem - pace) / 25.0, 0.0, 1.0) * _clamp((WEEKLY_WINDOW_HOURS - hours) / 72.0, 0.0, 1.0)
+            late = 0.80 * s * (3.0 * x / (1.0 + 2.0 * x))
+            lam = 1.0 - (early + late) * tau
+            if rem < NO_BURN_FLOOR_PCT or not fresh:
+                lam = max(1.0, lam)
+        else:
+            # Burst grace shrinks from 28pp early in the week (sprint days) to 10pp in the final 48h.
+            grace = (10.0 + 18.0 * _clamp((hours - 48.0) / 96.0, 0.0, 1.0)) * _clamp((rem - 12.0) / 38.0, 0.0, 1.0)
+            lam = 1.0 + 1.6 * _clamp((pace - rem - grace) / 25.0, 0.0, 1.0)
+            if deficit_relief:
+                lam = min(lam, 1.0)
+        w = _clamp((15.0 - rem) / 3.0, 0.0, 1.0) * _clamp(1.0 - net / 3.0, 0.0, 1.0)
+        lam += w * (CONSERVE_LAMBDA - lam)
+    if hours is not None and hours > 0 and lam <= EXPIRING_LAMBDA_MAX and rem is not None and rem >= NO_BURN_FLOOR_PCT:
+        opportunity = "EXPIRING_SURPLUS"
+    else:
+        opportunity = "DEFICIT" if lam > 1.0 else "NORMAL"
+    return {"lambda_wk": lam, "weekly_status": status, "weekly_opportunity": opportunity,
+            "weekly_pace_pct": pace, "weekly_margin_pct": margin, "linear_net_surplus_pct": net,
+            "h_start_hours": h_start}
+
+
+def five_hour_blend(has_window: bool, eff_rem5: Any) -> Tuple[float, str]:
+    """(b, guard). A window with missing telemetry is UNVERIFIED, never 'no window'."""
+    if not has_window:
+        return 0.0, "NONE"
+    if not _finite_num(eff_rem5):
+        return 0.0, "UNVERIFIED"
+    b = _clamp((50.0 - float(eff_rem5)) / 30.0, 0.0, 1.0)
+    return b, "CONSERVE" if b >= 1.0 else "BURST_GUARDED" if b > 0.0 else "CLEAR"
+
+
+def blend_pool_lambda(lambda_wk: float, b: float, guard: str = "") -> float:
+    """Linear five-hour blend; only an unverified window (not rem5 < 50%) forbids a discount."""
+    lam = lambda_wk + b * (CONSERVE_LAMBDA - lambda_wk)
+    return max(1.0, lam) if guard == "UNVERIFIED" else lam
+
+
+def reset_bucket(pool_lambda: float, b: float, wk_h: Optional[float], eff_wk_rem: Optional[float]) -> float:
+    """Canonical reset-urgency bucket (lower resets sooner), shared by ranking and display."""
+    if pool_lambda > 1.0 or b > 0.0 or (
+            wk_h is not None and eff_wk_rem is not None and eff_wk_rem < 100.0 * wk_h / WEEKLY_WINDOW_HOURS):
+        return 7.0
+    if wk_h is None or wk_h <= 0:  # an elapsed reset is unknown, never "most urgent"
+        return 3.5
+    if wk_h >= 160.0:
+        return 6.5
+    return float(min(6, int(wk_h // 24.0)))
+
+
+# ---------------------------------------------------------------------------
+# Canonical billing identity & cross-process shared-pool reservations
+# ---------------------------------------------------------------------------
+
+RESERVATION_TELEMETRY_LAG_SEC = 600.0
+RESERVATION_ORPHAN_GRACE_SEC = 120
+RESERVATION_ORPHAN_MAX_SEC = 1800
+RESERVATION_RELEASED_KEEP_SEC = 3600.0
+MAX_UNKNOWN_USAGE_JOBS = 2
+
+
+def _billing_parents(pools: Dict[str, Any]) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """child -> primary edges from `primary` / `shared_account_with` / `shared_aliases`, plus per-pool errors."""
+    parents: Dict[str, str] = {}
+    errors: Dict[str, str] = {}
+
+    def link(child: str, parent: str) -> None:
+        if parents.setdefault(child, parent) != parent:
+            errors[child] = f"conflicting billing primaries for pool '{child}': '{parents[child]}' and '{parent}'"
+
+    for key, rec in pools.items():
+        if not isinstance(rec, dict):
+            continue
+        name = _canonical_pool_name(key)
+        for field in ("shared_account_with", "primary"):
+            ref = rec.get(field)
+            if ref in (None, "", False, True):
+                continue
+            if not isinstance(ref, str) or not ref.strip():
+                errors[name] = f"invalid {field} for pool '{name}': {ref!r}"
+            elif field == "shared_account_with" or _canonical_pool_name(ref) != name:
+                link(name, _canonical_pool_name(ref))
+    explicit = dict(parents)
+    for key, rec in pools.items():
+        aliases = rec.get("shared_aliases") if isinstance(rec, dict) else None
+        for alias in aliases if isinstance(aliases, (list, tuple)) else []:
+            child, name = _canonical_pool_name(alias), _canonical_pool_name(key)
+            if not child:
+                continue
+            declared = explicit.get(child)
+            if declared is None:
+                link(child, name)
+            elif name not in (declared, explicit.get(declared)):
+                errors[child] = f"conflicting billing primaries for pool '{child}': '{declared}' and '{name}'"
+    return parents, errors
+
+
+def resolve_canonical_pool(pool: Any, pools: Dict[str, Any]) -> str:
+    """Canonical billing pool id; cyclic, conflicting or dangling identity links raise ValueError."""
+    return _walk_billing_identity(_canonical_pool_name(pool), pools, *_billing_parents(pools))
+
+
+def _walk_billing_identity(name: str, pools: Dict[str, Any], parents: Dict[str, str], errors: Dict[str, str]) -> str:
+    known = {_canonical_pool_name(key) for key in pools}
+    chain = [name]
+    while True:
+        if chain[-1] in errors:
+            raise ValueError(errors[chain[-1]])
+        parent = parents.get(chain[-1])
+        if parent is None:
+            return chain[-1]
+        if parent in chain:
+            raise ValueError("cyclic billing identity: " + " -> ".join(chain + [parent]))
+        if parent not in known:
+            raise ValueError(f"pool '{chain[-1]}' references unknown billing primary '{parent}'")
+        chain.append(parent)
+
+
+def canonical_billing_map(pools: Dict[str, Any]) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Read-only (canonical ids, errors). An invalid link group still shares ONE id: display degrades, never splits."""
+    parents, errors = _billing_parents(pools)
+    out: Dict[str, str] = {}
+    problems: Dict[str, str] = {}
+    for key in pools:
+        name = _canonical_pool_name(key)
+        try:
+            out[name] = _walk_billing_identity(name, pools, parents, errors)
+        except ValueError as exc:
+            problems[name] = str(exc)
+            seen, cursor = [name], name
+            while parents.get(cursor) and parents[cursor] not in seen:
+                cursor = parents[cursor]
+                seen.append(cursor)
+            # Everything that enters a cycle converges on the same smallest cycle member.
+            loop = seen[seen.index(parents[cursor]):] if parents.get(cursor) in seen else [cursor]
+            out[name] = min(loop)
+    return out, problems
+
+
+def _reservations_path(budget_dir: Optional[str] = None) -> str:
+    return os.path.join(_budget_dir(budget_dir), "reservations.json")
+
+
+def _reservations_lock(budget_dir: Optional[str] = None):
+    return _exclusive_flock(os.path.join(_budget_dir(budget_dir), ".reservations.lock"))
+
+
+def load_reservations(budget_dir: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+    """Lock-free read-only view (writes are atomic replaces); unreadable state reads as empty."""
+    raw = _load_json_safe(_reservations_path(budget_dir), {})
+    rows = raw.get("reservations") if isinstance(raw, dict) else None
+    return {k: v for k, v in rows.items() if isinstance(v, dict)} if isinstance(rows, dict) else {}
+
+
+def _load_reservations_for_write(budget_dir: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+    """Fail closed: a corrupt store must never be mistaken for zero outstanding reservations."""
+    path = _reservations_path(budget_dir)
+    try:
+        with open(path, "r", encoding="utf-8") as stream:
+            raw = json.load(stream)
+    except FileNotFoundError:
+        return {}
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError(f"invalid reservation store: {path}") from exc
+    rows = raw.get("reservations") if isinstance(raw, dict) else None
+    if not isinstance(rows, dict) or not all(isinstance(v, dict) for v in rows.values()):
+        raise ValueError(f"invalid reservation store: {path}")
+    return rows
+
+
+def _save_reservations(rows: Dict[str, Dict[str, Any]], budget_dir: Optional[str] = None) -> None:
+    _atomic_write_json(_reservations_path(budget_dir), {"version": 1, "reservations": rows})
+
+
+def _process_identity(pid: Any) -> Tuple[str, Optional[str]]:
+    """('live'|'dead'|'unknown', start token). The token distinguishes a reused PID from the original."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or not _pid_alive(pid):
+        return "dead", None
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as stream:
+            fields = stream.read().rpartition(")")[2].split()
+        return ("dead", None) if fields[0] == "Z" else ("live", "proc:" + fields[19])
+    except (OSError, IndexError):
+        pass
+    try:
+        # Pin locale and timezone: lstart is rendered text and must compare equal across callers.
+        res = subprocess.run(["ps", "-o", "stat=,lstart=", "-p", str(pid)], capture_output=True, text=True,
+                             timeout=5, env=dict(os.environ, LC_ALL="C", TZ="UTC"))
+    except (OSError, subprocess.SubprocessError):
+        return "unknown", None
+    parts = res.stdout.split()
+    if len(parts) < 2:
+        return ("unknown", None) if _pid_alive(pid) else ("dead", None)
+    return ("dead", None) if parts[0].startswith("Z") else ("live", "ps:" + " ".join(parts[1:]))
+
+
+def _reservation_liveness(rec: Dict[str, Any]) -> str:
+    """live if the owner OR the spawned worker is confirmed; dead only when neither can still be running."""
+    verdicts = []
+    for pid_key, start_key in (("owner_pid", "owner_process_start"), ("worker_pid", "worker_process_start")):
+        if rec.get(pid_key) is None:
+            continue
+        status, token = _process_identity(rec[pid_key])
+        recorded = rec.get(start_key)
+        if status == "live":
+            status = "unknown" if not recorded else "live" if token == recorded else "dead"
+        verdicts.append(status)
+    return "live" if "live" in verdicts else "unknown" if "unknown" in verdicts else "dead"
+
+
+def _orphan_ttl_s(hard_timeout_s: Any) -> float:
+    base = float(hard_timeout_s) if _finite_num(hard_timeout_s) and float(hard_timeout_s) > 0 else RESERVATION_ORPHAN_MAX_SEC
+    return float(min(base + RESERVATION_ORPHAN_GRACE_SEC, RESERVATION_ORPHAN_MAX_SEC))
+
+
+def _usage_estimate(value: Any) -> Dict[str, Optional[float]]:
+    value = value if isinstance(value, dict) else {}
+    return {key: float(value[key]) if _finite_num(value.get(key)) and float(value[key]) >= 0 else None
+            for key in ("wk_pct", "h5_pct")}
+
+
+def _reservation_release_reason(rec: Dict[str, Any], telemetry_at: Optional[float], cur: float) -> Optional[str]:
+    """Why a reservation no longer holds capacity, or None while it must keep being subtracted."""
+    state = rec.get("state")
+    if state == "settled_pending_telemetry":
+        settled = float(rec["settled_at"]) if _finite_num(rec.get("settled_at")) else 0.0
+        if telemetry_at is not None and telemetry_at > settled:
+            return "telemetry_reflected"
+        return "telemetry_lag_elapsed" if cur - settled > RESERVATION_TELEMETRY_LAG_SEC else None
+    if state != "active":
+        return "released"
+    liveness = _reservation_liveness(rec)
+    if liveness == "dead":
+        return "owner_dead"
+    lease = rec.get("lease_until")
+    # A confirmed live worker is never reclaimed by TTL; only an unverifiable one is.
+    return "lease_expired" if liveness == "unknown" and not (_finite_num(lease) and float(lease) > cur) else None
+
+
+def _group_telemetry_at(canonical: str, canon: Dict[str, str], pools: Dict[str, Any], collected_at: Any) -> Optional[float]:
+    """Newest telemetry for one billing pool. Its own fetch time wins: an aggregate refresh that
+    only advanced OTHER collectors has not observed this pool's completed work."""
+    stamps, dated = [], False
+    for key, rec in pools.items():
+        if isinstance(rec, dict) and canon.get(_canonical_pool_name(key)) == canonical:
+            fetched = rec.get("fetched_at", rec.get("fetchedAt"))
+            if _finite_num(fetched):
+                dated = True
+                if not rec.get("stale_carry_forward"):
+                    stamps.append(float(fetched))
+    if stamps:
+        return max(stamps)
+    return float(collected_at) if not dated and _finite_num(collected_at) else None
+
+
+def reservation_usage(rows: Optional[Dict[str, Any]], pools: Dict[str, Any], collected_at: Any,
+                      now: float) -> Dict[str, Dict[str, Any]]:
+    """Unreflected usage and in-flight counts per canonical pool (pure read; reclaims nothing)."""
+    out: Dict[str, Dict[str, Any]] = {}
+    canon = canonical_billing_map(pools)[0] if rows else {}
+    for rec in (rows or {}).values():
+        name = _canonical_pool_name(rec.get("canonical_pool_id"))
+        name = canon.get(name, name)
+        if _reservation_release_reason(rec, _group_telemetry_at(name, canon, pools, collected_at), now):
+            continue
+        entry = out.setdefault(name, {"wk_pct": 0.0, "h5_pct": 0.0, "in_flight": 0, "unknown_in_flight": 0})
+        usage = _usage_estimate(rec.get("settled_window_usage") or rec.get("estimated_window_usage"))
+        for key in ("wk_pct", "h5_pct"):
+            entry[key] += usage[key] or 0.0
+        if rec.get("state") == "active":
+            entry["in_flight"] += 1
+            entry["unknown_in_flight"] += rec.get("usage_known") is False
+    return out
+
+
+def _reconcile_reservations(rows: Dict[str, Dict[str, Any]], pools: Dict[str, Any], collected_at: Any, cur: float) -> None:
+    """Release reflected/orphaned entries, renew confirmed live leases, prune old history (lock held)."""
+    canon = canonical_billing_map(pools)[0]
+    for rid, rec in list(rows.items()):
+        if rec.get("state") == "released":
+            released = rec.get("released_at")
+            if not _finite_num(released) or cur - float(released) > RESERVATION_RELEASED_KEEP_SEC:
+                del rows[rid]
+            continue
+        name = _canonical_pool_name(rec.get("canonical_pool_id"))
+        name = canon.get(name, name)
+        reason = _reservation_release_reason(rec, _group_telemetry_at(name, canon, pools, collected_at), cur)
+        if reason:
+            rec.update(state="released", released_at=cur, release_reason=reason)
+        elif rec["state"] == "active" and _finite_num(rec.get("lease_until")) and rec["lease_until"] <= cur:
+            rec["lease_until"] = cur + _orphan_ttl_s(rec.get("hard_timeout_s"))
+
+
+def acquire_pool_admission(
+    pool: str, *, agent_id: str = "", hard_timeout_s: Any = 1200, estimated_usage: Optional[Dict[str, Any]] = None,
+    allow_overflow: bool = True, metered: bool = False, owner_pid: Optional[int] = None,
+    now: Optional[float] = None, budget_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Atomically admit one job onto a canonical billing pool and persist its reservation.
+
+    The cross-process lock covers read -> reconcile -> evaluate -> write only; it is released
+    before this returns, so it is never held while an agent runs. Denials carry a `reason`:
+    cooldown | quota_floor | projected_headroom | prefer_other_pool | unknown_usage_capacity.
+    metered (pay-as-you-go) pools have no subscription window, so only cooldown applies.
+    """
+    cur = time.time() if now is None else float(now)
+    name = _canonical_pool_name(pool)
+    if not name:
+        raise ValueError("admission requires a pool")
+    usage = _usage_estimate(estimated_usage)
+    pid = os.getpid() if owner_pid is None else owner_pid
+    start_token = _process_identity(pid)[1]
+    with _reservations_lock(budget_dir):
+        rows = _load_reservations_for_write(budget_dir)
+        snap = _load_json_safe(os.path.join(_budget_dir(budget_dir), "snapshot.json"), {})
+        snap = snap if isinstance(snap, dict) else {}
+        snap_pools = snap.get("pools") if isinstance(snap.get("pools"), dict) else {}
+        _reconcile_reservations(rows, snap_pools, snap.get("collected_at"), cur)
+        ev = evaluate_all(snap, overrides=load_overrides(now=cur, budget_dir=budget_dir),
+                          raw_overrides=_load_raw_overrides(budget_dir), reservations=rows, now=cur)
+        pools = ev["pools"]
+        canonical = resolve_canonical_pool(name, pools)
+        members = [rec for key, rec in pools.items() if rec.get("canonical_pool_id") == canonical]
+        held = reservation_usage(rows, pools, ev["collected_at"], cur).get(canonical) or {}
+        in_flight, unknown = int(held.get("in_flight") or 0), int(held.get("unknown_in_flight") or 0)
+
+        balances = {}
+        for key, eff_key in (("wk_pct", "weekly_eff_rem_pct"), ("h5_pct", "window_5h_eff_rem_pct")):
+            known = [float(rec[eff_key]) for rec in members if _finite_num(rec.get(eff_key))]
+            balances[key] = min(known) if known else None
+        has_h5 = any(rec.get("five_hour_guard") not in (None, "NONE") for rec in members)
+        binding = [key for key in ("wk_pct", "h5_pct") if key == "wk_pct" or has_h5]
+        usage_known = all(balances[key] is not None and usage[key] is not None for key in binding)
+
+        reason = detail = ""
+        floors = [key for key in binding if balances[key] is not None and balances[key] <= HARD_FLOOR_PCT]
+        # A merely unconfirmed recovery is not an active cooldown: blocking an explicit pin on it would
+        # also block the dispatch whose preflight refresh confirms it. Routing still ranks it ineligible.
+        cooled = next((rec for rec in members if rec.get("state") == "COOLDOWN"
+                       and not rec.get("recovery_unconfirmed")), None)
+        breached = [key for key in binding if balances[key] is not None and usage[key] is not None
+                    and balances[key] - usage[key] <= HARD_FLOOR_PCT]
+        if cooled is not None and not floors:
+            reason, detail = "cooldown", str(cooled.get("reason") or "")
+        elif metered:
+            pass
+        elif floors:
+            reason = "quota_floor"
+            detail = ", ".join(f"{key} effective balance {balances[key]:.1f}% <= {HARD_FLOOR_PCT:.0f}%" for key in floors)
+        elif breached:
+            reason = "projected_headroom"
+            detail = ", ".join(f"{key} {balances[key]:.1f}% - {usage[key]:.1f}% reserved breaches the "
+                               f"{HARD_FLOOR_PCT:.0f}% floor" for key in breached)
+        elif not usage_known and unknown >= MAX_UNKNOWN_USAGE_JOBS:
+            reason, detail = "unknown_usage_capacity", f"{unknown} unknown-usage jobs already active"
+        elif not usage_known and unknown >= 1 and not allow_overflow:
+            reason, detail = "prefer_other_pool", "one unknown-usage job already active"
+
+        result = {"admitted": not reason, "reason": reason, "detail": detail, "reservation_id": None,
+                  "canonical_pool_id": canonical, "usage_known": usage_known, "in_flight_pool_count": in_flight,
+                  "weekly_eff_rem_pct": balances["wk_pct"], "window_5h_eff_rem_pct": balances["h5_pct"]}
+        if not reason:
+            rid = "rsv_" + secrets.token_hex(8)
+            rows[rid] = {
+                "reservation_id": rid, "canonical_pool_id": canonical, "pool": name, "agent_id": agent_id,
+                "owner_pid": pid, "owner_process_start": start_token, "created_at": cur,
+                "lease_until": cur + _orphan_ttl_s(hard_timeout_s), "hard_timeout_s": hard_timeout_s,
+                "estimated_window_usage": usage, "usage_known": True if metered else usage_known,
+                "state": "active", "settled_at": None,
+            }
+            result.update(reservation_id=rid, in_flight_pool_count=in_flight + 1)
+        _save_reservations(rows, budget_dir)
+    return result
+
+
+def _update_reservation(reservation_id: str, mutate, budget_dir: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Mutate one ACTIVE reservation under the lock; None when it is no longer active."""
+    with _reservations_lock(budget_dir):
+        rows = _load_reservations_for_write(budget_dir)
+        rec = rows.get(reservation_id)
+        if rec is None or rec.get("state") != "active":
+            return None
+        mutate(rec)
+        _save_reservations(rows, budget_dir)
+        return dict(rec)
+
+
+def renew_reservation_lease(reservation_id: str, *, now: Optional[float] = None,
+                            budget_dir: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    cur = time.time() if now is None else float(now)
+    return _update_reservation(reservation_id, lambda rec: rec.update(
+        lease_until=max(float(rec.get("lease_until") or 0.0), cur + _orphan_ttl_s(rec.get("hard_timeout_s")))), budget_dir)
+
+
+def attach_reservation_worker(reservation_id: str, pid: int, *, budget_dir: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Bind the spawned worker so capacity stays held if only the launcher dies."""
+    token = _process_identity(pid)[1]
+    if token is None:
+        return None
+    return _update_reservation(reservation_id, lambda rec: rec.update(
+        worker_pid=pid, worker_process_start=token), budget_dir)
+
+
+def settle_reservation(reservation_id: str, *, actual_usage: Optional[Dict[str, Any]] = None,
+                       now: Optional[float] = None, budget_dir: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Finish a dispatched job but keep subtracting its usage until provider telemetry reflects it."""
+    cur = time.time() if now is None else float(now)
+
+    def mutate(rec: Dict[str, Any]) -> None:
+        actual, estimate = _usage_estimate(actual_usage), _usage_estimate(rec.get("estimated_window_usage"))
+        rec.update(state="settled_pending_telemetry", settled_at=cur, settled_window_usage={
+            key: actual[key] if actual[key] is not None else estimate[key] for key in actual})
+    return _update_reservation(reservation_id, mutate, budget_dir)
+
+
+def release_reservation(reservation_id: str, *, now: Optional[float] = None,
+                        budget_dir: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Drop a reservation whose worker never started, so it cannot have consumed quota."""
+    cur = time.time() if now is None else float(now)
+    return _update_reservation(reservation_id, lambda rec: rec.update(
+        state="released", released_at=cur, release_reason="not_dispatched"), budget_dir)
+
+
+CONSERVE_REASON_5H = "5h window low (<=20% left; short-term throttle to preserve review headroom)"
 CONSERVE_REASON_WEEKLY_TIGHT = "tight weekly quota pacing"
 CONSERVE_REASON_WEEKLY_NEAR_EMPTY = "weekly quota nearly exhausted (<=5% left)"
 CONSERVE_REASON_WEEKLY_CRIT = "low weekly quota (<=12% left)"
@@ -2193,8 +2657,14 @@ CONSERVE_REASON_BOTH = "low 5h headroom and tight weekly pacing"
 
 def classify_pool(
     rec: Dict[str, Any], now: Optional[float] = None, *, shared_h5_rem: Optional[float] = None,
+    reserved: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Deterministic 4-state classifier: COOLDOWN | CONSERVE | EXPIRING_SURPLUS | NORMAL."""
+    """Deterministic 4-state classifier: COOLDOWN | CONSERVE | EXPIRING_SURPLUS | NORMAL.
+
+    State is a summary for existing consumers; weekly_opportunity, five_hour_guard and pool_lambda
+    are reported independently so a guard never hides the underlying opportunity. `reserved` holds
+    in-flight/unreflected usage: every decision uses effective balances, *_rem_pct stay as reported.
+    """
     cur = time.time() if now is None else now
     rec = dict(rec)
     _clean_extra_reset(rec, cur)
@@ -2212,6 +2682,11 @@ def classify_pool(
     eff_h5_rem = None if h5_expired else h5_rem
     if shared_h5_rem is not None:
         eff_h5_rem = min(eff_h5_rem, shared_h5_rem) if _finite_num(eff_h5_rem) else shared_h5_rem
+    reserved = reserved or {}
+    if _finite_num(eff_wk_rem):
+        eff_wk_rem = max(0.0, float(eff_wk_rem) - float(reserved.get("wk_pct") or 0.0))
+    if _finite_num(eff_h5_rem):
+        eff_h5_rem = max(0.0, float(eff_h5_rem) - float(reserved.get("h5_pct") or 0.0))
     conf = str(rec.get("conf") or "low").lower()
     exhausted = bool(rec.get("exhausted"))
     cd_until = rec.get("cooldown_until")
@@ -2237,47 +2712,36 @@ def classify_pool(
     )
 
     net_surplus: Optional[float] = None
-    if not wk_expired and isinstance(wk_rem, (int, float)) and wk_hours_left is not None:
-        used_pct = _clamp(100.0 - float(wk_rem), 0.0, 100.0)
+    if _finite_num(eff_wk_rem) and wk_hours_left is not None:
+        used_pct = _clamp(100.0 - float(eff_wk_rem), 0.0, 100.0)
         elapsed_frac = _clamp((168.0 - wk_hours_left) / 168.0, 0.15, 0.98)
         rem_frac = _clamp(wk_hours_left / 168.0, 0.0, 1.0)
         projected_use = min((used_pct / elapsed_frac) * rem_frac, 100.0)
-        net_surplus = round(float(wk_rem) - projected_use - 10.0, 1)
+        net_surplus = round(float(eff_wk_rem) - projected_use - 10.0, 1)
 
-    # Net surplus already subtracts the 10% safety margin: raw leftovers of 10/20/25%.
-    burn_threshold = (0.0 if wk_hours_left <= 24.0 else 10.0 if wk_hours_left <= 48.0 else 15.0) if wk_hours_left is not None else None
-    weekly_burn = (
-        not wk_expired and wk_hours_left is not None and wk_hours_left <= EXPIRING_WINDOW_HOURS
-        and conf in ("high", "med") and net_surplus is not None and net_surplus >= burn_threshold
-    )
-
-    low_h5 = isinstance(eff_h5_rem, (int, float)) and eff_h5_rem < 20.0
-    near_empty_weekly = (
-        not wk_expired
-        and isinstance(eff_wk_rem, (int, float))
-        and 2.0 < eff_wk_rem <= 5.0
-        and (wk_hours_left is None or wk_hours_left > 1.0)
-    )
-    low_weekly = (
-        not wk_expired
-        and isinstance(eff_wk_rem, (int, float))
-        and 5.0 < eff_wk_rem <= 12.0
-        and (wk_hours_left is None or wk_hours_left > 2.0)
-    )
-    crit_weekly = near_empty_weekly or low_weekly
-    tight_weekly = (
-        not wk_expired
-        and isinstance(wk_rem, (int, float)) and not isinstance(wk_rem, bool)
-        and float(wk_rem) < 50.0
-        and net_surplus is not None
-        and net_surplus < -15.0
-        and (wk_hours_left is None or wk_hours_left > 48.0)
-    )
     rc_expired = (
         isinstance(rc_soonest, (int, float)) and not isinstance(rc_soonest, bool)
         and rc_soonest <= cur
     )
     rc_cushion = rc_count >= 1 and not rc_expired
+
+    pace_hours = (wk_reset - cur) / 3600.0 if _finite_num(wk_reset) else None
+    pacing = weekly_pacing(eff_wk_rem, pace_hours, fresh=conf in ("high", "med"), deficit_relief=rc_cushion)
+    lambda_wk = pacing["lambda_wk"]
+    # A rolled-over window is replenished; a live window without a reading stays unverified.
+    has_h5 = (_finite_num(h5_rem) or _finite_num(h5_reset) or shared_h5_rem is not None
+              or rec.get("window_5h_status") == "awaiting_update")
+    h5_blend, h5_guard = five_hour_blend(has_h5, 100.0 if h5_expired and eff_h5_rem is None else eff_h5_rem)
+    pool_lambda = blend_pool_lambda(lambda_wk, h5_blend, h5_guard)
+    low_h5 = h5_blend >= 1.0
+    h5_partial = 0.0 < h5_blend < 1.0
+    weekly_conserve = lambda_wk >= CONSERVE_LAMBDA - 1e-9
+    near_empty_weekly = weekly_conserve and eff_wk_rem <= 5.0
+    low_weekly = weekly_conserve and 5.0 < eff_wk_rem <= 12.0
+    crit_weekly = near_empty_weekly or low_weekly
+    credit_cushioned = rc_cushion and not weekly_conserve and weekly_pacing(
+        eff_wk_rem, pace_hours)["lambda_wk"] >= CONSERVE_LAMBDA - 1e-9
+    burnable = eff_wk_rem is None or eff_wk_rem >= NO_BURN_FLOOR_PCT
 
     state = "NORMAL"
     reason = "within normal budget"
@@ -2287,33 +2751,37 @@ def classify_pool(
     if (
         exhausted
         or (isinstance(cd_until, (int, float)) and cd_until > cur)
-        or (isinstance(eff_h5_rem, (int, float)) and eff_h5_rem <= 2.0)
-        or (isinstance(eff_wk_rem, (int, float)) and eff_wk_rem <= 2.0)
+        or (isinstance(eff_h5_rem, (int, float)) and eff_h5_rem <= HARD_FLOOR_PCT)
+        or (isinstance(eff_wk_rem, (int, float)) and eff_wk_rem <= HARD_FLOOR_PCT)
     ):
         state = "COOLDOWN"
         reason = "quota exhausted or reactive cooldown"
-    elif has_expiring_credit:
+    elif has_expiring_credit and burnable:
         # Saved weekly reset credit expiring soon supersedes weekly pacing CONSERVE:
         # remaining weekly quota should be burned before triggering the expiring reset.
         exp_s = fmt_duration_compact(rc_hours_left * 3600)
         if low_h5:
             state = "CONSERVE"
             reason = f"low 5h headroom ({eff_h5_rem:.0f}% left; +{rc_count} reset expires in {exp_s})"
-        elif isinstance(eff_h5_rem, (int, float)) and eff_h5_rem < 50.0:
+        elif h5_partial:
             burst_guarded = True
             reason = f"+{rc_count} reset credit(s) expiring in {exp_s}, paused by 5h <50% burst guard ({eff_h5_rem:.0f}% left)"
+        elif h5_guard == "UNVERIFIED":
+            reason = f"+{rc_count} reset credit(s) expiring in {exp_s}, paused: 5h window unverified"
         else:
             state = "EXPIRING_SURPLUS"
             reason = f"+{rc_count} reset credit(s) expiring in {exp_s} (burn before reset)"
-    elif has_announced_reset:
+    elif has_announced_reset and burnable:
         # An external reset has the same burn priority as a saved credit, not its UI identity.
         exp_s = fmt_duration_compact(extra_hours_left * 3600)
         if low_h5:
             state = "CONSERVE"
             reason = f"low 5h headroom (announced reset in {exp_s})"
-        elif eff_h5_rem is not None and float(eff_h5_rem) < 50.0:
+        elif h5_partial:
             burst_guarded = True
             reason = f"announced reset in {exp_s}, paused by 5h <50% burst guard ({eff_h5_rem:.0f}% left)"
+        elif h5_guard == "UNVERIFIED":
+            reason = f"announced reset in {exp_s}, paused: 5h window unverified"
         else:
             state = "EXPIRING_SURPLUS"
             note = rec.get("extra_reset_note")
@@ -2323,26 +2791,28 @@ def classify_pool(
         state = "CONSERVE"
         reason = "low 5h headroom or tight weekly pacing"
         weekly_pacing_only = False
-    elif weekly_burn and (eff_h5_rem is None or float(eff_h5_rem) >= 50.0):
-        # Tiered weekly surplus outranks weekly-pacing CONSERVE, but never the 5h guard.
-        state = "EXPIRING_SURPLUS"
-        reason = f"net surplus {net_surplus:.0f}% resetting in {fmt_duration_compact(wk_hours_left * 3600)} (burn first)"
-    elif weekly_burn and eff_h5_rem is not None and float(eff_h5_rem) < 50.0:
-        burst_guarded = True
-        reason = f"resetting in {fmt_duration_compact(wk_hours_left * 3600)}, paused by 5h <50% burst guard ({eff_h5_rem:.0f}% left)"
-    elif not wk_expired and (crit_weekly or (tight_weekly and not rc_cushion)):
+    elif pacing["weekly_opportunity"] == "EXPIRING_SURPLUS":
+        exp_s = fmt_duration_compact(wk_hours_left * 3600)
+        if h5_partial:
+            burst_guarded = True
+            reason = f"resetting in {exp_s}, paused by 5h <50% burst guard ({eff_h5_rem:.0f}% left)"
+        elif h5_guard == "UNVERIFIED":
+            reason = f"resetting in {exp_s}, paused: 5h window unverified"
+        else:
+            state = "EXPIRING_SURPLUS"
+            reason = f"net surplus {pacing['linear_net_surplus_pct']:.0f}% resetting in {exp_s} (burn first)"
+    elif weekly_conserve:
         state = "CONSERVE"
         reason = "low 5h headroom or tight weekly pacing"
         weekly_pacing_only = not crit_weekly
 
-    if state == "NORMAL" and not wk_expired and tight_weekly and rc_cushion:
+    if state == "NORMAL" and reason == "within normal budget" and credit_cushioned:
         reason = f"within normal budget (+{rc_count} reset credit cushion)"
     if state == "NORMAL" and wk_expired:
         reason = "weekly window elapsed; refresh pending"
 
     conserve_scope: Optional[str] = None
     if state == "CONSERVE":
-        weekly_conserve = crit_weekly or tight_weekly
         if low_h5 and weekly_conserve:
             conserve_scope = "both"
             reason = CONSERVE_REASON_BOTH
@@ -2357,16 +2827,16 @@ def classify_pool(
                 reason = CONSERVE_REASON_WEEKLY_CRIT
             else:
                 reason = CONSERVE_REASON_WEEKLY_TIGHT
-        weekly_pacing_only = conserve_scope == "weekly" and tight_weekly and not crit_weekly
+        weekly_pacing_only = conserve_scope == "weekly" and not crit_weekly
 
-    if state == "COOLDOWN" and isinstance(eff_wk_rem, (int, float)) and eff_wk_rem <= 2.0:
+    if state == "COOLDOWN" and isinstance(eff_wk_rem, (int, float)) and eff_wk_rem <= HARD_FLOOR_PCT:
         weekly_reserve_tier: Optional[str] = "exhausted"
     elif near_empty_weekly and state != "EXPIRING_SURPLUS":
         weekly_reserve_tier = "near_empty"
     elif low_weekly and state != "EXPIRING_SURPLUS":
         weekly_reserve_tier = "low"
     elif (not wk_expired and isinstance(eff_wk_rem, (int, float))
-          and 12.0 < eff_wk_rem <= 25.0 and state == "NORMAL" and not burst_guarded):
+          and eff_wk_rem <= 25.0 and state == "NORMAL" and not burst_guarded):
         weekly_reserve_tier = "tight"
     elif not wk_expired and isinstance(eff_wk_rem, (int, float)):
         weekly_reserve_tier = "healthy"
@@ -2379,7 +2849,7 @@ def classify_pool(
         and weekly_reserve_tier not in ("tight", "low", "near_empty", "exhausted")
         and wk_hours_left is not None and wk_hours_left <= 48.0
         and net_surplus is not None and net_surplus >= -5.0
-        and (eff_h5_rem is None or float(eff_h5_rem) >= 50.0)
+        and not h5_partial
     ):
         # Informational only: never change state, routing priority, or scoring.
         weekly_reserve_tier = "tail_headroom"
@@ -2408,6 +2878,17 @@ def classify_pool(
     enriched["weekly_hours_left"] = round(wk_hours_left, 2) if wk_hours_left is not None else None
     enriched["window_5h_hours_left"] = round(h5_hours_left, 2) if h5_hours_left is not None else None
     enriched["net_surplus_pct"] = net_surplus
+    linear_net = pacing["linear_net_surplus_pct"]
+    enriched.update(
+        linear_net_surplus_pct=round(linear_net, 2) if linear_net is not None else None,
+        weekly_eff_rem_pct=eff_wk_rem, window_5h_eff_rem_pct=eff_h5_rem,
+        weekly_status=pacing["weekly_status"], weekly_opportunity=pacing["weekly_opportunity"],
+        five_hour_guard=h5_guard, five_hour_blend=round(h5_blend, 6),
+        lambda_wk=round(lambda_wk, 6), pool_lambda=round(pool_lambda, 6), h_start_hours=pacing["h_start_hours"],
+        reset_bucket=reset_bucket(pool_lambda, h5_blend, pace_hours, eff_wk_rem),
+        reserved_wk_pct=float(reserved.get("wk_pct") or 0.0), reserved_h5_pct=float(reserved.get("h5_pct") or 0.0),
+        in_flight_pool_count=int(reserved.get("in_flight") or 0),
+    )
     return enriched
 
 
@@ -2702,18 +3183,9 @@ def _apply_family_redundancy(classified: Dict[str, Dict[str, Any]], reg_data: Op
             cp = classified[pk]
             if cp.get("state") != "CONSERVE" or cp.get("conserve_scope") not in ("weekly", "both"):
                 continue
-            wk_rem = cp.get("weekly_rem_pct")
-            wk_hrs = cp.get("weekly_hours_left")
-            if isinstance(wk_rem, (int, float)) and not isinstance(wk_rem, bool) and wk_rem < 15.0:
-                continue
-            tight_pacing = (
-                isinstance(wk_rem, (int, float)) and not isinstance(wk_rem, bool)
-                and float(wk_rem) < 50.0
-                and isinstance(cp.get("net_surplus_pct"), (int, float))
-                and float(cp["net_surplus_pct"]) < -15.0
-                and (not isinstance(wk_hrs, (int, float)) or float(wk_hrs) > 48.0)
-            )
-            if not tight_pacing:
+            wk_rem = cp.get("weekly_eff_rem_pct", cp.get("weekly_rem_pct"))
+            # Weekly CONSERVE at or above 15% can only be a pacing deficit; below it the tank itself is low.
+            if not _finite_num(wk_rem) or wk_rem < 15.0:
                 continue
             low_h5 = cp.get("conserve_scope") == "both"
             peers = [p for p in healthy if p != pk]
@@ -2730,6 +3202,11 @@ def _apply_family_redundancy(classified: Dict[str, Dict[str, Any]], reg_data: Op
                 n = 1 + len(peers)
                 cp["family_redundancy_n"] = n
                 cp["family_peer_wk_rem_pct"] = round(peer_spare, 1)
+                relieved = weekly_pacing(wk_rem, cp.get("weekly_hours_left"), deficit_relief=True)
+                blend = cp.get("five_hour_blend") or 0.0
+                cp["lambda_wk"] = round(relieved["lambda_wk"], 6)
+                cp["weekly_opportunity"] = relieved["weekly_opportunity"]
+                cp["pool_lambda"] = round(blend_pool_lambda(relieved["lambda_wk"], blend, cp.get("five_hour_guard") or ""), 6)
                 if low_h5:
                     # Weekly pacing is redundant, but the 5h window still needs short-term throttling.
                     cp["conserve_scope"] = "5h"
@@ -2905,7 +3382,9 @@ def evaluate_all(
     gate_pool: Any = None,
     now: Optional[float] = None,
     raw_overrides: Optional[Dict[str, Any]] = None,
+    reservations: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    """Classify every pool. Pass load_reservations() so balances exclude unreflected in-flight usage."""
     cur = time.time() if now is None else now
     # Expired rules are discarded before any gating or legacy tuple projection.
     gate_rule = _gate_rule_active_at(gate_pool, cur)
@@ -2932,9 +3411,15 @@ def evaluate_all(
                         shared_h5[name] = min(float(headroom), shared_h5.get(name, float(headroom)))
 
     errors = snap.get("errors")
+    billing_ids, billing_errors = canonical_billing_map(merged)
+    reserved_usage = reservation_usage(reservations, merged, snap_at, cur)
     classified: Dict[str, Dict[str, Any]] = {}
     for pk, pv in merged.items():
-        cp = classify_pool(pv, now=cur, shared_h5_rem=shared_h5.get(pk))
+        billing_id = billing_ids[_canonical_pool_name(pk)]
+        cp = classify_pool(pv, now=cur, shared_h5_rem=shared_h5.get(pk), reserved=reserved_usage.get(billing_id))
+        cp["canonical_pool_id"] = billing_id
+        if _canonical_pool_name(pk) in billing_errors:
+            cp["billing_identity_error"] = billing_errors[_canonical_pool_name(pk)]
         cp["gated"] = _pool_is_gated(pk, gate_rule)
         cp["refresh_pending"] = pool_refresh_pending(
             pk, pv, raw_overrides, now=cur, fetched_fallback=fetched_fallback
@@ -2989,13 +3474,31 @@ def evaluate_all(
             cp["recovery_unconfirmed"] = True
             cp["reason"] = "refresh pending: recovery after cooldown/exhaustion unconfirmed"
 
+    # One subscription is one quota: a cooldown on any alias blocks every sibling.
+    for pk, cp in classified.items():
+        if cp["state"] == "COOLDOWN":
+            continue
+        source = next((name for name, peer in classified.items()
+                       if peer["canonical_pool_id"] == cp["canonical_pool_id"] and peer["state"] == "COOLDOWN"
+                       and not peer.get("shared_cooldown_from")), None)
+        if source is not None:
+            peer = classified[source]
+            cp.update(state="COOLDOWN", conserve_scope=None, burst_guarded=False, announced_reset=False,
+                      shared_cooldown_from=source, reason=f"shared billing pool cooldown ({source})")
+            if peer.get("recovery_unconfirmed"):
+                cp["recovery_unconfirmed"] = True
+            if _finite_num(peer.get("cooldown_until")):
+                cp["cooldown_until"] = peer["cooldown_until"]
+
     _apply_family_redundancy(classified, reg_data, cur)
     _synthesize_registered_pools(
         classified, raw_pools, reg_data, overrides, raw_overrides, gate_rule, cur,
         fetched_fallback=fetched_fallback, errors=errors,
     )
 
-    for cp in classified.values():
+    for pk, cp in classified.items():
+        cp.setdefault("canonical_pool_id", _canonical_pool_name(pk))
+        cp["in_flight_pool_count"] = int((reserved_usage.get(cp["canonical_pool_id"]) or {}).get("in_flight") or 0)
         if (cp.get("allowance_unavailable") and cp.get("state") != "COOLDOWN"
                 and not cp.get("recovery_unconfirmed") and not cp.get("burst_guarded")):
             # Family pacing annotations cannot replace an account/plan diagnostic.
@@ -3089,6 +3592,9 @@ def rank_agents(
         if not math.isfinite(bw) or bw <= 0:
             bw = 1.0
         surplus = float((pinfo or {}).get("net_surplus_pct") or 0.0)
+        if state == "EXPIRING_SURPLUS" and surplus <= 0.0:
+            # The burn-rate forecast keeps its flat margin; the linear curve is what qualified a tail surplus.
+            surplus = max(surplus, float((pinfo or {}).get("linear_net_surplus_pct") or 0.0))
         hrs = (pinfo or {}).get("weekly_hours_left")
         reset_hrs = (pinfo or {}).get("credit_hours_left") if (pinfo or {}).get("expiring_credit") else None
         extra_hrs = (pinfo or {}).get("extra_reset_hours_left")
@@ -3450,6 +3956,14 @@ def _display_rows(ev: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int, int]:
             "gated": gated,
             "glyph": effective_glyph,
             "weekly_rem_pct": info.get("weekly_rem_pct"),
+            "weekly_eff_rem_pct": info.get("weekly_eff_rem_pct"),
+            "window_5h_eff_rem_pct": info.get("window_5h_eff_rem_pct"),
+            "reserved_wk_pct": info.get("reserved_wk_pct") or 0.0,
+            "reserved_h5_pct": info.get("reserved_h5_pct") or 0.0,
+            "in_flight_pool_count": info.get("in_flight_pool_count") or 0,
+            "weekly_opportunity": info.get("weekly_opportunity"),
+            "five_hour_guard": info.get("five_hour_guard"),
+            "pool_lambda": info.get("pool_lambda"),
             "weekly_hours_left": info.get("weekly_hours_left"),
             "weekly_expired": bool(info.get("weekly_expired")),
             "window_5h_expired": bool(info.get("window_5h_expired")),
@@ -3545,9 +4059,10 @@ def render_budget_card(ev: Dict[str, Any], *, markdown: bool = False) -> str:
     burn_targets: List[str] = []
 
     for r in rows:
-        wk_rem = r["weekly_rem_pct"]
+        # Outstanding reservations are already spent as far as the next dispatch is concerned.
+        wk_rem = r["weekly_eff_rem_pct"] if r["reserved_wk_pct"] else r["weekly_rem_pct"]
         wk_hrs = r["weekly_hours_left"]
-        h5_rem = r["window_5h_rem_pct"]
+        h5_rem = r["window_5h_eff_rem_pct"] if r["reserved_h5_pct"] else r["window_5h_rem_pct"]
 
         wk_s = f"wk{wk_rem:3.0f}%" if isinstance(wk_rem, (int, float)) else "wk  —"
         rst_s = "↻reset" if r.get("weekly_expired") else (
@@ -3576,6 +4091,8 @@ def render_budget_card(ev: Dict[str, Any], *, markdown: bool = False) -> str:
             c_tag = f" {scope_tag}" if r["state"] == "CONSERVE" else ""
             tail = f"  {ag_s}{c_tag}" if ag_s else c_tag
 
+        if r["in_flight_pool_count"]:
+            tail = f"{tail}  run:{r['in_flight_pool_count']}"
         rc_cnt = r["reset_credits_count"]
         rc_soon = r["reset_credits_soonest"]
         if rc_cnt > 0 and not r["gated"]:
@@ -6326,6 +6843,306 @@ def set_override(
 # Self-tests (100% offline synthetic fixtures; zero network calls)
 # ---------------------------------------------------------------------------
 
+def _run_pacing_tests(tests: List[Tuple[str, bool]], base_now: float) -> None:
+    """Frozen fixtures B01-B17: weekly/5h curve boundaries, identity, and reservation races."""
+    def check(name: str, ok: Any) -> None:
+        tests.append((name, bool(ok)))
+
+    def rec(pool="kimi", wk=80.0, hrs: Optional[float] = 60.0, h5: Optional[float] = 95.0, **extra):
+        return dict({"pool": pool, "conf": "high", "exhausted": False, "fetched_at": base_now - 5,
+                     "weekly_rem_pct": wk, "weekly_resets_at": base_now + hrs * 3600 if hrs is not None else None,
+                     "window_5h_rem_pct": h5,
+                     "window_5h_resets_at": base_now + 4 * 3600 if h5 is not None else None}, **extra)
+
+    def classify(**kw):
+        return classify_pool(rec(**kw), now=base_now)
+
+    def lam(rem, hours, **kw):
+        return weekly_pacing(rem, hours, **kw)["lambda_wk"]
+
+    # --- Weekly curve -----------------------------------------------------------------------
+    for rem, hours, expected, tolerance in (
+            (100, 168, 1.0, 1e-9), (85, 120, 0.946, 0.001), (85, 96, 0.85, 1e-9), (60, 96, 0.983, 0.001),
+            (80, 84, 0.85, 1e-9), (80, 72, 0.63, 0.001), (100, 71.15, 0.4407, 0.0001), (92, 45, 0.232, 0.001),
+            (50, 84, 1.0, 1e-9), (65, 144, 1.0, 1e-9), (50, 144, 1.49, 0.005), (35, 144, 2.6, 1e-9),
+            (8, 20, 2.6, 1e-9), (10, 3, 0.3505, 0.0001)):
+        check(f"pace calibration {rem}% @ {hours}h => {expected}", abs(lam(rem, hours) - expected) <= tolerance)
+    check("pace calibration 80% @ 84h starts exactly at H=84h", weekly_pacing(80, 84)["h_start_hours"] == 84.0)
+
+    early = [classify(wk=r, hrs=h) for r, h in ((100.0, 168.0), (100.0, 150.0), (85.0, 120.0), (85.0, 96.0))]
+    check("early-week nudge prices a lead without claiming expiry and keeps the ordinary day bucket",
+          all(0.85 <= c["pool_lambda"] <= 1.0 and c["state"] == c["weekly_opportunity"] == "NORMAL" for c in early)
+          and [c["reset_bucket"] for c in early] == [6.5, 6.0, 5.0, 4.0])
+
+    b01, b02 = classify(wk=100.0, hrs=71.15), classify(wk=10.0, hrs=3.0)
+    check("B01: 100% @ 71.15h is discounted with the expiry opportunity visible",
+          abs(b01["lambda_wk"] - 0.4407) < 0.0001 and b01["weekly_opportunity"] == b01["state"] == "EXPIRING_SURPLUS")
+    check("B02: 10% @ 3h tail surplus (+7.589pp) escapes low-tank conservation",
+          b02["linear_net_surplus_pct"] == 7.59 and abs(b02["lambda_wk"] - 0.3505) < 0.0001
+          and b02["state"] == "EXPIRING_SURPLUS" and b02["conserve_scope"] is None)
+    check("B03: weekly 2% is ineligible at every horizon",
+          all(classify(wk=2.0, hrs=h)["state"] == "COOLDOWN" for h in (0.5, 3.0, 100.0, None)))
+    check("B04: below 4% no burn discount applies, not even for an expiring credit or announced reset",
+          all(lam(r, h) >= 1.0 for r in (2.5, 3.0, 3.99) for h in (0.1, 1.0, 3.0, 48.0, 160.0))
+          and lam(4.5, 1.0) < 1.0
+          and all(classify(wk=2.5, hrs=1.0, **extra)["state"] != "EXPIRING_SURPLUS" for extra in (
+              {}, {"reset_credits_count": 1, "reset_credits_soonest": base_now + 3600},
+              {"extra_reset_at": base_now + 3600})))
+    check("B05: an unknown weekly reset never earns a discount",
+          all(lam(r, None) >= 1.0 for r in range(101)) and lam(100, None) == lam(30, None) == 1.0)
+    check("B06: unknown reset protects a low balance (20% -> 1.53, <=12% -> 2.60)",
+          abs(lam(20, None) - 1.5333) < 0.001 and abs(lam(15, None) - 1.8) < 1e-9 and lam(12, None) == 2.6
+          and classify(wk=12.0, hrs=None)["state"] == "CONSERVE")
+    stale = classify(wk=95.0, hrs=-1.0)
+    check("nonpositive reset, unknown balance and low-confidence telemetry never burn and are marked",
+          lam(95, 0) == lam(95, -5) == lam(None, 10) == 1.0 and weekly_pacing(95, 0)["weekly_status"] == "stale_reset"
+          and weekly_pacing(None, 10)["weekly_status"] == "unverified" and lam(95, 10, fresh=False) == 1.0
+          and stale["weekly_status"] == "unverified" and stale["pool_lambda"] == 1.0 and stale["reset_bucket"] == 3.5)
+
+    wrong_way, largest = 0, 0.0
+    for rem in range(3, 101):
+        row = [lam(rem, tenth / 10.0) for tenth in range(1, 1681)]
+        wrong_way += sum(b < a - 1e-9 for a, b in zip(row, row[1:]))
+        largest = max([largest] + [abs(b - a) for a, b in zip(row, row[1:])])
+    for tenth in range(1, 1681):
+        col = [lam(rem, tenth / 10.0) for rem in range(0, 101)]
+        wrong_way += sum(b > a + 1e-9 for a, b in zip(col, col[1:]))
+    check("B07: 0.1h x 1pp sweep never moves lambda the wrong way and has no hourly cliff",
+          wrong_way == 0 and largest < 0.1)
+    check("B07: 96h, 84h and 72h crossings are continuous for every balance",
+          all(abs(lam(r, h - 1e-6) - lam(r, h + 1e-6)) < 1e-4 for r in range(5, 101) for h in (96, 84, 72, 48)))
+    check("low-tank conservation is continuous through 12% and 15%",
+          all(abs(lam(edge - 1e-6, h) - lam(edge + 1e-6, h)) < 1e-4 for edge in (12, 15) for h in (3, 12, 20, 100)))
+
+    # --- Five-hour blend --------------------------------------------------------------------
+    def pool_lam(base, rem5, window=True):
+        b, guard = five_hour_blend(window, rem5)
+        return blend_pool_lambda(base, b, guard)
+
+    check("B08: crossing 5h 50% and 20% has zero cliff and matches the frozen blend table",
+          abs(pool_lam(0.13, 50.0) - 0.13) < 1e-9 and abs(pool_lam(0.13, 49.999) - 0.13) < 1e-3
+          and abs(pool_lam(0.13, 40) - 0.953) < 0.001 and abs(pool_lam(0.13, 30) - 1.777) < 0.001
+          and abs(pool_lam(1.0, 40) - 1.533) < 0.001 and abs(pool_lam(0.13, 20.001) - 2.6) < 1e-3)
+    guarded = classify(wk=95.0, hrs=20.0, h5=40.0)
+    check("a burst guard blends price without hiding the weekly opportunity",
+          guarded["five_hour_guard"] == "BURST_GUARDED" and guarded["weekly_opportunity"] == "EXPIRING_SURPLUS"
+          and guarded["state"] == "NORMAL" and guarded["burst_guarded"]
+          and guarded["lambda_wk"] < guarded["pool_lambda"] < 2.6)
+    check("B09: 5h at or below 20% conserves at lambda >= 2.60 (2% is ineligible)",
+          all(classify(h5=r)["pool_lambda"] >= 2.6 and classify(h5=r)["state"] == "CONSERVE" for r in (20.0, 10.0, 2.1))
+          and classify(h5=2.0)["state"] == "COOLDOWN")
+    no_window = classify(h5=None)
+    unread = classify(h5=None, window_5h_resets_at=base_now + 3600)
+    check("B10: no 5h window means b=0; an existing window without a reading is unverified, not absent",
+          no_window["five_hour_blend"] == 0.0 and no_window["five_hour_guard"] == "NONE" and no_window["pool_lambda"] < 1.0
+          and unread["five_hour_guard"] == "UNVERIFIED" and unread["pool_lambda"] >= 1.0)
+    b11 = classify(wk=95.0, hrs=10.0, cooldown_until=base_now + 600)
+    check("B11: reactive cooldown wins over an expiring weekly pool",
+          b11["state"] == "COOLDOWN" and b11["weekly_opportunity"] == "EXPIRING_SURPLUS")
+    check("reset_bucket orders by urgency and demotes deficits, guards and unknown horizons",
+          [reset_bucket(0.5, 0.0, h, 100.0) for h in (1.0, 25.0, 143.0, 150.0, 160.0)] == [0.0, 1.0, 5.0, 6.0, 6.5]
+          and reset_bucket(1.0, 0.0, None, 80.0) == 3.5 and reset_bucket(1.0, 0.0, 0.0, None) == 3.5
+          and reset_bucket(1.2, 0.0, 10.0, 80.0) == reset_bucket(0.5, 0.1, 10.0, 80.0)
+          == reset_bucket(1.0, 0.0, 84.0, 40.0) == 7.0)
+
+    # --- Canonical billing identity ---------------------------------------------------------
+    linked = {"gpt-pi": rec("gpt-pi", shared_aliases=["gpt-omp"]), "gpt-omp": rec("gpt-omp", shared_account_with="gpt-pi"),
+              "third": rec("third", primary="gpt-omp"), "kimi": rec("kimi")}
+
+    def identity_error(pools, pool="a"):
+        try:
+            resolve_canonical_pool(pool, pools)
+        except ValueError as exc:
+            return str(exc)
+        return ""
+
+    check("billing identity follows primary/shared_account_with chains and keeps unrelated pools apart",
+          [resolve_canonical_pool(p, linked) for p in linked] == ["gpt-pi", "gpt-pi", "gpt-pi", "kimi"]
+          and resolve_canonical_pool("b", {"a": {"shared_aliases": ["b"]}, "b": {}}) == "a")
+    cyclic = {"a": {"shared_account_with": "b"}, "b": {"shared_account_with": "a"}}
+    check("cyclic, self, dangling, conflicting and malformed identities raise explicit ValueError",
+          "cyclic" in identity_error(cyclic) and "cyclic" in identity_error({"a": {"shared_account_with": "a"}})
+          and "unknown billing primary" in identity_error({"a": {"shared_account_with": "gone"}})
+          and "conflicting" in identity_error({"a": {"shared_account_with": "b", "primary": "c"}, "b": {}, "c": {}})
+          and "conflicting" in identity_error({"a": {}, "b": {"shared_aliases": ["a"]}, "c": {"shared_aliases": ["a"]}})
+          and "invalid" in identity_error({"a": {"shared_account_with": ["b"]}}))
+    cyclic_ev = evaluate_all({"collected_at": base_now, "pools": {
+        "a": rec("a", shared_account_with="b"), "b": rec("b", shared_account_with="a", cooldown_until=base_now + 60)}},
+        now=base_now)["pools"]
+    check("read-only evaluation reports a cyclic identity without splitting the group's cooldown",
+          "cyclic" in cyclic_ev["a"]["billing_identity_error"] and cyclic_ev["a"]["state"] == "COOLDOWN"
+          and cyclic_ev["a"]["canonical_pool_id"] == cyclic_ev["b"]["canonical_pool_id"])
+
+    # --- Reservations -----------------------------------------------------------------------
+    children: List[subprocess.Popen] = []
+
+    def sleeper():
+        children.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]))
+        return children[-1]
+
+    def write_snapshot(td, pools, at=None):
+        _atomic_write_json(os.path.join(td, "snapshot.json"),
+                           {"version": 1, "collected_at": base_now - 5 if at is None else at, "pools": pools, "errors": {}})
+
+    def pools_view(td, at):
+        return evaluate_all(_load_json_safe(os.path.join(td, "snapshot.json"), {}), reservations=load_reservations(td),
+                            now=at)["pools"]
+
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            write_snapshot(td, {k: linked[k] for k in ("gpt-pi", "gpt-omp")})
+            racer = (
+                "import importlib.util, json, sys\n"
+                "spec = importlib.util.spec_from_file_location('racer', sys.argv[1])\n"
+                "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+                "sys.stdin.readline()\n"
+                "res = mod.acquire_pool_admission(sys.argv[3], estimated_usage={'wk_pct': 30, 'h5_pct': 5},\n"
+                "    owner_pid=int(sys.argv[4]), now=float(sys.argv[5]), budget_dir=sys.argv[2])\n"
+                "print(json.dumps(res))\n")
+            racers = [subprocess.Popen(
+                [sys.executable, "-c", racer, os.path.realpath(__file__), td, ("gpt-pi", "gpt-omp")[i % 2],
+                 str(os.getpid()), repr(base_now)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                for i in range(4)]
+            children.extend(racers)
+            for proc in racers:  # release the barrier for all racers before collecting any of them
+                proc.stdin.write("\n")
+                proc.stdin.flush()
+            results = [json.loads(proc.communicate(timeout=60)[0]) for proc in racers]
+            view = pools_view(td, base_now)
+            check("B12: concurrent processes on shared aliases never overspend the same headroom",
+                  sorted(r["admitted"] for r in results) == [False, False, True, True]
+                  and {r["reason"] for r in results if not r["admitted"]} == {"projected_headroom"}
+                  and {r["canonical_pool_id"] for r in results} == {"gpt-pi"})
+            check("both aliases expose the same reservation-adjusted balance and in-flight count",
+                  all(view[p]["weekly_eff_rem_pct"] == 20.0 and view[p]["window_5h_eff_rem_pct"] == 85.0
+                      and view[p]["weekly_rem_pct"] == 80.0 and view[p]["in_flight_pool_count"] == 2
+                      for p in ("gpt-pi", "gpt-omp")))
+            card = render_budget_card({**evaluate_all(_load_json_safe(os.path.join(td, "snapshot.json"), {}),
+                                                      reservations=load_reservations(td), now=base_now)})
+            check("budget card shows effective headroom and running jobs", "wk 20%" in card and "run:2" in card)
+
+        cooled = evaluate_all({"collected_at": base_now, "pools": {k: linked[k] for k in ("gpt-pi", "gpt-omp", "kimi")}},
+                              overrides={"gpt-omp": {"cooldown_until": base_now + 900}}, now=base_now)["pools"]
+        check("B13: a 429 cooldown on one alias blocks its canonical siblings only",
+              cooled["gpt-pi"]["state"] == cooled["gpt-omp"]["state"] == "COOLDOWN"
+              and cooled["gpt-pi"]["cooldown_until"] == base_now + 900
+              and cooled["gpt-pi"]["shared_cooldown_from"] == "gpt-omp" and cooled["kimi"]["state"] != "COOLDOWN")
+        with tempfile.TemporaryDirectory() as td:
+            write_snapshot(td, {k: linked[k] for k in ("gpt-pi", "gpt-omp")})
+            _atomic_write_json(os.path.join(td, "overrides.json"), {"gpt-omp": {"cooldown_until": base_now + 900}})
+            denied = acquire_pool_admission("gpt-pi", now=base_now, budget_dir=td)
+            check("B13: admission through a sibling alias is denied during the cooldown",
+                  not denied["admitted"] and denied["reason"] == "cooldown" and not load_reservations(td))
+
+        with tempfile.TemporaryDirectory() as td:
+            write_snapshot(td, {"kimi": rec()})
+            est = {"wk_pct": 50, "h5_pct": 10}
+
+            def admit(at=base_now, **kw):
+                return acquire_pool_admission("kimi", hard_timeout_s=300, now=at, budget_dir=td, **kw)
+
+            worker = sleeper()
+            held = admit(estimated_usage=est, owner_pid=worker.pid)
+            blocked = admit(estimated_usage=est)
+            stored = load_reservations(td)[held["reservation_id"]]
+            check("a reservation persists its full lifecycle record with an orphan TTL of timeout + 120s",
+                  stored["owner_pid"] == worker.pid and stored["owner_process_start"] and stored["state"] == "active"
+                  and stored["lease_until"] == base_now + 420 and stored["hard_timeout_s"] == 300
+                  and stored["estimated_window_usage"] == {"wk_pct": 50.0, "h5_pct": 10.0}
+                  and _orphan_ttl_s(3600) == 1800.0 and blocked["reason"] == "projected_headroom")
+            late = base_now + 5000
+            write_snapshot(td, {"kimi": rec()}, at=late)
+            still = admit(at=late, estimated_usage=est)
+            renewed = load_reservations(td)[held["reservation_id"]]
+            explicit = renew_reservation_lease(held["reservation_id"], now=late + 100, budget_dir=td)
+            check("B15: a live worker past its lease stays protected, auto-renewed and explicitly renewable",
+                  not still["admitted"] and renewed["state"] == "active" and renewed["lease_until"] == late + 420
+                  and explicit["lease_until"] == late + 520)
+            worker.kill()
+            worker.wait()
+            check("B14: a crashed worker stops holding capacity even for read-only views",
+                  pools_view(td, late)["kimi"]["weekly_eff_rem_pct"] == 80.0)
+            reclaimed = admit(at=late, estimated_usage=est)
+            check("B14: the next admission reclaims the crashed worker's capacity",
+                  reclaimed["admitted"] and load_reservations(td)[held["reservation_id"]]["release_reason"] == "owner_dead")
+
+            rows = load_reservations(td)
+            rows[reclaimed["reservation_id"]]["owner_process_start"] = "ps:some earlier process"
+            _save_reservations(rows, td)
+            check("a reused PID is not mistaken for the original owner",
+                  _reservation_liveness(rows[reclaimed["reservation_id"]]) == "dead"
+                  and admit(at=late, estimated_usage=est)["admitted"])
+
+        with tempfile.TemporaryDirectory() as td:
+            write_snapshot(td, {"kimi": rec()})
+            launcher, worker = sleeper(), sleeper()
+            held = acquire_pool_admission("kimi", estimated_usage={"wk_pct": 50, "h5_pct": 10}, owner_pid=launcher.pid,
+                                          now=base_now, budget_dir=td)
+            attach_reservation_worker(held["reservation_id"], worker.pid, budget_dir=td)
+            launcher.kill()
+            launcher.wait()
+            orphaned = pools_view(td, base_now)["kimi"]["weekly_eff_rem_pct"]
+            unknown = dict(load_reservations(td)[held["reservation_id"]], owner_pid=None, worker_process_start=None)
+            check("a surviving worker keeps capacity after its launcher dies; an unverifiable one falls back to its lease",
+                  orphaned == 30.0 and _reservation_release_reason(unknown, None, base_now) is None
+                  and _reservation_release_reason(unknown, None, base_now + 1801) == "lease_expired")
+
+        with tempfile.TemporaryDirectory() as td:
+            write_snapshot(td, {"gpt-pi": linked["gpt-pi"], "gpt-omp": linked["gpt-omp"]})
+
+            def unknown_job(pool, **kw):
+                return acquire_pool_admission(pool, now=base_now, budget_dir=td, **kw)
+
+            first, deferred = unknown_job("gpt-pi"), unknown_job("gpt-omp", allow_overflow=False)
+            second, third = unknown_job("gpt-omp"), unknown_job("gpt-pi")
+            metered = unknown_job("gpt-pi", metered=True)
+            settle_reservation(first["reservation_id"], now=base_now, budget_dir=td)
+            resumed = unknown_job("gpt-pi")
+            check("B16: unknown usage prefers one job, overflows to two, rejects a third and never deadlocks",
+                  first["admitted"] and not first["usage_known"] and deferred["reason"] == "prefer_other_pool"
+                  and second["admitted"] and third["reason"] == "unknown_usage_capacity" and resumed["admitted"])
+            check("metered pay-as-you-go jobs are exempt from subscription concurrency limits", metered["admitted"])
+            release_reservation(resumed["reservation_id"], now=base_now, budget_dir=td)
+            check("a job that never dispatched frees its slot immediately", unknown_job("gpt-pi")["admitted"])
+
+        with tempfile.TemporaryDirectory() as td:
+            write_snapshot(td, {"kimi": rec()})
+            est = {"wk_pct": 50, "h5_pct": 10}
+            job = acquire_pool_admission("kimi", estimated_usage=est, now=base_now, budget_dir=td)
+            settle_reservation(job["reservation_id"], actual_usage={"wk_pct": 60}, now=base_now + 100, budget_dir=td)
+            lagging = pools_view(td, base_now + 110)["kimi"]
+            double = acquire_pool_admission("kimi", estimated_usage=est, now=base_now + 110, budget_dir=td)
+            # Another collector advancing the aggregate has not observed this pool's completed work.
+            write_snapshot(td, {"kimi": rec(), "muse": rec("muse", fetched_at=base_now + 120)}, at=base_now + 120)
+            unrelated = pools_view(td, base_now + 121)["kimi"]["weekly_eff_rem_pct"]
+            write_snapshot(td, {"kimi": rec(wk=20.0, fetched_at=base_now + 120)}, at=base_now + 120)
+            reflected = pools_view(td, base_now + 121)["kimi"]["weekly_eff_rem_pct"]
+            write_snapshot(td, {"kimi": rec()})
+            expired = pools_view(td, base_now + 701)["kimi"]["weekly_eff_rem_pct"]
+            check("B17: settled usage keeps being subtracted until this pool's telemetry reflects it",
+                  lagging["weekly_eff_rem_pct"] == 20.0 and lagging["window_5h_eff_rem_pct"] == 85.0
+                  and lagging["in_flight_pool_count"] == 0 and double["reason"] == "projected_headroom"
+                  and unrelated == 20.0 and reflected == 20.0)
+            check("B17: telemetry lag protection is bounded at 600s", expired == 80.0)
+            with open(_reservations_path(td), "w") as stream:
+                stream.write("{torn")
+            failed_closed = False
+            try:
+                acquire_pool_admission("kimi", now=base_now, budget_dir=td)
+            except ValueError:
+                failed_closed = True
+            check("a corrupt reservation store fails admission closed but never breaks read-only views",
+                  failed_closed and load_reservations(td) == {} and open(_reservations_path(td)).read() == "{torn")
+    finally:
+        for proc in children:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            for stream in (proc.stdin, proc.stdout):
+                if stream:
+                    stream.close()
+
+
 def run_self_tests() -> int:
     from unittest.mock import Mock, patch
     real_codex_wham = _collect_codex_wham
@@ -8433,7 +9250,7 @@ def _run_self_tests(real_codex_wham=None) -> int:
             classify_pool(dict(all_pools["kimi"], window_5h_rem_pct=42.0, **changes), now=base_now)["burst_guarded"] is False
             for changes in (
                 {"conf": "low"}, {"exhausted": True},
-                {"weekly_resets_at": base_now + (EXPIRING_WINDOW_HOURS + 1) * 3600},
+                {"weekly_resets_at": base_now + 97 * 3600},
                 {"weekly_rem_pct": 20.0},
             )
         ),
@@ -8517,6 +9334,8 @@ def _run_self_tests(real_codex_wham=None) -> int:
         and c_old_cred["state"] == "CONSERVE" and c_old_cred["expiring_credit"] is False,
     ))
 
+    _run_pacing_tests(tests, base_now)
+
     # 5b. Reset-credit cushion and N-account family weekly redundancy
     def _pacing_rec(pool_name, wk_rem, *, wk_hrs=126.0, h5=95.0, rc=0, rc_hrs=None, exhausted=False):
         return {
@@ -8528,8 +9347,8 @@ def _run_self_tests(real_codex_wham=None) -> int:
             "reset_credits_soonest": (base_now + rc_hrs * 3600) if rc_hrs is not None else None,
         }
 
-    # wk_rem=38% with 126h left => used=62%, projected=100%, net_surplus = -72.0%
-    tight6 = _pacing_rec("gpt-pi", 38.0)
+    # wk_rem=30% with 126h left => used=70%, projected=100%, net_surplus = -80.0%
+    tight6 = _pacing_rec("gpt-pi", 30.0)
     c_tight6 = classify_pool(tight6, now=base_now)
     c_tight6_rc = classify_pool(dict(tight6, reset_credits_count=1, reset_credits_soonest=base_now + 96 * 3600), now=base_now)
     c_tight6_rc_low5h = classify_pool(dict(tight6, window_5h_rem_pct=15.0, reset_credits_count=1,
@@ -8539,10 +9358,10 @@ def _run_self_tests(real_codex_wham=None) -> int:
     # Day-1 burst (18h into week => elapsed_frac clamped to 0.15, projected_use=100%, net_surplus=-32%/-26%)
     # with >=50% weekly remaining stays NORMAL on a single account with zero reset credits.
     day1_bursts = [classify_pool(_pacing_rec("gpt-pi", rem, wk_hrs=150.0, h5=95.0), now=base_now) for rem in (78.0, 84.0)]
-    day1_drained = classify_pool(_pacing_rec("gpt-pi", 45.0, wk_hrs=150.0, h5=95.0), now=base_now)
+    day1_drained = classify_pool(_pacing_rec("gpt-pi", 35.0, wk_hrs=150.0, h5=95.0), now=base_now)
     tests.append((
         "reset credit cushion relaxes weekly-pacing-only CONSERVE but never 5h<20% or weekly<15%",
-        c_tight6["net_surplus_pct"] == -72.0 and c_tight6["state"] == "CONSERVE" and c_tight6["weekly_pacing_only"] is True
+        c_tight6["net_surplus_pct"] == -80.0 and c_tight6["state"] == "CONSERVE" and c_tight6["weekly_pacing_only"] is True
         and c_tight6_rc["state"] == "NORMAL" and "+1 reset credit cushion" in c_tight6_rc["reason"]
         and c_tight6_rc["weekly_pacing_only"] is False
         and c_tight6_rc_low5h["state"] == "CONSERVE" and c_tight6_rc_low5h["weekly_pacing_only"] is False
@@ -8551,7 +9370,7 @@ def _run_self_tests(real_codex_wham=None) -> int:
     tests.append((
         "Day-1 bursty usage with >=50% weekly remaining stays NORMAL without reset credits or backup accounts",
         all(c["net_surplus_pct"] < -15.0 and c["state"] == "NORMAL" and not c["weekly_pacing_only"] for c in day1_bursts)
-        and day1_drained["net_surplus_pct"] == -65.0 and day1_drained["state"] == "CONSERVE",
+        and day1_drained["net_surplus_pct"] == -75.0 and day1_drained["state"] == "CONSERVE",
     ))
 
     full_gpt_omp = _pacing_rec("gpt-omp", 100.0, wk_hrs=24.0)
@@ -8565,7 +9384,7 @@ def _run_self_tests(real_codex_wham=None) -> int:
                                reg_data={"agents": {"sol": {"pool": "gpt-pi", "route": "pi"},
                                                      "omp-sol": {"pool": "gpt-omp", "route": "omp"}}}, now=base_now)
     ev_agy_distinct = evaluate_all({"collected_at": base_now, "pools": {
-        "agy": _pacing_rec("agy", 90.0, wk_hrs=24.0), "agy-3p": _pacing_rec("agy-3p", 38.0)}}, now=base_now)
+        "agy": _pacing_rec("agy", 90.0, wk_hrs=24.0), "agy-3p": _pacing_rec("agy-3p", 30.0)}}, now=base_now)
     tests.append((
         "2-account family redundancy relaxes weekly-pacing CONSERVE, ignoring 5h-low or shared-alias peers",
         ev_fam2["pools"]["gpt-pi"]["state"] == "NORMAL"
@@ -8582,7 +9401,7 @@ def _run_self_tests(real_codex_wham=None) -> int:
         and ev_agy_distinct["pools"]["agy-3p"]["state"] == "CONSERVE",
     ))
 
-    tight_pi3 = _pacing_rec("gpt-pi", 38.0)          # net_surplus = -72.0
+    tight_pi3 = _pacing_rec("gpt-pi", 30.0)          # net_surplus = -80.0
     mid_omp3 = _pacing_rec("gpt-omp", 40.0, wk_hrs=60.0)
     full_acc3 = _pacing_rec("gpt-acc3", 85.0, wk_hrs=60.0)
     reg3 = {"agents": {"sol": {"pool": "gpt-pi", "route": "pi"},
@@ -8600,7 +9419,7 @@ def _run_self_tests(real_codex_wham=None) -> int:
         ev_fam3["pools"]["gpt-pi"]["state"] == "NORMAL"
         and ev_fam3["pools"]["gpt-pi"].get("family_redundancy_n") == 3
         and ev_fam3["pools"]["gpt-pi"].get("family_peer_wk_rem_pct") == 125.0
-        and ev_fam3["pools"]["gpt-pi"]["weekly_rem_pct"] == 38.0 and ev_fam3["pools"]["gpt-pi"]["net_surplus_pct"] == -72.0
+        and ev_fam3["pools"]["gpt-pi"]["weekly_rem_pct"] == 30.0 and ev_fam3["pools"]["gpt-pi"]["net_surplus_pct"] == -80.0
         and ev_fam3["pools"]["gpt-omp"]["weekly_rem_pct"] == 40.0 and ev_fam3["pools"]["gpt-omp"]["state"] == "NORMAL"
         and ev_fam3["pools"]["gpt-acc3"]["weekly_rem_pct"] == 85.0
         and ev_fam3_one_cooled["pools"]["gpt-pi"]["state"] == "NORMAL"
@@ -8610,19 +9429,20 @@ def _run_self_tests(real_codex_wham=None) -> int:
 
     # 5c. Final-48h weekly pacing exemption and explicit conserve_scope ('5h' | 'weekly' | 'both' | None)
     final48 = classify_pool(_pacing_rec("gpt-pi", 28.0, wk_hrs=36.0, h5=95.0), now=base_now)
-    final48_burn = classify_pool(_pacing_rec("gpt-pi", 38.0, wk_hrs=36.0, h5=95.0), now=base_now)
+    final48_burn = classify_pool(_pacing_rec("gpt-pi", 60.0, wk_hrs=36.0, h5=95.0), now=base_now)
     boundary_49h = classify_pool(_pacing_rec("gpt-pi", 22.0, wk_hrs=49.0, h5=95.0), now=base_now)
     boundary_48h = classify_pool(_pacing_rec("gpt-pi", 22.0, wk_hrs=48.0, h5=95.0), now=base_now)
     c_scope_5h = classify_pool(_pacing_rec("gpt-pi", 80.0, wk_hrs=100.0, h5=15.0), now=base_now)
-    c_scope_wk = classify_pool(_pacing_rec("gpt-pi", 35.0, wk_hrs=100.0, h5=80.0), now=base_now)
+    c_scope_wk = classify_pool(_pacing_rec("gpt-pi", 20.0, wk_hrs=100.0, h5=80.0), now=base_now)
     c_scope_crit = classify_pool(_pacing_rec("gpt-pi", 12.0, wk_hrs=100.0, h5=80.0), now=base_now)
-    c_scope_both = classify_pool(_pacing_rec("gpt-pi", 35.0, wk_hrs=100.0, h5=15.0), now=base_now)
+    c_scope_both = classify_pool(_pacing_rec("gpt-pi", 20.0, wk_hrs=100.0, h5=15.0), now=base_now)
     tests.append((
-        "final 48h before weekly reset exempts weekly pacing CONSERVE while >48h boundary still triggers",
+        "weekly pacing crosses the former 48h cliff smoothly: small deficits stay NORMAL on both sides",
         final48["state"] == "NORMAL" and final48["conserve_scope"] is None
         and final48_burn["state"] == "EXPIRING_SURPLUS"
-        and boundary_49h["net_surplus_pct"] < -15.0 and boundary_49h["state"] == "CONSERVE"
-        and boundary_48h["net_surplus_pct"] < -15.0 and boundary_48h["state"] == "NORMAL",
+        and boundary_49h["state"] == boundary_48h["state"] == "NORMAL"
+        and boundary_49h["weekly_opportunity"] == boundary_48h["weekly_opportunity"] == "DEFICIT"
+        and 0 < boundary_49h["pool_lambda"] - boundary_48h["pool_lambda"] < 0.05,
     ))
     tests.append((
         "conserve_scope distinguishes 5h throttle, weekly pacing/critical, and combined 5h+weekly conservation",
@@ -8639,7 +9459,7 @@ def _run_self_tests(real_codex_wham=None) -> int:
     # Multi-breakpoint weekly reserve tiers anchored at 12% (near_empty <=5%, low <=12%, tight <=25%).
     wk_9_low = classify_pool(_pacing_rec("gpt-pi", 9.0, wk_hrs=12.5, h5=58.0), now=base_now)
     wk_4_near = classify_pool(_pacing_rec("gpt-pi", 4.0, wk_hrs=6.0, h5=80.0), now=base_now)
-    wk_12_edge = classify_pool(_pacing_rec("gpt-pi", 12.0, wk_hrs=12.0, h5=80.0), now=base_now)
+    wk_12_edge = classify_pool(_pacing_rec("gpt-pi", 12.0, wk_hrs=24.0, h5=80.0), now=base_now)
     wk_12_1 = classify_pool(_pacing_rec("gpt-pi", 12.1, wk_hrs=12.0, h5=80.0), now=base_now)
     wk_20_tight = classify_pool(_pacing_rec("gpt-pi", 20.0, wk_hrs=36.0, h5=80.0), now=base_now)
     wk_26_exp = classify_pool(_pacing_rec("gpt-pi", 26.0, wk_hrs=12.0, h5=80.0), now=base_now)
@@ -8660,31 +9480,28 @@ def _run_self_tests(real_codex_wham=None) -> int:
         and wk_2_exhausted["state"] == "COOLDOWN" and wk_2_exhausted["weekly_reserve_tier"] == "exhausted",
     ))
     tests.append((
-        "weekly reserve boundary splits low CONSERVE, NORMAL tight, reliable burn, and final-2h tail headroom",
+        "weekly reserve boundary splits low CONSERVE, NORMAL tight, reliable burn, and final-2h tail surplus",
         wk_12_edge["state"] == "CONSERVE" and wk_12_edge["weekly_reserve_tier"] == "low"
         and wk_12_1["state"] == "NORMAL" and wk_12_1["conserve_scope"] is None and wk_12_1["weekly_reserve_tier"] == "tight"
         and wk_20_tight["state"] == "NORMAL" and wk_20_tight["weekly_reserve_tier"] == "tight"
         and wk_26_exp["state"] == "EXPIRING_SURPLUS" and wk_26_exp["weekly_reserve_tier"] == "healthy"
         and wk_26_ok["state"] == "NORMAL" and wk_26_ok["conserve_scope"] is None and wk_26_ok["weekly_reserve_tier"] == "healthy"
-        and all(c["state"] == "NORMAL" and c["conserve_scope"] is None and c["weekly_reserve_tier"] == "tail_headroom"
-                for c in wk_9_final2h)
+        and all(c["state"] == "EXPIRING_SURPLUS" and c["conserve_scope"] is None for c in wk_9_final2h)
         and wk_exp_surplus["state"] == "EXPIRING_SURPLUS" and wk_exp_surplus["conserve_scope"] is None
         and wk_exp_surplus["net_surplus_pct"] >= 5.0 and wk_exp_surplus["weekly_reserve_tier"] == "healthy",
     ))
 
-    # Tiered weekly burn boundaries use net surplus after the 10% safety reserve.
-    for hours, threshold in ((12.0, 0.0), (24.0, 0.0), (24.01, 10.0), (36.0, 10.0),
-                             (48.0, 10.0), (48.01, 15.0), (60.0, 15.0), (65.0, 15.0)):
-        for delta, expected in ((-0.2, "NORMAL"), (0.0, "EXPIRING_SURPLUS")):
-            target_net = threshold + delta
-            remaining = (target_net + 10.0) * (168.0 - hours) / 168.0 + 100.0 * hours / 168.0
-            c = classify_pool(_pacing_rec("muse", remaining, wk_hrs=hours), now=base_now)
-            tests.append((f"weekly burn {hours}h net {target_net:g}% => {expected}",
-                          c["net_surplus_pct"] == target_net and c["state"] == expected
-                          and not c["expiring_credit"] and not c["announced_reset"]))
-    tests.append(("weekly burn ends beyond 65h and requires reliable confidence", all(
-        classify_pool(dict(_pacing_rec("muse", 90.0, wk_hrs=hours), conf=conf), now=base_now)["state"] == "NORMAL"
-        for hours, conf in ((65.01, "high"), (24.0, "low"), (48.0, "low"), (65.0, "low"))
+    # The burn badge follows the continuous curve (lambda_wk <= 0.75), not stepped horizon thresholds.
+    for hours in (3.0, 12.0, 24.0, 36.0, 48.0, 60.0, 65.0, 72.0, 90.0, 97.0):
+        curve = [classify_pool(_pacing_rec("muse", rem, wk_hrs=hours), now=base_now) for rem in range(5, 101)]
+        states = [c["state"] for c in curve]
+        tests.append((f"weekly burn at {hours}h is exactly lambda_wk <= 0.75 and never flips back as balance grows",
+                      all((c["state"] == "EXPIRING_SURPLUS") == (c["lambda_wk"] <= 0.75) for c in curve)
+                      and "NORMAL" not in states[states.index("EXPIRING_SURPLUS"):] if "EXPIRING_SURPLUS" in states
+                      else hours >= 90.0))
+    tests.append(("weekly burn ends at 96h and requires reliable confidence", all(
+        classify_pool(dict(_pacing_rec("muse", 100.0, wk_hrs=hours), conf=conf), now=base_now)["state"] == "NORMAL"
+        for hours, conf in ((96.01, "high"), (24.0, "low"), (48.0, "low"), (65.0, "low"))
     )))
     weekly_guard = classify_pool(_pacing_rec("muse", 80.0, wk_hrs=24.0, h5=42.0), now=base_now)
     tests.append(("weekly burn guard reports effective 5h headroom",
@@ -8745,10 +9562,11 @@ def _run_self_tests(real_codex_wham=None) -> int:
         ("5h exhausted", {"window_5h_rem_pct": 2.0}, "COOLDOWN", False),
         ("weekly exhausted", {"weekly_rem_pct": 2.0}, "COOLDOWN", False),
         ("5h <20%", {"window_5h_rem_pct": 19.0}, "CONSERVE", False),
-        ("5h 20%", {"window_5h_rem_pct": 20.0}, "NORMAL", True),
+        ("5h 20%", {"window_5h_rem_pct": 20.0}, "CONSERVE", False),
         ("5h <50%", {"window_5h_rem_pct": 49.0}, "NORMAL", True),
         ("5h 50%", {"window_5h_rem_pct": 50.0}, "EXPIRING_SURPLUS", False),
-        ("unknown 5h", {"window_5h_rem_pct": None}, "EXPIRING_SURPLUS", False),
+        ("unread 5h window", {"window_5h_rem_pct": None}, "NORMAL", False),
+        ("no 5h window", {"window_5h_rem_pct": None, "window_5h_resets_at": None}, "EXPIRING_SURPLUS", False),
         ("elapsed 5h", {"window_5h_rem_pct": 0.0, "window_5h_resets_at": base_now}, "EXPIRING_SURPLUS", False),
     ):
         c = classify_pool(dict(announced_rec, **changes), now=base_now)
@@ -9119,7 +9937,7 @@ def _run_self_tests(real_codex_wham=None) -> int:
                       rejected and _load_raw_overrides(audit_td) == dict(valid_overrides, other={"weekly_rem_pct": 42.0})))
 
     scope_snap = {"collected_at": base_now, "pools": {
-        "gpt-pi": _pacing_rec("gpt-pi", 35.0, wk_hrs=100.0, h5=15.0),
+        "gpt-pi": _pacing_rec("gpt-pi", 20.0, wk_hrs=100.0, h5=15.0),
         "gpt-omp": _pacing_rec("gpt-omp", 100.0, wk_hrs=110.0, h5=99.0),
     }}
     ev_scope_fam = evaluate_all(scope_snap, now=base_now)
@@ -9127,9 +9945,9 @@ def _run_self_tests(real_codex_wham=None) -> int:
     card_5h = render_budget_card(evaluate_all({"collected_at": base_now, "pools": {
         "muse": _pacing_rec("muse", 80.0, wk_hrs=100.0, h5=15.0)}}, now=base_now))
     card_wk = render_budget_card(evaluate_all({"collected_at": base_now, "pools": {
-        "muse": _pacing_rec("muse", 35.0, wk_hrs=100.0, h5=80.0)}}, now=base_now))
+        "muse": _pacing_rec("muse", 20.0, wk_hrs=100.0, h5=80.0)}}, now=base_now))
     card_both = render_budget_card(evaluate_all({"collected_at": base_now, "pools": {
-        "muse": _pacing_rec("muse", 35.0, wk_hrs=100.0, h5=15.0)}}, now=base_now))
+        "muse": _pacing_rec("muse", 20.0, wk_hrs=100.0, h5=15.0)}}, now=base_now))
     tests.append((
         "family redundancy downgrades conserve_scope both -> 5h and CLI renders scope-specific throttle tags",
         pi_downgraded["state"] == "CONSERVE" and pi_downgraded.get("conserve_scope") == "5h"
@@ -10276,8 +11094,8 @@ def _run_self_tests(real_codex_wham=None) -> int:
                       math.isclose(stats['warm_cache_hit_pct'], 35) and stats['cache_runs'] == 2
                       and stats['api_eq_p50'] == 0.1 and stats['priced_runs'] == 3))
         tests.append(('agent scorecard separates exits, timeout prefixes, quota hits and user outcomes',
-                      stats['ok_count'] == 2 and stats['fail_count'] == 3 and stats['timeout_count'] == 2
-                      and stats['quota_hits'] == 2 and stats['ok_rate_pct'] == 25
+                      stats['ok_count'] == 1 and stats['fail_count'] == 3 and stats['timeout_count'] == 2
+                      and stats['quota_hits'] == 2 and stats['ok_rate_pct'] == 12.5
                       and stats['rated_count'] == 5 and stats['clean_rate_pct'] == 40
                       and stats['outcomes'] == {'clean': 2, 'rework': 1, 'takeover': 1, 'fail': 1, 'unrated': 3}))
         tests.append(('agent scorecard leaves missing metrics null and contains only strict finite JSON',
@@ -13060,9 +13878,9 @@ def _run_self_tests(real_codex_wham=None) -> int:
     c_25h_mid = classify_pool(_pacing_rec("agy-3p", 28.0, wk_hrs=25.0, h5=95.0), now=base_now)
     c_24h_mid = classify_pool(_pacing_rec("agy-3p", 28.0, wk_hrs=24.0, h5=95.0), now=base_now)
     tests.append((
-        "24h boundary lowers net_surplus threshold from 15% to 5% only in the final 24h",
-        c_25h_mid["net_surplus_pct"] >= 5.0 and c_25h_mid["net_surplus_pct"] < 15.0
-        and c_25h_mid["state"] == "NORMAL" and c_24h_mid["state"] == "EXPIRING_SURPLUS",
+        "the former 24h surplus threshold is gone: both sides share the badge and nearly the same price",
+        c_25h_mid["state"] == c_24h_mid["state"] == "EXPIRING_SURPLUS"
+        and 0 < c_25h_mid["lambda_wk"] - c_24h_mid["lambda_wk"] < 0.05,
     ))
 
     # Dynamic registered-pool synthesis for pools without live quota telemetry
@@ -14143,7 +14961,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         snap = get_snapshot(refresh=bool(getattr(args, "refresh", False)))
     ovs = load_overrides()
     ev = evaluate_all(snap, overrides=ovs, reg_data=reg_data, gate_pool=gate_pool,
-                      raw_overrides=_load_raw_overrides())
+                      raw_overrides=_load_raw_overrides(), reservations=load_reservations())
 
     if args.cmd == "status":
         if args.json:

@@ -21,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1089,6 +1090,71 @@ def _record_sticky_result(sticky: Dict[str, Any], workspace: str, role: str, mod
         pass
 
 
+RESERVATION_HEARTBEAT_SEC = 60.0
+
+
+def _admit_agent(budget_mod, agents: Dict[str, Any], agent_id: str, timeout_s: Any, *, allow_overflow: bool,
+                 estimated_usage: Any = None, policy: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Reserve the agent's canonical billing pool. An unregistered agent is left for the delegate to refuse."""
+    acfg = agents.get(agent_id) or {}
+    pool = str(acfg.get("pool") or "").strip()
+    if not pool:
+        return {"admitted": True, "reservation_id": None, "canonical_pool_id": "", "reason": "", "detail": ""}
+    plan_billing = ((policy or {}).get("pool_economics") or {}).get(pool) or {}
+    billing = acfg.get("billing_mode") or plan_billing.get("billing_mode") or budget_mod._billing_mode(pool)
+    return budget_mod.acquire_pool_admission(
+        pool, agent_id=agent_id, hard_timeout_s=timeout_s, estimated_usage=estimated_usage,
+        allow_overflow=allow_overflow, metered=billing == "api_key")
+
+
+def _admission_message(agent_id: str, admission: Dict[str, Any]) -> str:
+    return (f"'{agent_id}' (billing pool {admission.get('canonical_pool_id') or '?'}): "
+            f"{admission.get('reason')} — {admission.get('detail') or 'no detail'}")
+
+
+def _run_admitted(budget_mod, reservation_id: Optional[str], argv: List[str], env: Dict[str, str],
+                  *, capture: bool = False) -> subprocess.CompletedProcess:
+    """Run a delegate while its reservation is held; settle it on exit, release it if nothing started.
+
+    No admission lock is held here. Reservation upkeep is best effort: a failure leaves the entry to
+    orphan reconciliation and never replaces the delegate's own result.
+    """
+    def upkeep(name: str, *extra) -> None:
+        if reservation_id is None:
+            return
+        try:
+            getattr(budget_mod, name)(reservation_id, *extra)
+        except (OSError, ValueError) as exc:
+            print(f"agent-runtime: WARNING {name} failed for {reservation_id}: {exc}", file=sys.stderr)
+
+    stop = threading.Event()
+
+    def heartbeat() -> None:
+        while not stop.wait(RESERVATION_HEARTBEAT_SEC):
+            upkeep("renew_reservation_lease")
+
+    pipe = subprocess.PIPE if capture else None
+    proc = beat = None
+    try:
+        proc = subprocess.Popen(argv, env=env, stdout=pipe, stderr=pipe, text=True if capture else None)
+        upkeep("attach_reservation_worker", proc.pid)
+        if reservation_id is not None:
+            beat = threading.Thread(target=heartbeat, daemon=True)
+            beat.start()
+        out, err = proc.communicate()
+        return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+    except BaseException:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise
+    finally:
+        stop.set()
+        if beat is not None:
+            beat.join()
+        upkeep("release_reservation" if proc is None else "settle_reservation")
+
+
 def cmd_run(
     args: argparse.Namespace,
     *,
@@ -1172,6 +1238,27 @@ def cmd_run(
             runs, outcomes, aid, role, model or "", now=now, reg_mod=reg_mod)
         return deg, hrs, health
 
+    def ranked_candidates() -> List[Dict[str, Any]]:
+        # Same capability floor as the primary plan: explicit --complexity-tier or an owns/damage
+        # escalation re-gates the replacement (L4 -> Tier 4 only), so a degraded flagship never
+        # silently downgrades to a lower-tier executor.
+        eval_tier = complexity_tier
+        resolve_tier = getattr(routing_mod, "routing_complexity", None)
+        if callable(resolve_tier):
+            _, eval_tier = resolve_tier(
+                routing_mod.load_policy(reg_mod), role, specialty=effective_specialty or None,
+                owns_count=owns_count, complexity_tier=complexity_tier)
+        ev = routing_mod.evaluate_routing(
+            budget_mod, reg_mod, simulate_no_burn=bool(args.no_burn),
+            role_overrides={role: {"specialty": effective_specialty}} if effective_specialty else None,
+            conv_id=conv_id, now=now, only_roles=[role],
+            **({"complexity_tier": eval_tier} if eval_tier else {}),
+        )
+        r_obj = ev["roles"][role]
+        ranked = r_obj["ec"]["ranked"] if ev["live_engine"] == "expected_cost" else r_obj["loss"]["ranked"]
+        by_pid = {c["pair_id"]: c for c in r_obj["candidates"]}
+        return [by_pid[pid] for pid in ranked if by_pid.get(pid)]
+
     pinned_meta = _read_session_pin(args.session)
     chosen_agent = args.agent or (pinned_meta.get("agent_id") if pinned_meta else None) or plan.get("agent_id")
     pinned_thinking = (pinned_meta.get("thinking") or None) if (pinned_meta and pinned_meta.get("agent_id")) else None
@@ -1185,33 +1272,13 @@ def cmd_run(
                           and not health["recovery_probe_eligible"])
         if deg or probe_busy:
             degraded_skipped.append(f"{chosen_agent} ({hrs}h{' probe-active' if probe_busy else ''})")
-            # Same capability floor as the primary plan: explicit --complexity-tier or an owns/damage
-            # escalation re-gates the replacement (L4 -> Tier 4 only), so a degraded flagship never
-            # silently downgrades to a lower-tier executor.
-            eval_tier = complexity_tier
-            resolve_tier = getattr(routing_mod, "routing_complexity", None)
-            if callable(resolve_tier):
-                try:
-                    _, eval_tier = resolve_tier(
-                        routing_mod.load_policy(reg_mod), role, specialty=effective_specialty or None,
-                        owns_count=owns_count, complexity_tier=complexity_tier)
-                except ValueError as exc:
-                    print(f"agent-runtime: {exc}", file=sys.stderr)
-                    return 2
-            ev = routing_mod.evaluate_routing(
-                budget_mod, reg_mod, simulate_no_burn=bool(args.no_burn),
-                role_overrides={role: {"specialty": effective_specialty}} if effective_specialty else None,
-                conv_id=conv_id, now=now, only_roles=[role],
-                **({"complexity_tier": eval_tier} if eval_tier else {}),
-            )
-            r_obj = ev["roles"][role]
-            ranked = r_obj["ec"]["ranked"] if ev["live_engine"] == "expected_cost" else r_obj["loss"]["ranked"]
-            by_pid = {c["pair_id"]: c for c in r_obj["candidates"]}
+            try:
+                ranked = ranked_candidates()
+            except ValueError as exc:
+                print(f"agent-runtime: {exc}", file=sys.stderr)
+                return 2
             replacement = None
-            for pid in ranked:
-                c = by_pid.get(pid)
-                if not c:
-                    continue
+            for c in ranked:
                 c_deg, c_hrs, c_health = admission_health(c["agent_id"], c.get("model_identity") or "")
                 c_probe_busy = bool(c_health and c_health["health_state"] == "half_open"
                                     and not c_health["recovery_probe_eligible"])
@@ -1248,6 +1315,58 @@ def cmd_run(
     timeout_s = int(args.timeout if args.timeout is not None else (plan.get("hard_timeout_s") or 300))
     run_id = f"r_{int(time.time())}_{secrets.token_hex(6)}"
     workspace = os.path.realpath(os.path.expanduser(args.dir or os.getcwd()))
+
+    # Reserve shared quota BEFORE any session slot or worker exists. An explicit agent or a pinned warm
+    # session is never re-ranked: it is admitted as asked, or refused by the same hard limits.
+    auto_selected = not args.agent and not (pinned_meta and pinned_meta.get("agent_id"))
+    rerouted_from: List[str] = []
+    try:
+        run_policy = routing_mod.load_policy(reg_mod)
+
+        def admit(aid, overflow):
+            return _admit_agent(budget_mod, agents, aid, timeout_s, allow_overflow=overflow, policy=run_policy,
+                                estimated_usage=plan.get("estimated_window_usage") if aid == plan.get("agent_id") else None)
+
+        admission = admit(chosen_agent, not auto_selected)
+        if not admission["admitted"] and auto_selected:
+            # Prefer another qualified, healthy pool; only then queue a second job on a busy one.
+            primary, primary_admission = (chosen_agent, chosen_thinking, recovery_probe), admission
+            tried = {admission["canonical_pool_id"]}
+            overflow = [primary] if admission["reason"] == "prefer_other_pool" else []
+            for c in ranked_candidates():
+                aid = c["agent_id"]
+                if c.get("canonical_pool_id") in tried:
+                    continue
+                c_deg, _, c_health = admission_health(aid, c.get("model_identity") or "")
+                c_probe = bool(c_health and c_health["recovery_probe_eligible"])
+                if c_deg or (c_health and c_health["health_state"] == "half_open" and not c_probe):
+                    continue
+                pick, trial = (aid, c.get("thinking") or "", c_probe), admit(aid, False)
+                tried.add(trial["canonical_pool_id"])
+                if trial["admitted"]:
+                    admission, (chosen_agent, chosen_thinking, recovery_probe) = trial, pick
+                    break
+                if trial["reason"] == "prefer_other_pool":
+                    overflow.append(pick)
+            else:
+                for pick in overflow:
+                    admission = admit(pick[0], True)
+                    if admission["admitted"]:
+                        chosen_agent, chosen_thinking, recovery_probe = pick
+                        break
+                else:
+                    admission = primary_admission  # report the refusal of the agent actually chosen
+            if admission["admitted"] and chosen_agent != primary[0]:
+                rerouted_from.append(primary[0])
+                print(f"POOL_ADMISSION: rerouted to '{chosen_agent}'; deferred "
+                      f"{_admission_message(primary[0], primary_admission)}", file=sys.stderr)
+    except (OSError, ValueError) as exc:
+        print(f"agent-runtime: shared-pool admission unavailable: {exc}", file=sys.stderr)
+        return 3
+    if not admission["admitted"]:
+        print(f"agent-runtime: admission denied for {_admission_message(chosen_agent, admission)}; "
+              f"retry when capacity frees, or run `{_cli_name()} budget --refresh` if this looks stale", file=sys.stderr)
+        return 3
 
     model_name = (agents.get(chosen_agent) or {}).get("model") or plan.get("model") or ""
     if args.session:
@@ -1312,7 +1431,7 @@ def cmd_run(
 
     failed_over = False
     try:
-        proc = subprocess.run(argv, env=child_env)
+        proc = _run_admitted(budget_mod, admission["reservation_id"], argv, child_env)
         rc = proc.returncode
         try:
             if os.path.isfile(result_file):
@@ -1407,6 +1526,8 @@ def cmd_run(
         "session_policy": sticky.get("policy") or "stateless",
         "module_key": sticky.get("module_key") or "",
     }
+    if rerouted_from:
+        summary["admission_rerouted_from"] = rerouted_from
     if sticky.get("reason"):
         summary["session_rotate_reason"] = sticky["reason"]
     if str(summary["session_policy"]).startswith("sticky_"):
@@ -1508,7 +1629,7 @@ def cmd_inspect(
     rev_role = ev["roles"]["review"]
     ranked = rev_role["ec"]["ranked"]
     by_pid = {c["pair_id"]: c for c in rev_role["candidates"]}
-    reviewer = None
+    reviewers: List[Dict[str, Any]] = []
     for pid in ranked:
         c = by_pid.get(pid)
         if not c:
@@ -1522,11 +1643,28 @@ def cmd_inspect(
         deg, _ = is_auto_degraded(runs, outcomes, c["agent_id"], "review", c.get("model_identity") or "", now=now, reg_mod=reg_mod)
         if deg:
             continue
-        reviewer = c
-        break
+        reviewers.append(c)
 
-    if reviewer is None:
+    if not reviewers:
         print(f"agent-runtime: no eligible cross-family T4 inspector available (executor family={exec_family})", file=sys.stderr)
+        return 3
+    # Best reviewer on an idle billing pool first, then a second job on a busy one.
+    reviewer = admission = None
+    try:
+        rev_policy = routing_mod.load_policy(reg_mod)
+        for overflow in (False, True):
+            for c in reviewers:
+                admission = _admit_agent(budget_mod, agents, c["agent_id"], 300, allow_overflow=overflow, policy=rev_policy)
+                if admission["admitted"]:
+                    reviewer = c
+                    break
+            if reviewer is not None:
+                break
+    except (OSError, ValueError) as exc:
+        print(f"agent-runtime: shared-pool admission unavailable: {exc}", file=sys.stderr)
+        return 3
+    if reviewer is None:
+        print(f"agent-runtime: no inspector admitted; last refusal for {_admission_message(c['agent_id'], admission)}", file=sys.stderr)
         return 3
 
     ws = artifact_meta.get("workspace") or os.getcwd()
@@ -1556,7 +1694,7 @@ def cmd_inspect(
 
     child_env = dict(os.environ)
     child_env["AGY_RUN_ID"] = insp_run_id
-    proc = subprocess.run(argv, env=child_env, capture_output=True, text=True)
+    proc = _run_admitted(budget_mod, admission["reservation_id"], argv, child_env, capture=True)
     if proc.returncode != 0:
         if proc.stderr:
             sys.stderr.write(proc.stderr)
@@ -2243,6 +2381,116 @@ def run_self_tests() -> int:
             check("cmd_run text inspection hint defaults to aw when launcher is unset",
                   hint_rc == 0 and "INSPECT: aw inspect r_" in hint_err.getvalue())
             os.unlink(gate_path)
+
+            # Shared-pool admission around the dispatch lifecycle. The stub records what the store
+            # looks like while the worker runs, proving the reservation precedes dispatch and that
+            # the admission lock is free for others meanwhile.
+            stub_rsv = os.path.join(td, "stub-reservation.py")
+            rsv_seen = os.path.join(td, "reservation-seen.json")
+            with open(stub_rsv, "w") as f:
+                f.write(
+                    "#!/usr/bin/env python3\n"
+                    "import fcntl, json, os, sys\n"
+                    "bdir = os.environ['AGY_BUDGET_DIR']\n"
+                    "with open(os.path.join(bdir, '.reservations.lock')) as lock:\n"
+                    "    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                    "rows = json.load(open(os.path.join(bdir, 'reservations.json')))['reservations']\n"
+                    "out = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'reservation-seen.json')\n"
+                    "json.dump({'agent': sys.argv[1], 'argv': sys.argv[1:], 'rows': rows}, open(out, 'w'))\n"
+                )
+            os.chmod(stub_rsv, 0o755)
+
+            def admitted_run(delegate=stub_rsv, **overrides):
+                ns_kwargs = dict(role="project-coding", specialty=None, owns=[], agent=None, thinking=None,
+                                 session=None, dir=repo, label="admission", timeout=120, no_burn=False,
+                                 json=True, fresh=True, prompt=["Do", "work"])
+                ns_kwargs.update(overrides)
+                if os.path.exists(rsv_seen):
+                    os.unlink(rsv_seen)
+                out, err = io.StringIO(), io.StringIO()
+                with patch("sys.stdout", out), patch("sys.stderr", err):
+                    code = cmd_run(argparse.Namespace(**ns_kwargs), delegate_path=delegate,
+                                   budget_mod=bmod, reg_mod=rmod, routing_mod=rtmod)
+                seen = json.load(open(rsv_seen)) if os.path.isfile(rsv_seen) else None
+                return code, seen, err.getvalue(), out.getvalue()
+
+            def active_rows():
+                return [r for r in bmod.load_reservations().values() if r["state"] == "active"]
+
+            def reset_store():
+                bmod._save_reservations({})
+
+            reset_store()
+            rc_rsv, seen_rsv, _, _ = admitted_run(agent="sol")
+            held_rows = [r for r in (seen_rsv or {}).get("rows", {}).values() if r["state"] == "active"]
+            settled = list(bmod.load_reservations().values())
+            check("cmd_run reserves before dispatch, holds no lock while the worker runs, and settles afterwards",
+                  rc_rsv == 0 and len(held_rows) == 1 and held_rows[0]["agent_id"] == "sol"
+                  and held_rows[0]["canonical_pool_id"] == "gpt-pi" and held_rows[0]["owner_pid"] == os.getpid()
+                  and held_rows[0]["lease_until"] - held_rows[0]["created_at"] == 240.0
+                  and [r["state"] for r in settled] == ["settled_pending_telemetry"] and settled[0]["worker_pid"] > 1)
+
+            reset_store()
+            launch_failed = False
+            try:
+                admitted_run(delegate=os.path.join(td, "missing-delegate"), agent="sol")
+            except OSError:
+                launch_failed = True
+            check("a delegate that never starts releases its reservation instead of settling usage",
+                  launch_failed and [r["release_reason"] for r in bmod.load_reservations().values()] == ["not_dispatched"])
+
+            reset_store()
+            auto_first = admitted_run()
+            auto_agent = (auto_first[1] or {}).get("agent")
+            auto_pool = neon_agents[auto_agent]["pool"]
+            busy = bmod.acquire_pool_admission(auto_pool)
+            rerouted = admitted_run()
+            pinned = admitted_run(agent=auto_agent)
+            bmod.acquire_pool_admission(auto_pool)
+            full = admitted_run(agent=auto_agent)
+            check("B16: auto selection prefers an idle qualified pool while an explicit pin keeps its agent",
+                  busy["admitted"] and rerouted[0] == 0 and rerouted[1]["agent"] != auto_agent
+                  and neon_agents[rerouted[1]["agent"]]["pool"] != auto_pool
+                  and json.loads(rerouted[3])["admission_rerouted_from"] == [auto_agent]
+                  and pinned[0] == 0 and pinned[1]["agent"] == auto_agent)
+            check("B16: a third unknown-usage job is refused explicitly without launching or switching agents",
+                  full[0] == 3 and full[1] is None and "unknown_usage_capacity" in full[2] and len(active_rows()) == 2)
+
+            # Every pool holds one job: the best candidate overflows to two, so nothing deadlocks.
+            reset_store()
+            for pool_name in sorted({a["pool"] for a in neon_agents.values() if a.get("pool")}):
+                bmod.acquire_pool_admission(pool_name)
+            overflowed = admitted_run()
+            check("B16: when every qualified pool is busy the preferred agent overflows instead of deadlocking",
+                  overflowed[0] == 0 and overflowed[1]["agent"] == auto_agent)
+
+            # Warm -s resume: same agent and session, no re-ranking, still reserved and still cooldown-gated.
+            reset_store()
+            warm_dir = os.path.join(td, "warm-session")
+            os.makedirs(warm_dir)
+            with open(os.path.join(warm_dir, "meta.json"), "w") as f:
+                json.dump({"status": "ready", "turns": 1, "agent_id": "sol", "thinking": "high", "mode": "write"}, f)
+            bmod.acquire_pool_admission("gpt-pi")
+            with patch.object(rtmod, "evaluate_routing", wraps=rtmod.evaluate_routing) as ranker:
+                warm = admitted_run(session=warm_dir)
+                plan_only_calls = ranker.call_count
+            bmod.set_override("gpt-pi", cooldown_min=30)
+            cooled_warm = admitted_run(session=warm_dir)
+            bmod.set_override("gpt-pi", clear=True)
+            check("warm -s resume keeps its agent without re-ranking while reserving the shared pool",
+                  warm[0] == 0 and warm[1]["agent"] == "sol" and warm_dir in warm[1]["argv"] and plan_only_calls == 1
+                  and sum(r["state"] == "active" for r in warm[1]["rows"].values()) == 2)
+            check("warm -s resume and explicit pins still respect a reactive cooldown",
+                  cooled_warm[0] == 3 and cooled_warm[1] is None and "cooldown" in cooled_warm[2])
+
+            reset_store()
+            beats = []
+            with patch.dict(globals(), {"RESERVATION_HEARTBEAT_SEC": 0.02}), \
+                    patch.object(bmod, "renew_reservation_lease", side_effect=beats.append):
+                slow = _run_admitted(bmod, "rsv_beat", [sys.executable, "-c", "import time; time.sleep(0.3)"], dict(os.environ))
+            check("B15: a long-running worker's lease is renewed by a heartbeat until it exits",
+                  slow.returncode == 0 and len(beats) >= 2 and set(beats) == {"rsv_beat"})
+            reset_store()
 
             rc_hard, argv_hard = delegate_argv(specialty="backend-systems", timeout=120)
             rc_plan, argv_plan = delegate_argv(specialty="backend-systems", timeout=None)
