@@ -36,6 +36,15 @@ IS_WINDOWS = fleet_compat.IS_WINDOWS
 
 DEFAULTS_PATH = os.path.join(SCRIPT_DIR, '..', 'defaults', 'routing.json')
 PRIOR_WEIGHT = 8.0
+# Mirrors the micro_bench writer schema in agent-benchmark.py (validate_micro_record).
+MICRO_BENCH_PRIOR_WEIGHT = 2.0
+MICRO_BENCH_STATUS = 'calibrated_hint'
+MICRO_REQUIRED_KEYS = frozenset({
+    'ev', 'agent_id', 'model', 'thinking', 'pack_version', 'ts', 'max_tier',
+    'recommended_role_tiers', 'scores_by_tier', 'latency_s', 'passed', 'total',
+    'prior_weight', 'status'})
+MICRO_OPTIONAL_KEYS = frozenset({
+    'model_resolved', 'adapter', 'timeout_s', 'timed_out_tiers', 'run_ids', 'cost_api_eq'})
 ACTIVE_CLIPS = {'timeout_working', 'timeout_generating', 'timeout_in_tool'}
 TIER_PRIORS = {1: 0.68, 2: 0.76, 3: 0.83, 4: 0.88}
 ROLE_DURATION_PRIORS = {'scout': 35.0, 'fast-task': 75.0, 'project-coding': 260.0,
@@ -1652,20 +1661,76 @@ def _bench_model(value):
 
 
 def _bench_thinking(value):
+    """Normalized arm: unresolved is 'default', never the disabled-reasoning 'none' arm."""
     effort = value.strip().lower() if isinstance(value, str) else ''
-    # Unknown/default is generic, never an explicit no-thinking arm.
-    return None if effort in ('', 'default') else ('none' if effort == 'off' else effort)
+    return {'': 'default', 'off': 'none'}.get(effort, effort)
 
 
 def _micro_bench_hint(hints, aid, model, thinking):
-    prefix = (aid, _bench_model(model))
-    return hints.get((*prefix, _bench_thinking(thinking))) or hints.get((*prefix, None))
+    """Exact-arm record only: no cross-effort/default fallback and no stale model alias."""
+    rec = hints.get((aid, _bench_model(model), _bench_thinking(thinking)))
+    if rec is None:
+        return None
+    resolved = _bench_model(rec.get('model_resolved'))
+    return None if resolved and resolved != _bench_model(model) else rec
+
+
+def _micro_bench_score(hints, aid, model, thinking, tier):
+    """Measured score for one tier; a timed-out tier is unmeasured, whatever its score says."""
+    rec = _micro_bench_hint(hints, aid, model, thinking)
+    if rec is None or tier in (rec.get('timed_out_tiers') or []):
+        return None
+    return rec['scores_by_tier'].get(tier)
+
+
+def _valid_micro_bench(rec):
+    """Strict reader-side twin of the benchmark writer's micro_bench schema."""
+    tiers = fleet_metrics.ALL_COMPLEXITY_TIERS
+
+    def text(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    def tier_floats(value, upper):
+        return (isinstance(value, dict) and set(value) <= set(tiers)
+                and all(type(v) is float and math.isfinite(v) and 0.0 <= v <= upper
+                        for v in value.values()))
+
+    if not isinstance(rec, dict) or rec.get('ev') != 'micro_bench':
+        return False
+    keys = set(rec)
+    if not MICRO_REQUIRED_KEYS <= keys or keys - MICRO_REQUIRED_KEYS - MICRO_OPTIONAL_KEYS:
+        return False
+    roles, passed, total = rec['recommended_role_tiers'], rec['passed'], rec['total']
+    if not (all(text(rec[key]) for key in ('agent_id', 'model', 'thinking', 'pack_version'))
+            and type(rec['ts']) is float and math.isfinite(rec['ts'])
+            and rec['max_tier'] in tiers
+            and isinstance(roles, dict) and set(roles) <= set(ROLES)
+            and all(v is None or (type(v) is int and 1 <= v <= 4) for v in roles.values())
+            and rec['scores_by_tier'] and tier_floats(rec['scores_by_tier'], 1.0)
+            and tier_floats(rec['latency_s'], math.inf)
+            and type(passed) is int and type(total) is int and 0 <= passed <= total and total > 0
+            and type(rec['prior_weight']) is float and rec['prior_weight'] == MICRO_BENCH_PRIOR_WEIGHT
+            and rec['status'] == MICRO_BENCH_STATUS):
+        return False
+    # Optional fields: absent is fine, present must be well typed.
+    timed_out, run_ids = rec.get('timed_out_tiers', []), rec.get('run_ids', {})
+    timeout_s, cost = rec.get('timeout_s'), rec.get('cost_api_eq')
+    try:
+        return (all(rec.get(key) is None or text(rec[key]) for key in ('model_resolved', 'adapter'))
+                and (timeout_s is None or (_finite_number(timeout_s) and timeout_s > 0))
+                and isinstance(timed_out, list) and all(t in tiers for t in timed_out)
+                and isinstance(run_ids, dict) and set(run_ids) <= set(tiers)
+                and all(text(v) for v in run_ids.values())
+                and (cost is None or (_finite_number(cost) and cost >= 0)))
+    except OverflowError:  # JSON integers beyond float range
+        return False
 
 
 def _load_micro_bench_hints(budget_mod, pack_version=None):
-    """One lock-safe read; newest compatible record per model and exact/generic arm.
+    """One lock-safe read; newest schema-valid record per model and exact arm.
 
     Match known pack versions exactly. A corrupt line cannot erase good records.
+    external_hint / external_ref rows are display-only and never reach routing.
     Use the writer's advisory lock; contention or unsafe paths fail open to no hint.
     """
     try:
@@ -1698,16 +1763,12 @@ def _load_micro_bench_hints(budget_mod, pack_version=None):
                 rec = json.loads(line)
             except (ValueError, RecursionError):
                 continue
-            if not isinstance(rec, dict) or rec.get('ev') != 'micro_bench':
+            if not _valid_micro_bench(rec):
                 continue
-            if pack_version is not None and rec.get('pack_version') != pack_version:
+            if pack_version is not None and rec['pack_version'] != pack_version:
                 continue
-            aid = rec.get('agent_id')
-            if not isinstance(aid, str) or not aid:
-                continue
-            key = (aid, _bench_model(rec.get('model')), _bench_thinking(rec.get('thinking')))
-            ts = rec.get('ts')
-            order = (float(ts) if _finite_number(ts) else 0.0, idx)
+            key = (rec['agent_id'], _bench_model(rec['model']), _bench_thinking(rec['thinking']))
+            order = (rec['ts'], idx)
             if key not in orders or order >= orders[key]:
                 hints[key], orders[key] = rec, order
         return hints
@@ -3417,16 +3478,11 @@ def evaluate_routing(budget_mod, reg_mod, *, simulate_no_burn=False, policy=None
                                  **calibration)
             bench_score = None
             if micro_bench_hints and evidence.get('local_rated_count') == 0:
-                hint_rec = _micro_bench_hint(micro_bench_hints, aid, agent.get('model'), thinking)
-                scores_map = hint_rec.get('scores_by_tier') if isinstance(hint_rec, dict) else None
-                raw_score = scores_map.get(execution_tier) if isinstance(scores_map, dict) else None
-                if _finite_number(raw_score) and 0.0 <= float(raw_score) <= 1.0:
-                    bench_score = float(raw_score)
-                    raw_pw = hint_rec.get('prior_weight', 2.0)
-                    hint_pw = float(raw_pw) if _finite_number(raw_pw) else 2.0
-                    k_bench = max(0.5, min(3.0, hint_pw))
-                    prior_p_nudged = ((PRIOR_WEIGHT * prior_p + k_bench * bench_score)
-                                      / (PRIOR_WEIGHT + k_bench))
+                bench_score = _micro_bench_score(
+                    micro_bench_hints, aid, agent.get('model'), thinking, execution_tier)
+                if bench_score is not None:
+                    prior_p_nudged = ((PRIOR_WEIGHT * prior_p + MICRO_BENCH_PRIOR_WEIGHT * bench_score)
+                                      / (PRIOR_WEIGHT + MICRO_BENCH_PRIOR_WEIGHT))
                     evidence = _evidence(
                         rows, outcomes, tier, _role_effort_prior(profile, role, thinking, inherit),
                         profile['prior_api_eq_usd'] * qw_scale, prior_clean=prior_p_nudged,
@@ -10401,8 +10457,9 @@ def run_self_tests():
 
         def _bench_rec(aid='haiku', thinking='high', score=0.96, tier='L0', ts=None, pw=2.0):
             return {'ev': 'micro_bench', 'agent_id': aid, 'model': registry['agents'][aid]['model'], 'thinking': thinking,
-                    'pack_version': _load_benchmark_pack_version(), 'ts': now - 10 if ts is None else ts, 'max_tier': 'L1',
-                    'recommended_role_tiers': {'scout': 'L0'},
+                    'pack_version': _load_benchmark_pack_version(),
+                    'ts': float(now - 10 if ts is None else ts), 'max_tier': 'L1',
+                    'recommended_role_tiers': {'scout': 1},
                     'scores_by_tier': {tier: score} if tier is not None else {},
                     'latency_s': {'L0': 2.0}, 'passed': 10, 'total': 10,
                     'prior_weight': pw, 'status': 'calibrated_hint'}
@@ -10503,14 +10560,18 @@ def run_self_tests():
               and _c_up['quality_n_eff'] == PRIOR_WEIGHT and _c_up['p_lower'] < _c_up['p_mean']
               and _c_up['p_safe'] <= _c_up['p_mean'])
 
-        for _pw, _k_exp in ((99.0, 3.0), (0.05, 0.5)):
+        _write_bench([_bench_rec(score=0.20)])
+        _c_dn = _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')
+        _expected_dn = (PRIOR_WEIGHT * _base_prior_p + 2.0 * 0.20) / (PRIOR_WEIGHT + 2.0)
+        check('micro_bench low score nudges p_mean down with the fixed weak prior weight',
+              _c_dn['micro_bench_score'] == 0.20 and _c_dn['p_mean'] < _base_prior_p
+              and math.isclose(_c_dn['p_mean'], _expected_dn, rel_tol=0, abs_tol=1e-12)
+              and _c_dn['evidence_group'] == 'estimated')
+        for _pw in (99.0, 0.05, True, '2.0', None):
             _write_bench([_bench_rec(score=0.20, pw=_pw)])
-            _c_dn = _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')
-            _expected_dn = (PRIOR_WEIGHT * _base_prior_p + _k_exp * 0.20) / (PRIOR_WEIGHT + _k_exp)
-            check(f'micro_bench low score nudges p_mean down with clamped k_bench for prior_weight={_pw}',
-                  _c_dn['micro_bench_score'] == 0.20 and _c_dn['p_mean'] < _base_prior_p
-                  and math.isclose(_c_dn['p_mean'], _expected_dn, rel_tol=0, abs_tol=1e-12)
-                  and _c_dn['evidence_group'] == 'estimated')
+            _c_pw = _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')
+            check(f'micro_bench record with off-contract prior_weight={_pw!r} is rejected',
+                  _c_pw['micro_bench_score'] is None and _c_pw['p_mean'] == _base_prior_p)
 
         for _bad_score in (True, '0.99', -0.1, 1.2, None):
             _write_bench([_bench_rec(score=_bad_score)])
@@ -10539,7 +10600,7 @@ def run_self_tests():
         l0_rows.clear()
         bench_model = registry['agents']['haiku']['model']
         current_pack = _load_benchmark_pack_version()
-        generic = dict(_bench_rec(thinking='', score=0.25, ts=now))
+        generic = _bench_rec(thinking='default', score=0.25, ts=now)
         exact = dict(_bench_rec(score=0.91, ts=now - 20), model='  ' + bench_model.upper() + '  ')
         _write_bench([generic, exact, '{torn-json', _bench_rec(score=0.12, ts=now - 40),
                       dict(_bench_rec(score=0.01, ts=now + 1), model='other-model'),
@@ -10547,22 +10608,128 @@ def run_self_tests():
                       dict(_bench_rec(score=0.03, ts=now + 3), pack_version='other-pack'),
                       dict(_bench_rec(score=0.04, ts=now + 4), pack_version=None)])
         compat_hints = _load_micro_bench_hints(l0_b, current_pack)
-        check('benchmark exact arm wins over newer generic, mismatched model/pack, and malformed lines',
+        check('benchmark exact arm ignores newer default-arm, mismatched model/pack, and malformed lines',
               _micro_bench_hint(compat_hints, 'haiku', bench_model, ' HIGH ')['scores_by_tier']['L0'] == 0.91
               and _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')['micro_bench_score'] == 0.91)
-        check('benchmark generic is used only when no compatible exact arm exists',
-              _micro_bench_hint(compat_hints, 'haiku', bench_model, 'medium')['scores_by_tier']['L0'] == 0.25)
+        check('default-arm record never stands in for an unmeasured explicit arm',
+              all(_micro_bench_hint(compat_hints, 'haiku', bench_model, arm) is None
+                  for arm in ('none', 'low', 'medium', 'xhigh'))
+              and _micro_bench_hint(compat_hints, 'haiku', bench_model, 'default')['scores_by_tier']['L0'] == 0.25)
         _write_bench([dict(exact, ts=now), dict(generic, ts=now - 50)])
-        check('older generic cannot shadow newer exact arm',
+        check('older default-arm record cannot shadow newer exact arm',
               _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')['micro_bench_score'] == 0.91)
-        _write_bench([dict(_bench_rec(thinking='none', score=0.85)),
-                      dict(_bench_rec(thinking='default', score=0.30, ts=now)),
-                      {k: v for k, v in _bench_rec(score=0.40, ts=now + 1).items() if k != 'thinking'}])
+        _write_bench([_bench_rec(thinking='off', score=0.85),
+                      _bench_rec(thinking='default', score=0.30, ts=now),
+                      {k: v for k, v in _bench_rec(score=0.40, ts=now + 1).items() if k != 'thinking'},
+                      _bench_rec(thinking='', score=0.41, ts=now + 1)])
         arm_hints = _load_micro_bench_hints(l0_b, current_pack)
-        check('missing/default thinking is generic and never collides with the real none arm',
-              _micro_bench_hint(arm_hints, 'haiku', bench_model, 'none')['scores_by_tier']['L0'] == 0.85
-              and _micro_bench_hint(arm_hints, 'haiku', bench_model, 'off')['scores_by_tier']['L0'] == 0.85
-              and _micro_bench_hint(arm_hints, 'haiku', bench_model, 'high')['scores_by_tier']['L0'] == 0.40)
+        check('blank/default arm is distinct from the explicit none arm and from explicit efforts',
+              all(_micro_bench_hint(arm_hints, 'haiku', bench_model, arm)['scores_by_tier']['L0'] == 0.85
+                  for arm in ('none', 'off', ' OFF '))
+              and all(_micro_bench_hint(arm_hints, 'haiku', bench_model, arm)['scores_by_tier']['L0'] == 0.30
+                      for arm in ('', None, 'default', ' Default '))
+              and _micro_bench_hint(arm_hints, 'haiku', bench_model, 'high') is None)
+        _write_bench([_bench_rec(thinking='none', score=0.85)])
+        check('explicit none record does not leak into the blank/default arm',
+              _micro_bench_hint(_load_micro_bench_hints(l0_b, current_pack), 'haiku', bench_model, '') is None)
+
+        # Strict arm isolation, end to end: only the measured arm may move at all.
+        os.unlink(l0_bench_path)
+        arm_registry = copy.deepcopy(registry)
+        arm_registry['agents']['haiku']['thinking_levels'] = ['', 'none', 'low', 'high', 'xhigh']
+
+        def _arm_view():
+            with patch.object(reg, 'load_registry', return_value=copy.deepcopy(arm_registry)):
+                result = _l0_scout_eval(l0_b)
+            return {arm: _l0_cand(result, 'haiku:' + arm) for arm in ('', 'none', 'low', 'high', 'xhigh')}
+
+        def _moved(before, after):
+            return {arm for arm in before
+                    if (before[arm]['p_mean'], before[arm]['p_safe'], before[arm]['micro_bench_score'])
+                    != (after[arm]['p_mean'], after[arm]['p_safe'], after[arm]['micro_bench_score'])}
+
+        arm_base = _arm_view()
+        for rec_arm, only_arm in (('xhigh', 'xhigh'), ('default', ''), ('none', 'none'), ('off', 'none')):
+            _write_bench([_bench_rec(thinking=rec_arm, score=1.0)])
+            check(f'micro_bench {rec_arm}-only pass leaves every other thinking arm numerically unchanged',
+                  _moved(arm_base, _arm_view()) == {only_arm})
+
+        def _high_score():
+            return _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')['micro_bench_score']
+
+        _write_bench([dict(_bench_rec(), model_resolved='some-newer-model')])
+        _c_stale = _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')
+        check('stale model_resolved is ignored even when the model alias still matches',
+              _c_stale['micro_bench_score'] is None and _c_stale['p_mean'] == _base_prior_p)
+        for _resolved in ('  ' + bench_model.upper() + ' ', None):
+            _write_bench([dict(_bench_rec(), model_resolved=_resolved)])
+            check(f'matching or unrecorded model_resolved={_resolved!r} keeps the hint', _high_score() == 0.96)
+
+        _write_bench([_bench_rec(score=0.50, ts=now - 60), dict(_bench_rec(score=1.0), timed_out_tiers=['L0'])])
+        _c_timeout = _l0_cand(_l0_scout_eval(l0_b), 'haiku:high')
+        check('timed-out requested tier is never hinted, whatever its recorded score',
+              _c_timeout['micro_bench_score'] is None and _c_timeout['p_mean'] == _base_prior_p)
+        _write_bench([dict(_bench_rec(), timed_out_tiers=['L3', 'L4'])])
+        check('timeouts on other tiers do not hide the measured tier', _high_score() == 0.96)
+
+        # No requested tier: the role anchor decides which score/timeout applies.
+        def _anchor_score(record):
+            _write_bench([record])
+            result = evaluate_routing(l0_b, reg, only_roles=['scout'], policy=copy.deepcopy(base), now=now)
+            return _l0_cand(result, 'haiku:high')['micro_bench_score']
+
+        anchor = fleet_metrics.derive_complexity_tier(ROLES['scout'], role='scout', specialty='')
+        check('role anchor tier is hinted when measured and excluded when timed out',
+              _anchor_score(_bench_rec(score=0.90, tier=anchor)) == 0.90
+              and _anchor_score(dict(_bench_rec(score=0.90, tier=anchor), timed_out_tiers=[anchor])) is None)
+
+        external_rows = [
+            {'ev': 'external_hint', 'agent_id': 'haiku', 'source': 'artificial_analysis', 'ts': float(now),
+             'coding_score': 99.0, 'tps': 500.0, 'ttft_s': 0.1, 'note': f'pack_version={current_pack}',
+             'prior_weight': 2.0},
+            {'ev': 'external_ref', 'agent_id': 'haiku', 'source': 'swe_bench_pro', 'snapshot_id': 'snap-1',
+             'row_key': 'row', 'model_label': bench_model, 'effort': 'high', 'harness': 'h', 'score': 99.0,
+             'ci95': None, 'match': 'exact', 'ts': float(now)},
+            dict(_bench_rec(score=1.0, ts=now), ev='external_hint'),
+            dict(_bench_rec(score=1.0, ts=now), ev='external_ref')]
+        os.unlink(l0_bench_path)
+        no_external = _l0_scout_eval(l0_b)
+        _write_bench(external_rows)
+        check('external_hint and external_ref have zero routing effect',
+              _load_micro_bench_hints(l0_b, current_pack) == {}
+              and _l0_scout_eval(l0_b)['roles'] == no_external['roles'])
+        _write_bench([_bench_rec()])
+        micro_only = _l0_scout_eval(l0_b)
+        _write_bench([_bench_rec(), *external_rows])
+        check('external rows do not alter an existing micro_bench hint',
+              _l0_scout_eval(l0_b)['roles'] == micro_only['roles'] and _high_score() == 0.96)
+
+        optional = dict(model_resolved=bench_model, adapter='claude', timeout_s=90.0, timed_out_tiers=['L4'],
+                        run_ids={'L0': 'run-1'}, cost_api_eq=0.25)
+        check('strict micro_bench schema accepts every optional key alone, together, or as null',
+              set(optional) == MICRO_OPTIONAL_KEYS and _valid_micro_bench(_bench_rec())
+              and _valid_micro_bench(dict(_bench_rec(), **optional))
+              and all(_valid_micro_bench(dict(_bench_rec(), **{k: v})) for k, v in optional.items())
+              and all(_valid_micro_bench(dict(_bench_rec(), **{k: None}))
+                      for k in ('model_resolved', 'adapter', 'timeout_s', 'cost_api_eq')))
+        malformed = [dict(_bench_rec(score=0.01, ts=now), **bad) for bad in (
+            {'model_resolved': 7}, {'model_resolved': ' '}, {'adapter': []},
+            {'timeout_s': 0}, {'timeout_s': True}, {'timeout_s': math.inf}, {'timeout_s': 10 ** 400},
+            {'timed_out_tiers': None}, {'timed_out_tiers': 'L0'}, {'timed_out_tiers': ['L9']},
+            {'timed_out_tiers': [['L0']]}, {'run_ids': []}, {'run_ids': {'L0': 7}}, {'run_ids': {'L9': 'x'}},
+            {'cost_api_eq': -0.1}, {'cost_api_eq': math.nan}, {'cost_api_eq': '1'}, {'unknown_key': 1},
+            {'max_tier': 'L5'}, {'max_tier': None}, {'recommended_role_tiers': {'scout': 'L0'}},
+            {'recommended_role_tiers': {'scout': 5}}, {'recommended_role_tiers': {'nope': 1}},
+            {'scores_by_tier': {}}, {'scores_by_tier': {'L9': 1.0}}, {'scores_by_tier': {'L0': 0.01, 'L1': math.nan}},
+            {'latency_s': {'L0': -1.0}}, {'passed': 11}, {'total': 0}, {'status': 'verified'},
+            {'ts': str(now)}, {'thinking': None}, {'model': ' '}, {'agent_id': ''})]
+        malformed += [{k: v for k, v in _bench_rec(score=0.01, ts=now).items() if k != gone}
+                      for gone in sorted(MICRO_REQUIRED_KEYS)]
+        _write_bench([dict(_bench_rec(), **optional), *malformed, 'null', '[]'])
+        check('newer malformed records are each skipped without erasing the valid row',
+              not any(_valid_micro_bench(rec) for rec in malformed)
+              and list(_load_micro_bench_hints(l0_b, current_pack)) == [('haiku', _bench_model(bench_model), 'high')]
+              and _high_score() == 0.96)
         incompatible_records = [dict(_bench_rec(), pack_version='2026.12-v2'),
                                 {k: v for k, v in _bench_rec().items() if k != 'pack_version'}]
         _write_bench(incompatible_records)

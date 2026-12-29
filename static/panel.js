@@ -2178,7 +2178,7 @@
       if (externalSignal.aborted) controller.abort();
       else externalSignal.addEventListener("abort", () => controller.abort(), { once: true });
     }
-    const slow = path === "/api/budget/refresh" || path === "/api/budget/wake" || (path === "/api/agents/discover" && fetchOpts.method === "POST");
+    const slow = path === "/api/benchmarks/fetch" || path === "/api/budget/refresh" || path === "/api/budget/wake" || (path === "/api/agents/discover" && fetchOpts.method === "POST");
     const timeout = setTimeout(() => controller.abort(), slow ? 120000 : 20000);
     try {
       const response = await fetch(path, {
@@ -16975,11 +16975,15 @@
     return profile;
   }
 
-  // ---- Add/Edit agent: capability calibration (external hint + opt-in L0-L4 micro-bench) ----
-  // Calibration inputs stay out of formIds: saving a hint is independent from saving the agent.
+  // ---- Add/Edit agent: capability calibration (leaderboard position, L0-L4 micro-bench, manual hint) ----
+  // Calibration inputs stay out of formIds: saving a reference or hint is independent from saving the agent.
   const CAL_TIERS = [["L0", "Lookup", "查找"], ["L1", "Format", "格式"], ["L2", "Bugfix", "修复"], ["L3", "Invariant", "不变量"], ["L4", "Audit", "审计"]];
   const CAL_CUSTOM = "__custom__";
   const CAL_POLL_MS = 2500;
+  const CAL_MATCH_DEBOUNCE_MS = 350;
+  const CAL_MAX_LEVELS = 3;
+  const CAL_SWEEP_TIMEOUT = "180";
+  const CAL_LEVEL_ORDER = ["none", "default", "minimal", "low", "medium", "high", "xhigh", "max"];
   const CAL_NUMBERS = [["coding_score", "fCalibScore"], ["tps", "fCalibTps"], ["ttft_s", "fCalibTtft"]];
   const CAL_FALLBACK_SOURCES = {
     artificial_analysis_coding_agent_index: { name: "Artificial Analysis Coding Agent Index", version: "v2.1", url: "https://artificialanalysis.ai/leaderboards/coding" },
@@ -16995,12 +16999,14 @@
   // Messages are stored as strings (server text) or thunks, so a language switch re-localizes them.
   const calMsg = message => typeof message === "function" ? message() : String(message || "");
   const calObj = value => value && typeof value === "object" && !Array.isArray(value) ? value : null;
+  const calList = value => Array.isArray(value) ? value.filter(calObj) : [];
   const calMs = value => {
     if (finite(value)) return value > 1e12 ? value : value * 1000;
     const parsed = Date.parse(value || "");
     return Number.isFinite(parsed) ? parsed : 0;
   };
-  const calDate = value => calMs(value) ? new Date(calMs(value)).toLocaleDateString(language === "zh" ? "zh-CN" : "en-US", { month: "short", day: "numeric" }) : "";
+  const calDate = value => calMs(value) ? new Date(calMs(value)).toLocaleDateString(locale(), { month: "short", day: "numeric" }) : "";
+  const calNum = value => finite(value) ? String(Math.round(value * 100) / 100) : "-";
   const calSources = () => calLiving && Object.keys(calLiving).length ? calLiving : CAL_FALLBACK_SOURCES;
   function calSourceName(key) {
     const entry = calSources()[key];
@@ -17016,11 +17022,39 @@
     } catch (_) { return ""; }
   }
   const calSelectedTiers = () => Array.from($("fCalibTiers")?.querySelectorAll("input[data-cal-tier]:checked") || [], box => box.dataset.calTier);
+  const calModel = () => ($("fModel")?.value || "").trim();
+  const calDefaultThinking = () => ($("fDefThink")?.value || "").trim().toLowerCase();
+  const calFormLevels = () => Array.from(new Set(($("fLevels")?.value || "").split(",").map(level => level.trim().toLowerCase()).filter(Boolean)));
+
+  // Levels the next run will sweep. Untouched chips follow the agent's default thinking.
+  function calRunLevels() {
+    const levels = calFormLevels();
+    const chosen = state.cal?.levels;
+    if (!chosen) return levels.filter(level => level === calDefaultThinking());
+    return levels.filter(level => chosen.has(level)).slice(0, CAL_MAX_LEVELS);
+  }
+  // The server applies one 180s limit to every multi-level sweep, so arms stay comparable.
+  const calRunTimeout = () => calRunLevels().length > 1 ? CAL_SWEEP_TIMEOUT : state.cal?.timeout ?? "";
+
+  // The benchmark runs the saved registry entry, not what is currently typed in the form.
+  const calModelDirty = () => Boolean(state.cal?.agentId) && calModel() !== state.cal.savedModel;
+
+  // Re-rendering must not drop keyboard focus from the control that triggered it.
+  function calSetHtml(el, html) {
+    if (!el || el._lastHtml === html) return;
+    const key = el.contains(document.activeElement) ? document.activeElement.getAttribute("data-cal-key") : null;
+    setHtml(el, html);
+    if (key !== null) Array.from(el.querySelectorAll("[data-cal-key]")).find(node => node.getAttribute("data-cal-key") === key)?.focus({ preventScroll: true });
+  }
 
   function calReset(agentId) {
     calTeardown();
-    state.cal = { token: ++calSeq, loadSeq: 0, agentId, status: null, probes: [], job: null, loading: false, loadError: "",
-      pollError: "", runError: "", hintError: "", posting: false, savingHint: false, finished: false, startedLocal: 0, timer: 0 };
+    state.cal = { token: ++calSeq, loadSeq: 0, agentId, status: null, probes: [], feeds: null, job: null, loading: false, loadError: "",
+      pollError: "", runError: "", hintError: "", posting: false, savingHint: false, finished: false, startedLocal: 0, timer: 0,
+      source: "tbench", view: "mine", levels: null, timeout: null, fetching: "", fetchError: "", savingRef: false,
+      savedModel: agentId ? String(state.overview?.agents?.registry?.agents?.[agentId]?.model || "").trim() : "",
+      board: { seq: 0, abort: null, timer: 0, data: null, loading: false, error: "", pick: "", model: "" },
+      peers: { thinking: "high", seq: 0, abort: null, data: null, loading: false, error: "" } };
     const select = $("fCalibSource");
     if (select) { select._lastHtml = null; select.innerHTML = ""; }
     if ($("fCalibHintDetails")) $("fCalibHintDetails").open = false;
@@ -17028,29 +17062,75 @@
 
   // Cancels polling and invalidates every in-flight response for the previous drawer.
   function calTeardown() {
-    clearTimeout(state.cal?.timer);
+    const cal = state.cal;
+    if (cal) {
+      clearTimeout(cal.timer);
+      clearTimeout(cal.board.timer);
+      cal.board.abort?.abort();
+      cal.peers.abort?.abort();
+    }
     state.cal = null;
     ["fCalibSourceCustom", "fCalibScore", "fCalibTps", "fCalibTtft", "fCalibNote"].forEach(id => { if ($(id)) $(id).value = ""; });
     $("fCalibTiers")?.querySelectorAll("input[data-cal-tier]").forEach(box => { box.checked = box.defaultChecked; });
-    ["fCalibHintError", "fCalibRunError", "fCalibRunStatus"].forEach(id => {
+    ["fCalibHintError", "fCalibRunError", "fCalibRunStatus", "fCalibBoardError", "fCalibLevelsNote", "fCalibFeedInfo",
+      "fCalibCandidates", "fCalibPosition", "fCalibSummary", "fCalibLevels", "fCalibPreview"].forEach(id => {
       const el = $(id);
-      if (el) { el.hidden = true; el._lastHtml = null; el.textContent = ""; }
+      if (!el) return;
+      if (el.matches(".cal-msg, .cal-banner, #fCalibLevelsNote")) el.hidden = true;
+      el._lastHtml = null;
+      el.textContent = "";
     });
   }
 
-  // Keep the newest record of each kind so a slow GET can never roll back a just-saved hint or result.
+  // Keep the newest record of each kind so a slow GET can never roll back a just-saved hint, reference or result.
+  const calNewer = (a, b) => !a ? b || null : !b ? a : calMs(b.ts) >= calMs(a.ts) ? b : a;
   function calMergeStatus(prev, next) {
-    const newer = (a, b) => !a ? b || null : !b ? a : calMs(b.ts) >= calMs(a.ts) ? b : a;
+    const refs = {};
+    ["tbench", "epoch"].forEach(source => {
+      const ref = calNewer(prev?.external_refs?.[source], calObj(next?.external_refs?.[source]));
+      if (ref) refs[source] = ref;
+    });
     return {
-      micro_bench: newer(prev?.micro_bench, calObj(next?.micro_bench)),
-      external_hint: newer(prev?.external_hint, calObj(next?.external_hint)),
+      micro_bench: calNewer(prev?.micro_bench, calObj(next?.micro_bench)),
+      external_hint: calNewer(prev?.external_hint, calObj(next?.external_hint)),
+      external_refs: refs,
+      arms: calMergeArms([...(prev?.arms || []), ...calList(next?.arms)]),
     };
+  }
+
+  const calArmKey = arm => `${arm.thinking || ""}|${arm.model_resolved || arm.model || ""}|${arm.pack_version || ""}`;
+  function calMergeArms(records) {
+    const map = new Map();
+    records.forEach(record => {
+      const arm = calObj(record);
+      if (!arm || !calObj(arm.scores_by_tier) || (arm.ev && arm.ev !== "micro_bench")) return;
+      if (arm.agent_id && arm.agent_id !== state.cal?.agentId) return;
+      map.set(calArmKey(arm), calNewer(map.get(calArmKey(arm)), arm));
+    });
+    return Array.from(map.values());
+  }
+
+  const calArmResults = job => calList(Array.isArray(job?.arm_results) ? job.arm_results : Object.values(calObj(job?.arm_results) || {}));
+  function calArms() {
+    const status = state.cal?.status;
+    const rank = arm => { const i = CAL_LEVEL_ORDER.indexOf(arm.thinking); return i < 0 ? CAL_LEVEL_ORDER.length : i; };
+    return calMergeArms([...(status?.arms || []), status?.micro_bench]).sort((a, b) => rank(a) - rank(b) || calMs(b.ts) - calMs(a.ts));
+  }
+
+  // Baseline suggestions come from the default-thinking arm only, never from whichever sweep arm ran last.
+  function calDefaultArm(arms) {
+    const def = calDefaultThinking();
+    const current = state.cal.savedModel.toLowerCase();
+    const onCurrentModel = arm => String(arm.model_resolved || arm.model || "").trim().toLowerCase() === current;
+    const pick = level => arms.filter(arm => arm.thinking === level && onCurrentModel(arm)).sort((a, b) => calMs(b.ts) - calMs(a.ts))[0] || null;
+    return def ? pick(def) : pick("default") || pick("none");
   }
 
   function calApplyData(data) {
     const cal = state.cal;
     if (calObj(data?.living_benchmarks)) calLiving = data.living_benchmarks;
     if (Array.isArray(data?.probes)) cal.probes = data.probes;
+    if (calObj(data?.feeds)) cal.feeds = data.feeds;
     if (!cal.agentId) return;
     const status = calObj(data?.status);
     if (status && (!status.agent_id || status.agent_id === cal.agentId)) cal.status = calMergeStatus(cal.status, status);
@@ -17058,11 +17138,13 @@
     const wasRunning = Boolean(cal.job?.running);
     if (wasRunning && !job) cal.runError = () => tr("Run status was lost (panel restarted?). Run again if no result appears.", "运行状态已丢失（面板可能重启过）。若没有出现结果，请重新运行。");
     cal.job = job;
-    const last = calObj(job?.last_result);
-    if (!job?.running && last?.ev === "micro_bench" && (!last.agent_id || last.agent_id === cal.agentId)) {
-      cal.status = calMergeStatus(cal.status, { micro_bench: last });
+    const results = [...calArmResults(job), calObj(job?.last_result)].filter(Boolean);
+    const measured = results.filter(item => item.ev === "micro_bench" && (!item.agent_id || item.agent_id === cal.agentId));
+    if (measured.length) {
+      const last = calObj(job.last_result);
+      cal.status = calMergeStatus(cal.status, { arms: measured, micro_bench: !job.running && last?.ev === "micro_bench" ? last : null });
     }
-    if (wasRunning && job && !job.running) cal.finished = !job.error && last?.ev === "micro_bench";
+    if (wasRunning && job && !job.running) cal.finished = !job.error && measured.length > 0;
   }
 
   async function calLoad({ poll = false } = {}) {
@@ -17070,6 +17152,7 @@
     if (!cal) return;
     clearTimeout(cal.timer);
     const token = cal.token, seq = ++cal.loadSeq;
+    const wasRunning = Boolean(cal.job?.running);
     if (!poll) { cal.loading = true; cal.loadError = ""; renderCalibSet(); }
     try {
       const data = await api(cal.agentId ? `/api/benchmarks?agent=${encodeURIComponent(cal.agentId)}` : "/api/benchmarks");
@@ -17087,6 +17170,13 @@
     }
     renderCalibSet();
     calSchedulePoll();
+    // A finished run changes measured anchors and peer rows.
+    const finished = wasRunning && !cal.job?.running;
+    if (!poll || finished) void calBoardLoad();
+    if (finished) {
+      cal.peers.data = null;
+      if (cal.view === "peers") void calPeersLoad();
+    }
   }
 
   function calSchedulePoll() {
@@ -17097,6 +17187,237 @@
     cal.timer = setTimeout(() => { if (calCurrent(token)) void calLoad({ poll: true }); }, CAL_POLL_MS);
   }
 
+  // ---- Leaderboard position ----
+  const calCertain = row => row?.match_kind === "exact" || row?.match_kind === "alias";
+
+  async function calBoardLoad() {
+    const cal = state.cal;
+    if (!cal) return;
+    const board = cal.board;
+    clearTimeout(board.timer);
+    board.abort?.abort();
+    const seq = ++board.seq, token = cal.token, source = cal.source, model = calModel();
+    if (model !== board.model) { board.model = model; board.pick = ""; board.data = null; }
+    board.error = "";
+    board.loading = Boolean(model);
+    if (!model) board.data = null;
+    renderCalBoard();
+    if (!model) return;
+    const controller = new AbortController();
+    board.abort = controller;
+    const params = new URLSearchParams({ source, model });
+    if (cal.agentId) params.set("agent", cal.agentId);
+    if (board.pick) params.set("row_key", board.pick);
+    const request = () => api(`/api/benchmarks/position?${params}`, { signal: controller.signal });
+    try {
+      let data = await request();
+      if (!calCurrent(token) || seq !== board.seq) return;
+      // The model may have been repointed since the save: re-select only an exact or alias match.
+      const savedKey = board.pick ? "" : cal.status?.external_refs?.[source]?.row_key;
+      if (savedKey && data.selected_row_key !== savedKey && calList(data.candidates).some(row => row.row_key === savedKey && calCertain(row))) {
+        params.set("row_key", savedKey);
+        data = await request();
+        if (!calCurrent(token) || seq !== board.seq) return;
+      }
+      board.data = data;
+    } catch (error) {
+      if (!calCurrent(token) || seq !== board.seq) return;
+      board.data = null;
+      board.error = error.message;
+    }
+    board.loading = false;
+    renderCalBoard();
+  }
+
+  function calModelChanged() {
+    const cal = state.cal;
+    if (!cal || !state.drawerOpen) return;
+    calSyncControls();
+    if (calModel() === cal.board.model) return;
+    const board = cal.board, token = cal.token;
+    clearTimeout(board.timer);
+    board.abort?.abort();
+    ++board.seq;
+    Object.assign(board, { data: null, pick: "", error: "", loading: Boolean(calModel()) });
+    renderCalBoard();
+    board.timer = setTimeout(() => { if (calCurrent(token)) void calBoardLoad(); }, CAL_MATCH_DEBOUNCE_MS);
+  }
+
+  function calSelectSource(source) {
+    const cal = state.cal;
+    if (!cal || cal.source === source) return;
+    cal.source = source;
+    cal.fetchError = "";
+    Object.assign(cal.board, { data: null, pick: "" });
+    void calBoardLoad();
+  }
+
+  async function calFetchFeed() {
+    const cal = state.cal;
+    if (!cal || cal.fetching) return;
+    const token = cal.token, source = cal.source;
+    const force = Boolean(cal.feeds?.[source]?.available || cal.board.data?.available);
+    cal.fetching = source;
+    cal.fetchError = "";
+    renderCalBoard();
+    let data = null, failure = "";
+    try {
+      data = await api("/api/benchmarks/fetch", { method: "POST", body: JSON.stringify({ source, force }) });
+    } catch (error) {
+      data = calObj(error.data); // A failed refresh is HTTP 200 with ok:false plus the cached feed summary.
+      failure = error.message;
+    }
+    if (!calCurrent(token)) return;
+    if (calObj(data?.feeds)) cal.feeds = data.feeds;
+    const result = calObj(data?.result);
+    const why = String(result?.error || failure);
+    if (cal.source === source && (failure || result?.ok === false)) {
+      cal.fetchError = result?.stale_fallback
+        ? () => tr(`Fetch failed, showing the cached snapshot. ${why}`, `获取失败，继续显示缓存快照。${why}`)
+        : () => tr(`Fetch failed. ${why}`, `获取失败。${why}`);
+    }
+    cal.fetching = "";
+    if (cal.source === source) void calBoardLoad();
+    else renderCalBoard();
+  }
+
+  // The selected row: fuzzy suggestions count only after the user clicked them.
+  function calChosenRow() {
+    const cal = state.cal;
+    const data = cal.board.data;
+    const key = data?.selected_row_key;
+    const row = key ? calList(data.candidates).find(item => item.row_key === key) : null;
+    if (!row) return null;
+    return calCertain(row) || cal.board.pick === key ? row : null;
+  }
+
+  const calScore = row => `${calNum(row.score)}${finite(row.ci95) ? ` ±${calNum(row.ci95)}` : ""}`;
+  function calCandidateHtml(row, chosen) {
+    const badge = row.match_kind === "exact" ? [tr("Exact", "精确匹配"), " is-ok"]
+      : row.match_kind === "alias" ? [tr("Alias", "别名匹配"), " is-ok"]
+        : [tr("Suggested — confirm", "疑似匹配·请确认"), " is-warn"];
+    const meta = [calScore(row), row.effort, row.harness, row.date].filter(Boolean).join(" · ");
+    return `<li><button type="button" class="cal-cand" data-cal-row="${esc(row.row_key)}" data-cal-key="row:${esc(row.row_key)}" aria-pressed="${chosen?.row_key === row.row_key}">
+      <span class="cal-cand-head"><b>${esc(row.model_label)}</b><span class="cal-tag${badge[1]}">${esc(badge[0])}</span></span>
+      <span class="cal-meta tabular">${esc(meta)}</span></button></li>`;
+  }
+
+  function calAnchorHtml(anchor, relation) {
+    const raw = anchor.tier ?? anchor.local_tier;
+    const tier = Number.isInteger(raw) ? `L${raw}` : /^L[0-4]$/.test(raw) ? raw : "";
+    const evidence = anchor.evidence_kind === "measured" ? tr("measured", "已实测") : tr("declared", "已声明");
+    const label = `${relation} ${anchor.agent_id}`;
+    const title = [anchor.model_label, calScore(anchor)].filter(Boolean).join(" · ");
+    return `<span class="cal-anchor" title="${esc(`${label} · ${title}`)}"><span>${esc(label)}</span><span class="cal-tag${anchor.evidence_kind === "measured" ? " is-ok" : ""}">${esc([evidence, tier].filter(Boolean).join(" "))}</span></span>`;
+  }
+
+  function calPositionStatus(pos) {
+    const k = finite(pos.matched_anchors_k) ? pos.matched_anchors_k : 0;
+    if (k === 0) return tr("No local anchors yet", "暂无本地锚点");
+    if (k === 1) return tr("1 local anchor", "1 个本地锚点");
+    if (k === 2) return tr("Weak bracket (2 anchors)", "弱区间（2 个锚点）");
+    const tau = finite(pos.tau_b) ? `τ_b = ${pos.tau_b.toFixed(2)}` : tr("τ_b n/a", "τ_b 无法评估");
+    const base = `${tr(`${k} anchors`, `${k} 个锚点`)} · ${tau}`;
+    return pos.status === "discordant" ? `${tr("Discordant", "排序不一致")} · ${base}` : base;
+  }
+
+  function calReadoutHtml(row) {
+    const cal = state.cal;
+    const data = cal.board.data;
+    const pos = calObj(data.position);
+    if (!pos) return `<p class="cal-disclaimer">${esc(tr("Position unavailable for this row.", "该条目暂时无法定位。"))}</p>`;
+    const rank = finite(pos.board_rank) && finite(pos.board_n)
+      ? `#${pos.board_rank} / ${pos.board_n}${finite(pos.percentile) ? ` (P${Math.round(pos.percentile * 100)})` : ""}` : "";
+    const effort = pos.target_effort || row.effort, harness = pos.target_harness || row.harness;
+    // API `below` = anchors scoring lower than the target, i.e. the target sits above them.
+    const anchors = [...calList(pos.below).map(a => calAnchorHtml(a, tr("Above", "高于"))),
+      ...calList(pos.tied).map(a => calAnchorHtml(a, tr("Tied with", "持平"))),
+      ...calList(pos.above).map(a => calAnchorHtml(a, tr("Below", "低于")))].join("");
+    const snapshotId = data.snapshot?.snapshot_id;
+    const ref = calObj(cal.status?.external_refs?.[cal.source]);
+    const saved = ref && ref.row_key === row.row_key && ref.snapshot_id === snapshotId;
+    const save = !cal.agentId
+      ? `<p class="cal-disclaimer">${esc(tr("Save the agent first to keep this reference.", "先保存代理后即可保存该参考。"))}</p>`
+      : `<div class="cal-actions"><button type="button" class="btn sm" id="fCalibSaveRefBtn" data-cal-key="save-ref"${saved || cal.savingRef || !snapshotId ? " disabled" : ""}>${esc(saved ? tr("Reference saved ✓", "参考已保存 ✓") : cal.savingRef ? tr("Saving…", "保存中…") : tr("Confirm & save reference", "确认保存参考"))}</button></div>`;
+    return `<div class="cal-pos">
+      <div class="cal-pos-score tabular"><b>${esc(calScore({ score: pos.target_score ?? row.score, ci95: pos.target_ci95 ?? row.ci95 }))}</b><span>${esc([`${tr("effort", "档位")} ${effort || "unknown"}`, harness].filter(Boolean).join(" · "))}</span>${rank ? `<span>${esc(rank)}</span>` : ""}</div>
+      ${anchors ? `<div class="cal-anchors">${anchors}</div>` : ""}
+      <div class="cal-pos-status${pos.status === "discordant" ? " is-warn" : ""}">${esc(calPositionStatus(pos))}</div>
+      ${pos.cohort_note ? `<p class="cal-disclaimer">${esc(pos.cohort_note)}</p>` : ""}
+      <p class="cal-disclaimer">${esc(tr("Advisory relative position only — does not affect routing.", "仅作相对位置参考，不直接影响路由权重。"))}</p>
+      ${save}</div>`;
+  }
+
+  function calFeedInfoHtml() {
+    const cal = state.cal;
+    const data = cal.board.data;
+    const feed = { ...calObj(cal.feeds?.[cal.source]), ...calObj(data?.snapshot) };
+    const available = data ? Boolean(data.available) : Boolean(feed.available);
+    if (cal.fetching === cal.source) return `<span class="cal-spin" aria-hidden="true"></span><span>${esc(tr("Fetching leaderboard…", "正在获取榜单…"))}</span>`;
+    if (!available) return `<span>${esc(tr("Not fetched yet. Click Auto-fetch to pull the leaderboard.", "尚未获取，点击「自动获取」拉取榜单。"))}</span>`;
+    const edition = String(feed.edition || "");
+    const badge = [/^\d/.test(edition) ? `v${edition}` : edition, feed.as_of,
+      finite(feed.row_count) ? tr(`${feed.row_count} rows`, `${feed.row_count} 条`) : ""].filter(Boolean).join(" · ");
+    const changed = data?.edition_changed || feed.edition_changed;
+    const prev = data?.prev_edition || feed.prev_edition;
+    return `<span class="cal-tag tabular">${esc(badge)}</span>${changed ? `<span class="cal-tag is-warn" title="${esc(prev ? `${prev} → ${edition}` : "")}">${esc(tr("Edition updated", "榜单已换版"))}</span>` : ""}`;
+  }
+
+  function renderCalBoard() {
+    const cal = state.cal;
+    if (!cal || !$("fCalibBoard")) return;
+    const board = cal.board, data = board.data;
+    text("fCalibBoardTitle", tr("Live leaderboard position", "实时榜单相对位置"));
+    $("fCalibBoardSeg")?.querySelectorAll("button[data-cal-source]").forEach(button => setAttr(button, "aria-pressed", button.dataset.calSource === cal.source));
+    calSetHtml($("fCalibFeedInfo"), calFeedInfoHtml());
+    const fetch = $("fCalibFetchBtn");
+    if (fetch) fetch.disabled = Boolean(cal.fetching) || state.savingAgent;
+    text("fCalibFetchBtn", cal.fetching === cal.source ? tr("Fetching…", "获取中…") : tr("Auto-fetch", "自动获取"));
+    calShowMsg("fCalibBoardError", calMsg(cal.fetchError) || board.error);
+    const note = message => `<p class="cal-disclaimer">${esc(message)}</p>`;
+    const rows = data?.available ? calList(data.candidates) : [];
+    const chosen = data?.available ? calChosenRow() : null;
+    const saved = calObj(cal.status?.external_refs?.[cal.source]);
+    let list = saved ? note(`${tr("Saved reference", "已存参考")}: ${[saved.model_label, calScore(saved), saved.effort, calDate(saved.ts)].filter(Boolean).join(" · ")}`) : "";
+    if (saved && data?.available && !board.loading && !board.pick && !rows.some(row => row.row_key === saved.row_key && calCertain(row))) {
+      list += note(tr("Saved reference no longer matches current model — confirm a match below.", "已保存的参考与当前模型不再精确匹配，请在下方重新确认。"));
+    }
+    if (!calModel()) list += note(tr("Enter the Wire model ID above to match leaderboard rows.", "在上方填写线路模型 ID 后即可匹配榜单条目。"));
+    else if (board.loading && !data) list += note(tr("Matching leaderboard rows…", "正在匹配榜单条目…"));
+    else if (board.error) list += `<div class="cal-actions"><button type="button" class="btn sm" data-cal-board-retry>${esc(tr("Retry", "重试"))}</button></div>`;
+    else if (rows.length) list += `<ul class="cal-cands" aria-label="${esc(tr("Matching leaderboard rows", "匹配的榜单条目"))}">${rows.map(row => calCandidateHtml(row, chosen)).join("")}</ul>`;
+    else if (data?.available) list += note(tr(`No leaderboard row matches “${calModel()}”.`, `榜单中没有匹配「${calModel()}」的条目。`));
+    calSetHtml($("fCalibCandidates"), list);
+    calSetHtml($("fCalibPosition"), chosen ? calReadoutHtml(chosen) : rows.length && !board.loading ? note(tr("Pick the row that matches your model.", "请选择与当前模型一致的条目。")) : "");
+  }
+
+  async function calSaveRef() {
+    const cal = state.cal;
+    const row = cal?.board.data && calChosenRow();
+    const snapshot = cal?.board.data?.snapshot;
+    if (!cal?.agentId || !row || !snapshot?.snapshot_id || cal.savingRef || state.savingAgent) return;
+    const token = cal.token;
+    cal.savingRef = true;
+    renderCalBoard();
+    try {
+      const result = await api("/api/benchmarks/ref", { method: "POST", body: JSON.stringify({
+        agent_id: cal.agentId, source: cal.source, snapshot_id: snapshot.snapshot_id, row_key: row.row_key, model_label: row.model_label,
+        effort: row.effort || "unknown", harness: row.harness || "unknown", score: row.score, ci95: row.ci95 ?? null,
+        // Clicking Save is the confirmation a fuzzy suggestion needs.
+        match: row.match_kind === "fuzzy_suggest" ? "confirmed" : row.match_kind }) });
+      showToast(tr("Leaderboard reference saved", "榜单参考已保存"));
+      if (!calCurrent(token)) return;
+      const source = result.record?.source;
+      cal.status = calMergeStatus(calMergeStatus(cal.status, result.status), source ? { external_refs: { [source]: result.record } } : null);
+    } catch (error) {
+      showToast(tr(`Reference not saved: ${error.message}`, `参考保存失败：${error.message}`), "bad");
+      if (!calCurrent(token)) return;
+    }
+    cal.savingRef = false;
+    renderCalBoard();
+  }
+
+  // ---- Micro-bench results ----
   function calRoles(micro) {
     return blBuiltinOnly(blCleanRoles(micro?.recommended_role_tiers));
   }
@@ -17107,33 +17428,58 @@
     return ({ light: tr("Light", "轻量"), worker: tr("Worker", "开发"), senior: tr("Senior", "资深"), reviewer: tr("Reviewer", "审查顾问") })[hit?.key] || tr("Custom", "自定义");
   }
 
-  function calMicroHtml(micro) {
-    const cal = state.cal;
-    const roles = calRoles(micro);
-    const anyRole = Object.keys(roles).length > 0;
-    const scores = calObj(micro.scores_by_tier) || {};
-    const latency = calObj(micro.latency_s) || {};
-    const chips = CAL_TIERS.map(([tier]) => {
+  function calBadgesHtml(record) {
+    const scores = calObj(record.scores_by_tier) || {};
+    const latency = calObj(record.latency_s) || {};
+    const timedOut = Array.isArray(record.timed_out_tiers) ? record.timed_out_tiers : [];
+    return `<div class="cal-badges">${CAL_TIERS.map(([tier]) => {
       const score = scores[tier];
-      const thresholds = cal.probes.filter(p => p?.tier === tier && finite(p.pass_threshold)).map(p => p.pass_threshold);
-      const floor = thresholds.length ? Math.max(...thresholds) : 1;
-      const tone = !finite(score) ? "" : score >= floor ? " is-ok" : score > 0 ? " is-warn" : " is-bad";
-      const title = finite(latency[tier]) ? ` title="${esc(`${latency[tier].toFixed(1)}s`)}"` : "";
-      return `<span class="cal-chip${tone}"${title}><b class="mono">${tier}</b><span class="tabular">${finite(score) ? score.toFixed(2) : "-"}</span></span>`;
-    }).join("");
-    const meta = [finite(micro.passed) && finite(micro.total) ? tr(`${micro.passed}/${micro.total} passed`, `通过 ${micro.passed}/${micro.total}`) : "",
-      micro.pack_version, micro.model, micro.thinking, calDate(micro.ts)].filter(Boolean).join(" · ");
+      const thresholds = state.cal.probes.filter(p => p?.tier === tier && finite(p.pass_threshold)).map(p => p.pass_threshold);
+      const [tone, icon, word] = timedOut.includes(tier) ? ["timeout", "⏱\uFE0E", tr("timed out", "超时")]
+        : !finite(score) ? ["none", "—", tr("untested", "未测")]
+          : score >= (thresholds.length ? Math.max(...thresholds) : 1) ? ["pass", "✓", tr("passed", "通过")]
+            : ["fail", "✕", tr("wrong answer", "答错")];
+      const title = [`${tier} ${word}`, finite(score) ? score.toFixed(2) : "", finite(latency[tier]) ? `${latency[tier].toFixed(1)}s` : ""].filter(Boolean).join(" · ");
+      return `<span class="cal-badge is-${tone}" role="img" aria-label="${esc(title)}" title="${esc(title)}"><b class="mono">${tier}</b><span aria-hidden="true">${icon}</span></span>`;
+    }).join("")}</div>`;
+  }
+
+  function calStatsHtml(record) {
+    const seconds = Object.values(calObj(record.latency_s) || {}).filter(finite);
+    const cost = record.cost_api_eq;
+    return [finite(record.passed) && finite(record.total) ? tr(`${record.passed}/${record.total} passed`, `通过 ${record.passed}/${record.total}`) : "",
+      seconds.length ? `${seconds.reduce((a, b) => a + b, 0).toFixed(1)}s` : "",
+      finite(cost) ? (cost > 0 && cost < 0.01 ? "<$0.01" : `$${cost.toFixed(2)}`) : tr("cost unknown", "成本未知")]
+      .filter(Boolean).map(part => `<span class="tabular">${esc(part)}</span>`).join("");
+  }
+
+  const calLegendHtml = () => `<p class="cal-legend">${[`✓ ${tr("pass", "通过")}`, `✕ ${tr("wrong answer", "答错")}`, `⏱\uFE0E ${tr("timeout", "超时")}`, `— ${tr("untested", "未测")}`].map(part => `<span>${esc(part)}</span>`).join("")}</p>`;
+  const calApplyButton = (arm, key, label) => `<div class="cal-actions"><button type="button" class="btn sm" data-cal-apply="${esc(calArmKey(arm))}" data-cal-key="${esc(key)}">${esc(label)}</button></div>`;
+
+  function calArmHtml(arm) {
+    const def = calDefaultThinking();
+    const isDefault = def ? arm.thinking === def : arm.thinking === "default";
+    const thinking = String(arm.thinking || "default");
+    const canApply = canManageHost() && Object.keys(calRoles(arm)).length > 0;
+    const meta = [arm.model_resolved || arm.model, arm.pack_version, arm.timeout_s ? tr(`${arm.timeout_s}s timeout`, `超时 ${arm.timeout_s}s`) : "", calDate(arm.ts)].filter(Boolean).join(" · ");
+    const warn = canApply && !isDefault
+      ? `<p class="cal-warn-text">${esc(tr(`Measured at ${thinking}, not the default${def ? ` (${def})` : ""}.`, `该结果来自 ${thinking}，并非默认档${def ? `（${def}）` : ""}。`))}</p>` : "";
+    return `<article class="cal-arm"><div class="cal-arm-head"><span class="cal-think mono">${esc(thinking)}${isDefault ? ` · ${esc(tr("default", "默认"))}` : ""}</span>${calStatsHtml(arm)}<span class="cal-tag">${esc(tr("single run", "单次运行"))}</span></div>
+      ${calBadgesHtml(arm)}<div class="cal-meta">${esc(meta)}</div>${warn}${canApply ? calApplyButton(arm, `apply:${calArmKey(arm)}`, tr("Apply to Baseline", "应用到基线")) : ""}</article>`;
+  }
+
+  function calDefaultHtml(arm) {
+    const roles = calRoles(arm);
+    const anyRole = Object.keys(roles).length > 0;
     const pill = anyRole
-      ? `<span class="pill info cal-max">${esc(micro.max_tier || "-")}</span>`
+      ? `<span class="pill info cal-max">${esc(arm.max_tier || "-")}</span>`
       : `<span class="pill bad cal-max">${esc(tr("Below L0 (0 passed)", "未通过 L0（0 项）"))}</span>`;
     const rows = BL_ROLES.map(role => `<li><span>${esc(blRoleLabel(role))}</span><b class="mono">${roles[role] ? `T${roles[role]}` : "-"}</b></li>`).join("");
     const apply = !anyRole ? "" : canManageHost()
-      ? `<div class="cal-actions"><button type="button" class="btn sm" data-cal-apply>${esc(tr("Apply suggested tier to Baseline", "应用建议 Tier 到基线"))}</button></div>`
+      ? calApplyButton(arm, "apply-default", tr("Apply suggested tier to Baseline", "应用建议 Tier 到基线"))
       : `<p class="form-hint cal-note">${esc(tr("Apply to Baseline is local-host only.", "基线应用仅限本机操作。"))}</p>`;
-    return `<div class="cal-head"><span class="cal-title">${esc(tr("Measured max tier", "实测最高档位"))}</span>${pill}</div>
-      <div class="cal-meta">${esc(meta)}</div>
-      <div class="cal-chips">${chips}</div>
-      <div class="cal-head"><span class="cal-title">${esc(tr("Judged tier position", "评定档位"))}</span><span class="cal-suggest">${esc(tr("Suggested baseline", "建议基线"))}: <b>${esc(calSuggestLabel(roles))}</b></span></div>
+    return `<div class="cal-head"><span class="cal-title">${esc(tr("Measured max tier", "实测最高档位"))} · <span class="mono">${esc(arm.thinking || "default")}</span></span>${pill}</div>
+      <div class="cal-head"><span class="cal-suggest">${esc(tr("Suggested baseline", "建议基线"))}: <b>${esc(calSuggestLabel(roles))}</b></span></div>
       <ul class="cal-roles">${rows}</ul>${apply}`;
   }
 
@@ -17147,23 +17493,85 @@
     return `<div class="cal-hint-line"><b>${esc(tr("Latest external hint", "最近外部参考"))}:</b> ${esc(parts)}</div>`;
   }
 
-  function calSummaryHtml() {
+  function calMineHtml() {
     const cal = state.cal;
     if (!cal.agentId) {
-      return `<p class="cal-empty">${esc(tr("Micro-bench and judged tier unlock right after saving the agent. External benchmark hints below are saved automatically with the new agent.", "保存代理后即可使用轻量测试与档位评定；下方填写的外部参考分会随新代理自动保存。"))}</p>`;
+      return `<p class="cal-empty">${esc(tr("Micro-bench and judged tier unlock right after saving the agent. A manual hint entered below is saved automatically with the new agent.", "保存代理后即可使用轻量测试与档位评定；下方手动填写的外部参考分会随新代理自动保存。"))}</p>`;
     }
     const parts = [];
     if (cal.loadError) {
       parts.push(`<div class="cal-msg is-warn"><span>${esc(tr("Calibration data is unavailable right now", "暂时无法读取校准数据"))}: ${esc(cal.loadError)}</span> <button type="button" class="btn sm" data-cal-retry>${esc(tr("Retry", "重试"))}</button></div>`);
     }
-    const micro = cal.status?.micro_bench;
-    if (micro) parts.push(calMicroHtml(micro));
-    else if (cal.loading) parts.push(`<p class="cal-empty">${esc(tr("Loading calibration…", "正在读取校准数据…"))}</p>`);
+    const arms = calArms();
+    if (arms.length) {
+      const main = calDefaultArm(arms);
+      const def = calDefaultThinking() || "default";
+      parts.push(main ? calDefaultHtml(main)
+        : `<p class="cal-warn-text">${esc(tr(`No run at the default level (${def}) on the current model yet. Run it, or apply from a specific card below.`, `当前模型的默认档（${def}）尚无结果。请运行默认档，或从下方某张卡片单独应用。`))}</p>`);
+      parts.push(arms.map(calArmHtml).join(""), calLegendHtml());
+    } else if (cal.loading) parts.push(`<p class="cal-empty">${esc(tr("Loading calibration…", "正在读取校准数据…"))}</p>`);
     else if (!cal.loadError) parts.push(`<p class="cal-empty">${esc(tr("No micro-bench recorded yet. Run it below to get a judged tier position.", "尚无轻量测试记录。在下方运行后即可得到评定档位。"))}</p>`);
     if (cal.status?.external_hint) parts.push(calHintLineHtml(cal.status.external_hint));
     return parts.join("");
   }
 
+  function calPeersHtml() {
+    const cal = state.cal;
+    const peers = cal.peers;
+    const levels = Array.from(new Set(["low", "medium", "high", "xhigh", ...calFormLevels(), peers.thinking]));
+    const parts = [`<div class="cal-peer-pick"><label for="fCalibPeerThink">${esc(tr("Thinking level", "思考档位"))}</label><select class="field mono" id="fCalibPeerThink" data-cal-key="peer-think">${levels.map(level => `<option value="${esc(level)}"${level === peers.thinking ? " selected" : ""}>${esc(level)}</option>`).join("")}</select></div>`];
+    if (peers.loading) parts.push(`<p class="cal-empty">${esc(tr("Loading comparison…", "正在读取对比数据…"))}</p>`);
+    else if (peers.error) parts.push(`<div class="cal-msg is-warn"><span>${esc(peers.error)}</span> <button type="button" class="btn sm" data-cal-peers-retry>${esc(tr("Retry", "重试"))}</button></div>`);
+    else {
+      const rows = peers.data?.available === false ? [] : calList(peers.data?.rows);
+      if (!rows.length) parts.push(`<p class="cal-empty">${esc(tr(`No agent has been measured at ${peers.thinking} yet.`, `还没有代理在 ${peers.thinking} 档做过实测。`))}</p>`);
+      else {
+        parts.push(rows.map(row => {
+          const self = row.agent_id === cal.agentId;
+          const max = row.passed === 0 ? tr("Below L0", "未过 L0") : row.max_tier || "-";
+          return `<article class="cal-arm"><div class="cal-arm-head"><span class="cal-agent mono">${esc(row.agent_id)}</span>${self ? `<span class="cal-tag is-ok">${esc(tr("this agent", "本代理"))}</span>` : ""}<span class="cal-tag">${esc(max)}</span></div>
+            <div class="cal-arm-head cal-meta">${calStatsHtml(row)}<span class="cal-tag">${esc(tr("single run", "单次运行"))}</span></div>${calBadgesHtml(row)}<div class="cal-meta">${esc([row.model, row.pack_version].filter(Boolean).join(" · "))}</div></article>`;
+        }).join(""), calLegendHtml());
+      }
+    }
+    return parts.join("");
+  }
+
+  async function calPeersLoad() {
+    const cal = state.cal;
+    if (!cal) return;
+    const peers = cal.peers;
+    peers.abort?.abort();
+    const controller = new AbortController();
+    peers.abort = controller;
+    const seq = ++peers.seq, token = cal.token;
+    Object.assign(peers, { loading: true, error: "", data: null });
+    renderCalResults();
+    try {
+      const data = await api(`/api/benchmarks/compare?thinking=${encodeURIComponent(peers.thinking)}`, { signal: controller.signal });
+      if (!calCurrent(token) || seq !== peers.seq) return;
+      peers.data = data;
+    } catch (error) {
+      if (!calCurrent(token) || seq !== peers.seq) return;
+      peers.error = error.message;
+    }
+    peers.loading = false;
+    renderCalResults();
+  }
+
+  function renderCalResults() {
+    const cal = state.cal;
+    if (!cal || !$("fCalibResults")) return;
+    const labels = { mine: tr("This agent's levels", "本代理各档"), peers: tr("Same level, other agents", "同档横向对比") };
+    setAttr($("fCalibViewSeg"), "aria-label", tr("Benchmark comparison", "测试对比"));
+    $("fCalibViewSeg")?.querySelectorAll("button[data-cal-view]").forEach(button => {
+      setText(button, labels[button.dataset.calView]);
+      setAttr(button, "aria-pressed", button.dataset.calView === cal.view);
+    });
+    calSetHtml($("fCalibSummary"), cal.view === "peers" ? calPeersHtml() : calMineHtml());
+  }
+
+  // ---- Run controls and manual hint ----
   function calShowMsg(id, message, tone = "bad") {
     const el = $(id);
     if (!el) return;
@@ -17209,9 +17617,15 @@
       banner.classList.toggle("is-running", running);
       if (running) {
         const tiers = (Array.isArray(job?.tiers) && job.tiers.length ? job.tiers : calSelectedTiers()).join(", ");
+        const sweep = Array.isArray(job?.thinkings) ? job.thinkings : [];
+        const level = job?.thinking_current || sweep[0] || job?.thinking || "";
+        const total = finite(job?.total_runs) ? job.total_runs : sweep.length;
+        const current = sweep.indexOf(level) >= 0 ? sweep.indexOf(level) + 1 : (job?.completed_runs || 0) + 1;
+        const step = total > 1 ? ` (${Math.min(current, total)}/${total})` : "";
+        const what = level ? `${level}${step}: ${tiers}` : tiers;
         const start = calMs(job?.started_at) || cal.startedLocal;
         const elapsed = start ? Math.max(0, Math.round((Date.now() - start) / 1000)) : 0;
-        setHtml(banner, `<span class="cal-spin" aria-hidden="true"></span><span>${esc(tr(`Running ${tiers}`, `正在运行 ${tiers}`))}</span><span class="tabular cal-elapsed" aria-hidden="true"></span>${cal.pollError ? `<span class="cal-stale">${esc(tr("Status check failed, retrying…", "状态查询失败，重试中…"))}</span>` : ""}`);
+        setHtml(banner, `<span class="cal-spin" aria-hidden="true"></span><span>${esc(tr(`Running ${what}`, `正在运行 ${what}`))}</span><span class="tabular cal-elapsed" aria-hidden="true"></span>${cal.pollError ? `<span class="cal-stale">${esc(tr("Status check failed, retrying…", "状态查询失败，重试中…"))}</span>` : ""}`);
         const clock = banner.querySelector(".cal-elapsed");
         if (clock) clock.textContent = `${elapsed}s`;
       } else {
@@ -17220,11 +17634,12 @@
     }
     let message = calMsg(cal.runError), tone = "bad";
     if (!message && !running && job) {
-      const last = calObj(job.last_result);
-      if (last && last.ev !== "micro_bench") {
-        const why = [last.reason, last.detail || last.message].filter(Boolean).join(": ") || job.error || last.status || tr("unknown reason", "原因未知");
+      const results = calArmResults(job);
+      const failed = (results.length ? results : [calObj(job.last_result)]).filter(item => item && item.ev !== "micro_bench");
+      if (failed.length) {
+        const why = failed.map(item => [item.thinking, item.reason, item.detail || item.message || item.error].filter(Boolean).join(": ") || job.error || item.status || tr("unknown reason", "原因未知")).join("; ");
         message = `${tr("No measurement recorded", "本次未产生测量结果")} — ${why}`;
-        tone = last.status === "non_measurement" ? "warn" : "bad";
+        tone = failed.every(item => item.status === "non_measurement") ? "warn" : "bad";
       } else if (job.error) {
         message = `${tr("Run failed", "运行失败")} — ${job.error}`;
       }
@@ -17232,13 +17647,45 @@
     calShowMsg("fCalibRunError", message, tone);
   }
 
+  function calRenderLevels() {
+    const cal = state.cal;
+    const running = Boolean(cal.job?.running) || cal.posting;
+    const levels = calFormLevels(), chosen = calRunLevels(), def = calDefaultThinking();
+    const full = chosen.length >= CAL_MAX_LEVELS;
+    text("fCalibLevelsTitle", tr("Thinking levels (up to 3)", "思考档位（最多 3 个）"));
+    calSetHtml($("fCalibLevels"), levels.map(level => {
+      const on = chosen.includes(level);
+      return `<label class="cal-tier cal-level"><input type="checkbox" data-cal-level="${esc(level)}" data-cal-key="level:${esc(level)}"${on ? " checked" : ""}${running || (full && !on) ? " disabled" : ""}><span><b class="mono">${esc(level)}</b>${level === def ? ` <small>${esc(tr("default", "默认"))}</small>` : ""}</span></label>`;
+    }).join(""));
+    const note = $("fCalibLevelsNote");
+    if (note) note.hidden = !(full && levels.length > CAL_MAX_LEVELS);
+    text("fCalibLevelsNote", tr("3 levels selected. Uncheck one to pick another.", "已选满 3 档，取消一个后可改选。"));
+    text("fCalibTimeoutLabel", tr("Probe timeout", "单项超时"));
+    const timeout = $("fCalibTimeout");
+    if (timeout) {
+      setText(timeout.options[0], chosen.length > 1 ? tr("180s per probe (uniform for sweeps)", "每项 180s（多档统一）") : tr("180s per probe", "每项 180s"));
+      setText(timeout.options[1], tr("Default probe timeouts", "各项默认超时"));
+      timeout.options[1].disabled = chosen.length > 1;
+      timeout.value = calRunTimeout();
+      timeout.disabled = running;
+    }
+    const tiers = calSelectedTiers().length, count = Math.max(1, chosen.length), runs = count * tiers;
+    const what = chosen.length ? tr(`${count} level${count > 1 ? "s" : ""}`, `${count} 档`) : tr("Default level", "默认档");
+    text("fCalibPreview", tr(`${what} × ${tiers} tier${tiers === 1 ? "" : "s"} = ${runs} CLI run${runs === 1 ? "" : "s"}`, `${what} × ${tiers} 层 = ${runs} 次 CLI 运行`));
+  }
+
   function calSyncControls() {
     const cal = state.cal;
     if (!cal) return;
     const running = Boolean(cal.job?.running) || cal.posting;
     $("fCalibTiers")?.querySelectorAll("input[data-cal-tier]").forEach(box => { box.disabled = running; });
+    calRenderLevels();
     const run = $("fCalibRunBtn");
-    if (run) run.disabled = !cal.agentId || !calSelectedTiers().length || running || cal.loading || state.savingAgent;
+    if (run) run.disabled = !cal.agentId || !calSelectedTiers().length || running || cal.loading || state.savingAgent || calModelDirty();
+    const help = $("fCalibRunHelp");
+    if (help) help.hidden = Boolean(cal.agentId) && !calModelDirty();
+    text("fCalibRunHelp", calModelDirty() ? tr("Save model changes before running micro-bench.", "请先保存模型改动再运行轻量测试。")
+      : tr("Save agent first to run L0-L4 micro-bench.", "先保存代理后即可运行 L0-L4 轻量测试。"));
     text("fCalibRunBtn", running ? tr("Running…", "运行中…") : tr("Run micro-bench", "运行轻量测试"));
     const save = $("fCalibSaveHintBtn");
     if (save) {
@@ -17251,8 +17698,8 @@
   function renderCalibSet() {
     const cal = state.cal;
     if (!cal || !$("fCalibSet")) return;
-    text("fCalibLegend", tr("Capability calibration (AA hint & micro-bench)", "能力边界校准（AA 参考与轻量测试）"));
-    text("fCalibHintSummary", tr("Living benchmark / AA reference hint", "活榜 / AA 参考分"));
+    text("fCalibLegend", tr("Capability calibration (leaderboard & micro-bench)", "能力边界校准（榜单与轻量测试）"));
+    text("fCalibHintSummary", tr("Manual external hint (fallback)", "手动填写外部参考（备用）"));
     text("fCalibSourceLabel", tr("Benchmark source", "参考榜单"));
     text("fCalibScoreLabel", tr("Coding score", "编码分"));
     text("fCalibTpsLabel", tr("Speed (tok/s)", "速度 (tok/s)"));
@@ -17271,9 +17718,8 @@
       if (el) el.textContent = tr(en, zh);
     });
     text("fCalibCost", tr("Opt-in only: runs isolated CLI probes (uses real quota).", "仅手动点击运行：通过隔离 CLI 探针执行（会消耗真实配额）。"));
-    text("fCalibRunHelp", tr("Save agent first to run L0-L4 micro-bench.", "先保存代理后即可运行 L0-L4 轻量测试。"));
-    if ($("fCalibRunHelp")) $("fCalibRunHelp").hidden = Boolean(cal.agentId);
-    setHtml($("fCalibSummary"), calSummaryHtml());
+    renderCalBoard();
+    renderCalResults();
     calRenderRun();
     calSyncControls();
   }
@@ -17336,7 +17782,10 @@
   async function calRun() {
     const cal = state.cal;
     const tiers = calSelectedTiers();
-    if (!cal?.agentId || !tiers.length || cal.posting || cal.job?.running || state.savingAgent) return;
+    if (!cal?.agentId || !tiers.length || cal.posting || cal.job?.running || state.savingAgent || calModelDirty()) return;
+    const levels = calRunLevels();
+    const sweep = levels.length > 1 ? { thinkings: levels } : levels.length ? { thinking: levels[0] } : {};
+    const timeout = calRunTimeout() ? { timeout: Number(calRunTimeout()) } : {};
     const token = cal.token;
     clearTimeout(cal.timer);
     ++cal.loadSeq; // Ignore reads that started before this run.
@@ -17349,11 +17798,11 @@
     cal.startedLocal = Date.now();
     renderCalibSet();
     try {
-      const result = await api("/api/benchmarks/run", { method: "POST", body: JSON.stringify({ agent_id: cal.agentId, tiers }) });
+      const result = await api("/api/benchmarks/run", { method: "POST", body: JSON.stringify({ agent_id: cal.agentId, tiers, ...sweep, ...timeout }) });
       if (!calCurrent(token)) return;
       ++cal.loadSeq;
       cal.posting = false;
-      cal.job = { tiers, ...calObj(result.job), running: true };
+      cal.job = { tiers, ...sweep, ...calObj(result.job), running: true };
       renderCalibSet();
       calSchedulePoll();
     } catch (error) {
@@ -17365,9 +17814,10 @@
     }
   }
 
-  function calApplyBaseline() {
+  function calApplyBaseline(key) {
     const bl = state.bl;
-    const roles = calRoles(state.cal?.status?.micro_bench);
+    const arm = state.cal ? calArms().find(item => calArmKey(item) === key) : null;
+    const roles = calRoles(arm);
     if (!bl || !canManageHost() || state.savingAgent || !Object.keys(roles).length) return;
     blEnsureCustom(bl);
     // Custom (non built-in) role keys ride along; built-in roles become exactly the judged ones.
@@ -17380,20 +17830,50 @@
     blDisarmDiscard();
     const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     $("fBaselineSet")?.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
-    showToast(tr("Applied to baseline. Save agent to keep it.", "已应用到基线，点击「保存代理」后生效。"));
+    const def = calDefaultThinking();
+    if (def && arm.thinking !== def) showToast(tr(`Applied ${arm.thinking} results, not the default ${def}. Save agent to keep it.`, `已应用 ${arm.thinking} 档结果（默认档为 ${def}），点击「保存代理」后生效。`), "warn");
+    else showToast(tr("Applied to baseline. Save agent to keep it.", "已应用到基线，点击「保存代理」后生效。"));
   }
 
   function onCalibClick(event) {
-    if (event.target.closest("[data-cal-apply]")) calApplyBaseline();
-    else if (event.target.closest("[data-cal-retry]")) void calLoad();
-    else if (event.target.closest("#fCalibSaveHintBtn")) void calSaveHint();
-    else if (event.target.closest("#fCalibRunBtn")) void calRun();
+    const cal = state.cal;
+    if (!cal) return;
+    const hit = selector => event.target.closest(selector);
+    if (hit("[data-cal-apply]")) calApplyBaseline(hit("[data-cal-apply]").dataset.calApply);
+    else if (hit("[data-cal-source]")) calSelectSource(hit("[data-cal-source]").dataset.calSource);
+    else if (hit("[data-cal-view]")) {
+      cal.view = hit("[data-cal-view]").dataset.calView;
+      renderCalResults();
+      if (cal.view === "peers") void calPeersLoad();
+    } else if (hit("[data-cal-row]")) {
+      cal.board.pick = hit("[data-cal-row]").dataset.calRow;
+      void calBoardLoad();
+    } else if (hit("[data-cal-board-retry]")) void calBoardLoad();
+    else if (hit("[data-cal-peers-retry]")) void calPeersLoad();
+    else if (hit("[data-cal-retry]")) void calLoad();
+    else if (hit("#fCalibFetchBtn")) void calFetchFeed();
+    else if (hit("#fCalibSaveRefBtn")) void calSaveRef();
+    else if (hit("#fCalibSaveHintBtn")) void calSaveHint();
+    else if (hit("#fCalibRunBtn")) void calRun();
   }
 
   function onCalibChange(event) {
-    if (!state.cal) return;
-    if (event.target.id === "fCalibSource") calRenderSource();
-    if (event.target.matches("input[data-cal-tier]")) calSyncControls();
+    const cal = state.cal;
+    if (!cal) return;
+    const target = event.target;
+    if (target.id === "fCalibSource") calRenderSource();
+    else if (target.matches("input[data-cal-tier]")) calSyncControls();
+    else if (target.matches("input[data-cal-level]")) {
+      const chosen = new Set(calRunLevels());
+      if (target.checked && chosen.size < CAL_MAX_LEVELS) chosen.add(target.dataset.calLevel);
+      else chosen.delete(target.dataset.calLevel);
+      cal.levels = chosen;
+      calSyncControls();
+    } else if (target.id === "fCalibTimeout") cal.timeout = target.value;
+    else if (target.id === "fCalibPeerThink") {
+      cal.peers.thinking = target.value;
+      void calPeersLoad();
+    }
   }
 
   function onCalibInput() {
@@ -18552,6 +19032,9 @@
     on("fPool", "change", () => { updatePoolHint(); updateIdSuggest({ autoFill: true }); });
     on("fModel", "input", () => updateIdSuggest({ autoFill: true }));
     on("fModel", "change", () => updateIdSuggest({ autoFill: true }));
+    ["input", "change"].forEach(type => on("fModel", type, calModelChanged));
+    on("fDefThink", "change", () => renderCalibSet());
+    on("fLevels", "input", () => renderCalibSet());
     const formChanged = () => {
       if (state.discardArmed) $("agentFormErrors")?.classList.remove("visible");
       state.discardArmed = false;

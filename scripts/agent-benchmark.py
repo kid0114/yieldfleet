@@ -57,6 +57,7 @@ EXPECTED_PACK_VERSION = "2026.12-v1"
 
 AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 PACK_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SNAPSHOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}(?:@[A-Za-z0-9._-]{1,32}#[0-9a-fA-F]{6,64}|[A-Za-z0-9._-]{0,63})$")
 THINKING_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
 
 LIVING_KEYS = (
@@ -67,11 +68,21 @@ LIVING_KEYS = (
     "coderouterbench",
 )
 
-MICRO_KEYS = frozenset({
+MICRO_REQUIRED_KEYS = frozenset({
     "ev", "agent_id", "model", "thinking", "pack_version", "ts", "max_tier",
     "recommended_role_tiers", "scores_by_tier", "latency_s", "passed", "total",
     "prior_weight", "status",
 })
+MICRO_OPTIONAL_KEYS = frozenset({
+    "model_resolved", "adapter", "timeout_s", "timed_out_tiers", "run_ids", "cost_api_eq",
+})
+# Accepted key union: required keys plus any subset of the optional thinking-arm keys.
+MICRO_KEYS = MICRO_REQUIRED_KEYS | MICRO_OPTIONAL_KEYS
+REF_KEYS = frozenset({
+    "ev", "agent_id", "source", "snapshot_id", "row_key", "model_label", "effort",
+    "harness", "score", "ci95", "match", "ts",
+})
+MATCH_KINDS = ("exact", "alias", "confirmed")
 HINT_KEYS = frozenset({
     "ev", "agent_id", "source", "ts", "coding_score", "tps", "ttft_s", "note", "prior_weight",
 })
@@ -101,6 +112,25 @@ def _nonneg_float_arg(raw: str) -> float:
     if not math.isfinite(value) or value < 0.0:
         raise argparse.ArgumentTypeError("expected a finite non-negative number, got {!r}".format(raw))
     return float(value)
+
+
+def _ref_score_arg(raw: str) -> float:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("expected a finite score in [0, 100], got {!r}".format(raw))
+    if not math.isfinite(value) or not 0.0 <= value <= 100.0:
+        raise argparse.ArgumentTypeError("expected a finite score in [0, 100], got {!r}".format(raw))
+    return float(value)
+
+
+def _load_feeds_module() -> Any:
+    """Lazy import of the optional fleet_bench_feeds module (None when absent)."""
+    try:
+        import fleet_bench_feeds  # type: ignore
+        return fleet_bench_feeds
+    except ImportError:
+        return None
 
 
 def validate_agent_id(agent: Any) -> str:
@@ -440,7 +470,7 @@ def _read_events(path: Optional[str] = None) -> List[Dict[str, Any]]:
             obj = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(obj, dict) and obj.get("ev") in ("micro_bench", "external_hint"):
+        if isinstance(obj, dict) and obj.get("ev") in ("micro_bench", "external_hint", "external_ref"):
             events.append(obj)
     return events
 
@@ -450,7 +480,10 @@ def _read_events(path: Optional[str] = None) -> List[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 def validate_micro_record(rec: Any) -> bool:
-    if not isinstance(rec, dict) or set(rec.keys()) != MICRO_KEYS:
+    if not isinstance(rec, dict):
+        return False
+    keys = set(rec.keys())
+    if not MICRO_REQUIRED_KEYS.issubset(keys) or not keys.issubset(MICRO_KEYS):
         return False
     if rec["ev"] != "micro_bench":
         return False
@@ -485,7 +518,60 @@ def validate_micro_record(rec: Any) -> bool:
         return False
     if type(rec["prior_weight"]) is not float or rec["prior_weight"] != PRIOR_WEIGHT:
         return False
-    return rec["status"] == STATUS_LABEL
+    if rec["status"] != STATUS_LABEL:
+        return False
+    # Optional thinking-arm keys: strictly typed when present (None means "not recorded").
+    for key in ("model_resolved", "adapter"):
+        if key in rec:
+            value = rec[key]
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                return False
+    if "timeout_s" in rec:
+        value = rec["timeout_s"]
+        if value is not None and (not _is_number(value) or float(value) <= 0.0):
+            return False
+    if "timed_out_tiers" in rec:
+        value = rec["timed_out_tiers"]
+        if not isinstance(value, list) or any(type(item) is not str or item not in TIERS for item in value):
+            return False
+    if "run_ids" in rec:
+        value = rec["run_ids"]
+        if not isinstance(value, dict):
+            return False
+        for tier, rid in value.items():
+            if not isinstance(tier, str) or tier not in TIERS:
+                return False
+            if not isinstance(rid, str) or not rid:
+                return False
+    if "cost_api_eq" in rec:
+        value = rec["cost_api_eq"]
+        if value is not None and not _is_nonneg_float(value):
+            return False
+    return True
+
+
+def validate_ref_record(rec: Any) -> bool:
+    if not isinstance(rec, dict) or set(rec.keys()) != REF_KEYS:
+        return False
+    if rec["ev"] != "external_ref":
+        return False
+    if not isinstance(rec["agent_id"], str) or not AGENT_ID_RE.fullmatch(rec["agent_id"]):
+        return False
+    if not isinstance(rec["source"], str) or not rec["source"].strip():
+        return False
+    if not isinstance(rec["snapshot_id"], str) or not SNAPSHOT_ID_RE.fullmatch(rec["snapshot_id"]):
+        return False
+    for key in ("row_key", "model_label", "effort", "harness"):
+        if not isinstance(rec[key], str) or not rec[key].strip():
+            return False
+    if not _is_number(rec["score"]) or not 0.0 <= float(rec["score"]) <= 100.0:
+        return False
+    ci95 = rec["ci95"]
+    if ci95 is not None and (not _is_number(ci95) or float(ci95) < 0.0):
+        return False
+    if rec["match"] not in MATCH_KINDS:
+        return False
+    return type(rec["ts"]) is float and math.isfinite(rec["ts"])
 
 
 def validate_hint_record(rec: Any) -> bool:
@@ -570,8 +656,21 @@ def build_micro_record(
     passed: int,
     total: int,
     ts: Optional[float] = None,
+    model_resolved: Optional[str] = None,
+    adapter: Optional[str] = None,
+    timeout_s: Optional[float] = None,
+    timed_out_tiers: Any = None,
+    run_ids: Optional[Mapping[str, str]] = None,
+    cost_api_eq: Optional[float] = None,
 ) -> Dict[str, Any]:
     boundary = compute_max_tier(tier_passed)
+
+    def _opt_token(value: Optional[str]) -> Optional[str]:
+        if not isinstance(value, str):
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
     record = {
         "ev": "micro_bench",
         "agent_id": str(agent_id),
@@ -589,10 +688,68 @@ def build_micro_record(
         "total": int(total),
         "prior_weight": PRIOR_WEIGHT,
         "status": STATUS_LABEL,
+        # Optional thinking-arm metadata (strictly typed; None means "not recorded").
+        "model_resolved": _opt_token(model_resolved),
+        "adapter": _opt_token(adapter),
+        "timeout_s": float(timeout_s) if timeout_s is not None else None,
+        "timed_out_tiers": sorted({str(t) for t in (timed_out_tiers or []) if str(t) in TIERS}),
+        "run_ids": {str(k): str(v) for k, v in (run_ids or {}).items() if str(k) in TIERS and str(v)},
+        "cost_api_eq": float(round(cost_api_eq, 6)) if _is_nonneg_float(cost_api_eq) else None,
     }
     if not validate_micro_record(record):
         raise RuntimeError("internal error: constructed micro_bench record failed schema validation")
     return record
+
+
+def _ledger_cost_for_run_ids(run_ids: Mapping[str, str]) -> Optional[float]:
+    """Best-effort total cost_api_eq from budget ledger rows matching the run_ids.
+
+    Returns None when no matching ledger row carries a finite cost, and never raises:
+    a missing or broken agent-budget module must never fail a benchmark run.
+    """
+    if not run_ids:
+        return None
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "yf_agent_budget_bench_join", os.path.join(SCRIPT_DIR, "agent-budget.py"))
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        wanted = {str(rid) for rid in run_ids.values()}
+        read_events = getattr(module, "_read_events", None)
+        ledger_path_fn = getattr(module, "_ledger_path", None)
+        if callable(read_events) and callable(ledger_path_fn):
+            # Read the raw recorded cost_api_eq from ledger events; the newest finite
+            # recorded value per run_id wins (load_runs re-derives cost from usage and
+            # would erase directly recorded costs).
+            cost_by_rid: Dict[str, float] = {}
+            for rec in read_events(ledger_path_fn()):
+                if not isinstance(rec, dict):
+                    continue
+                rid = rec.get("run_id")
+                cost = rec.get("cost_api_eq")
+                if isinstance(rid, str) and rid in wanted and _is_number(cost):
+                    cost_by_rid[rid] = float(cost)
+            if not cost_by_rid:
+                return None
+            return round(sum(cost_by_rid.values()), 6)
+        load_runs = getattr(module, "load_runs", None)
+        if not callable(load_runs):
+            return None
+        total = 0.0
+        found = False
+        for row in load_runs(limit=1000):
+            if not isinstance(row, dict) or str(row.get("run_id") or "") not in wanted:
+                continue
+            cost = row.get("cost_api_eq")
+            if _is_number(cost):
+                total += float(cost)
+                found = True
+        return round(total, 6) if found else None
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -1046,6 +1203,8 @@ def _resolve_agent_metadata(
            "--json", "--stateless", "--read-only" if mode == "read-only" else "--write"]
     if thinking:
         cmd.extend(["--thinking", thinking])
+    preflight_env = {k: v for k, v in os.environ.items() if k != "AA_API_KEY"}
+    preflight_env["PYTHONUTF8"] = "1"
     try:
         proc = subprocess.run(
             cmd,
@@ -1054,7 +1213,7 @@ def _resolve_agent_metadata(
             encoding="utf-8",
             errors="replace",
             timeout=20,
-            env=dict(os.environ, PYTHONUTF8="1"),
+            env=preflight_env,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise BenchmarkError("agent registry preflight failed for {}: {}".format(agent, exc)) from exc
@@ -1095,10 +1254,19 @@ def _normalized_resolved_identity(meta: Mapping[str, Any], requested_thinking: O
     if raw_thinking is not None and not isinstance(raw_thinking, str):
         raise BenchmarkError("registry returned non-string thinking metadata")
     resolved_thinking = (raw_thinking or "").strip().lower()
-    if not resolved_thinking or requested_thinking == "none":
-        resolved_thinking = "none"
+    if not resolved_thinking:
+        # Blank registry thinking is NOT the disabled-reasoning 'none' arm. An explicit
+        # requested 'none' stays 'none'; an explicit requested level adopts that level;
+        # an unresolved default run is recorded as its own distinct 'default' arm so
+        # thinking-level sweeps (low/high/xhigh) never alias each other or 'none'.
+        if requested_thinking == "none":
+            resolved_thinking = "none"
+        elif requested_thinking:
+            resolved_thinking = str(requested_thinking).strip().lower()
+        else:
+            resolved_thinking = "default"
     try:
-        resolved_thinking = _clean_thinking(resolved_thinking) or "none"
+        resolved_thinking = _clean_thinking(resolved_thinking) or "default"
     except ValueError as exc:
         raise BenchmarkError("registry returned invalid thinking metadata") from exc
     return canonical, model, resolved_thinking
@@ -1222,6 +1390,7 @@ def run_benchmark(
     canonical_agent = agent_clean
     canonical_model = ""
     canonical_thinking = ""
+    meta_route: Optional[str] = None
 
     def cancelled_result():
         return _non_measurement(canonical_agent, pack_data['pack_version'], 'cancelled',
@@ -1234,7 +1403,7 @@ def run_benchmark(
         if cancel_event is not None and cancel_event.is_set():
             return cancelled_result()
         try:
-            _meta, identity = _preflight_probe(probe, agent_clean, think_clean)
+            meta, identity = _preflight_probe(probe, agent_clean, think_clean)
         except (BenchmarkError, OSError, ValueError) as exc:
             return _non_measurement(
                 canonical_agent, pack_data["pack_version"], "preflight_failed",
@@ -1242,6 +1411,8 @@ def run_benchmark(
             )
         if not canonical_model:
             canonical_agent, canonical_model, canonical_thinking = identity
+            if isinstance(meta.get("route"), str) and meta["route"].strip():
+                meta_route = meta["route"].strip()
         elif identity != (canonical_agent, canonical_model, canonical_thinking):
             return _non_measurement(
                 canonical_agent, pack_data["pack_version"], "inconsistent_resolved_identity",
@@ -1252,6 +1423,8 @@ def run_benchmark(
 
     by_tier: Dict[str, List[Tuple[bool, float, float]]] = {}
     passed_total = 0
+    timed_out_tiers: set = set()
+    run_ids: Dict[str, str] = {}
 
     for probe in chosen_probes:
         if cancel_event is not None and cancel_event.is_set():
@@ -1270,6 +1443,8 @@ def run_benchmark(
                 AGY_DELEGATE_RESULT_FILE=result_file,
                 AGY_SYNTHETIC_RUN_KIND="micro_bench",
             )
+            # Never forward the host API key into the isolated synthetic probe run.
+            env.pop("AA_API_KEY", None)
             # Give agent-delegate's own hard -t timer a 20s grace period to clean up first.
             try:
                 # Preserve existing four-argument delegate integrations when cancellation is unused.
@@ -1319,6 +1494,12 @@ def run_benchmark(
                             "{}: delegate ran thinking {!r}, expected {!r}".format(probe["id"], got_think, canonical_thinking),
                         )
             inner_timeout = _inner_timeout(rdata)
+            if inner_timeout:
+                timed_out_tiers.add(probe["tier"])
+            if rdata is not None:
+                rid = rdata.get("run_id")
+                if isinstance(rid, str) and rid.strip():
+                    run_ids.setdefault(probe["tier"], rid.strip())
             if not inner_timeout and ((type(delegate_rc) is not int or delegate_rc != 0)
                                       or (inner_rc is not None and inner_rc != 0)):
                 reason = _delegate_failure_reason(delegate_rc, inner_rc, res.get("stderr", ""))
@@ -1376,6 +1557,12 @@ def run_benchmark(
         latency_s=latency_by_tier,
         passed=passed_total,
         total=len(chosen_probes),
+        model_resolved=canonical_model,
+        adapter=meta_route,
+        timeout_s=timeout_override,
+        timed_out_tiers=sorted(timed_out_tiers),
+        run_ids=run_ids,
+        cost_api_eq=_ledger_cost_for_run_ids(run_ids),
     )
     if cancel_event is not None and cancel_event.is_set():
         return cancelled_result()
@@ -1407,11 +1594,7 @@ def record_external_hint(
     pack: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     agent_clean = validate_agent_id(agent)
-    if not isinstance(source, str):
-        raise ValueError("source must be a string")
-    src = source.strip()
-    if not src or len(src) > 200 or any(ord(ch) < 32 for ch in src):
-        raise ValueError("source must be 1..200 printable characters on one line")
+    src = _clean_source_text(source)
     if not isinstance(note, str):
         raise ValueError("note must be a string")
 
@@ -1452,6 +1635,81 @@ def record_external_hint(
 # Status and listing
 # ---------------------------------------------------------------------------
 
+def _clean_source_text(source: Any) -> str:
+    if not isinstance(source, str):
+        raise ValueError("source must be a string")
+    src = source.strip()
+    if not src or len(src) > 200 or any(ord(ch) < 32 for ch in src):
+        raise ValueError("source must be 1..200 printable characters on one line")
+    return src
+
+
+def record_external_ref(
+    agent: str,
+    source: str,
+    snapshot_id: str,
+    row_key: str,
+    model_label: str,
+    effort: str,
+    harness: str,
+    score: float,
+    ci95: Optional[float] = None,
+    match: str = "confirmed",
+) -> Dict[str, Any]:
+    """Record a confirmed external benchmark reference row (ev='external_ref').
+
+    These records are advisory cross-checks only: routing must keep them at zero
+    routing effect (never loaded into routing priors).
+    """
+    agent_clean = validate_agent_id(agent)
+    src = _clean_source_text(source)
+    if not isinstance(snapshot_id, str) or not SNAPSHOT_ID_RE.fullmatch(snapshot_id):
+        raise ValueError("snapshot_id must be a non-empty safe token")
+    for name, value in (("row_key", row_key), ("model_label", model_label),
+                        ("effort", effort), ("harness", harness)):
+        if not isinstance(value, str) or not value.strip() or len(value) > 200:
+            raise ValueError("{} must be a non-empty string of at most 200 characters".format(name))
+    if not _is_number(score) or not 0.0 <= float(score) <= 100.0:
+        raise ValueError("score must be a finite number in [0, 100]")
+    if ci95 is not None and (not _is_number(ci95) or float(ci95) < 0.0):
+        raise ValueError("ci95 must be a finite non-negative number or None")
+    if match not in MATCH_KINDS:
+        raise ValueError("match must be one of: {}".format(", ".join(MATCH_KINDS)))
+    record = {
+        "ev": "external_ref",
+        "agent_id": agent_clean,
+        "source": src,
+        "snapshot_id": snapshot_id,
+        "row_key": row_key.strip(),
+        "model_label": model_label.strip(),
+        "effort": effort.strip(),
+        "harness": harness.strip(),
+        "score": float(score),
+        "ci95": float(ci95) if ci95 is not None else None,
+        "match": match,
+        "ts": float(time.time()),
+    }
+    if not validate_ref_record(record):
+        raise RuntimeError("internal error: constructed external_ref failed schema validation")
+    _append_record(record)
+    return record
+
+
+def _latest_record(previous: Optional[Dict[str, Any]], ev: Dict[str, Any]) -> Dict[str, Any]:
+    if previous is None or (ev["ts"], json.dumps(ev, sort_keys=True)) >= (
+            previous["ts"], json.dumps(previous, sort_keys=True)):
+        return ev
+    return previous
+
+
+def _sorted_arms(arm_map: Mapping[Tuple[str, str, str], Dict[str, Any]]) -> List[Dict[str, Any]]:
+    arms = list(arm_map.values())
+    # Stable sort: pack_version descending primary, thinking ascending secondary.
+    arms.sort(key=lambda r: r["thinking"])
+    arms.sort(key=lambda r: r["pack_version"], reverse=True)
+    return arms
+
+
 def collect_status(agent: Optional[str] = None, path: Optional[str] = None) -> Dict[str, Any]:
     events = _read_events(path)
     latest: Dict[str, Dict[str, Any]] = {}
@@ -1462,26 +1720,101 @@ def collect_status(agent: Optional[str] = None, path: Optional[str] = None) -> D
             valid = validate_micro_record(ev)
         elif kind == "external_hint":
             valid = validate_hint_record(ev)
+        elif kind == "external_ref":
+            valid = validate_ref_record(ev)
         else:
             valid = False
         if not valid or not isinstance(aid, str):
             continue
-        slot = latest.setdefault(aid, {"micro_bench": None, "external_hint": None})
-        previous = slot[kind]
-        if previous is None or (ev["ts"], json.dumps(ev, sort_keys=True)) >= (
-                previous["ts"], json.dumps(previous, sort_keys=True)):
-            slot[kind] = ev
+        slot = latest.setdefault(aid, {
+            "micro_bench": None, "external_hint": None,
+            "arms": {}, "external_refs": {},
+        })
+        if kind == "micro_bench":
+            slot["micro_bench"] = _latest_record(slot["micro_bench"], ev)
+            arm_key = (ev.get("model_resolved") or ev.get("model"), ev["thinking"], ev["pack_version"])
+            slot["arms"][arm_key] = _latest_record(slot["arms"].get(arm_key), ev)
+        elif kind == "external_hint":
+            slot["external_hint"] = _latest_record(slot["external_hint"], ev)
+        else:
+            slot["external_refs"][ev["source"]] = _latest_record(slot["external_refs"].get(ev["source"]), ev)
     if agent is not None:
-        slot = latest.get(agent, {"micro_bench": None, "external_hint": None})
+        slot = latest.get(agent) or {
+            "micro_bench": None, "external_hint": None, "arms": {}, "external_refs": {},
+        }
         micro = slot["micro_bench"]
         return {
             "agent_id": agent,
             "max_tier": micro.get("max_tier") if isinstance(micro, dict) else None,
             "micro_bench": micro,
             "external_hint": slot["external_hint"],
+            "arms": _sorted_arms(slot["arms"]),
+            "external_refs": dict(slot["external_refs"]),
         }
-    ordered = {aid: latest[aid] for aid in sorted(latest)}
+    ordered = {
+        aid: {
+            "micro_bench": latest[aid]["micro_bench"],
+            "external_hint": latest[aid]["external_hint"],
+            "arms": _sorted_arms(latest[aid]["arms"]),
+            "external_refs": dict(latest[aid]["external_refs"]),
+        }
+        for aid in sorted(latest)
+    }
     return {"agents": ordered, "total_agents": len(ordered), "path": path or benchmarks_path()}
+
+
+def compare_same_thinking(
+    thinking: str,
+    pack_version: Optional[str] = None,
+    path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read-only cross-agent comparison rows for the exact same thinking arm.
+
+    Only micro_bench records whose thinking arm exactly matches the requested level
+    (for the requested pack_version, when given) are returned, newest per
+    (agent, resolved model, pack_version). Rows are deep copies: callers cannot
+    mutate the persisted ledger records.
+    """
+    think = _clean_thinking(thinking)
+    if think is None:
+        raise ValueError("thinking level is required")
+    pv: Optional[str] = None
+    if pack_version is not None:
+        if not isinstance(pack_version, str) or not PACK_VERSION_RE.fullmatch(pack_version):
+            raise ValueError("pack_version must be a non-empty version token")
+        pv = pack_version
+    best: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    for ev in _read_events(path):
+        if ev.get("ev") != "micro_bench" or not validate_micro_record(ev):
+            continue
+        if ev.get("thinking") != think:
+            continue
+        if pv is not None and ev.get("pack_version") != pv:
+            continue
+        aid = ev.get("agent_id")
+        if not isinstance(aid, str):
+            continue
+        key = (aid, ev.get("model_resolved") or ev.get("model"), ev["pack_version"])
+        best[key] = _latest_record(best.get(key), ev)
+    rows = []
+    for key in sorted(best):
+        rec = copy.deepcopy(best[key])
+        rows.append({
+            "agent_id": rec["agent_id"],
+            "model": rec.get("model_resolved") or rec["model"],
+            "model_resolved": rec.get("model_resolved"),
+            "pack_version": rec["pack_version"],
+            "thinking": rec["thinking"],
+            "max_tier": rec["max_tier"],
+            "scores_by_tier": rec["scores_by_tier"],
+            "timed_out_tiers": list(rec.get("timed_out_tiers") or []),
+            "latency_s": rec.get("latency_s") or {},
+            "cost_api_eq": rec.get("cost_api_eq"),
+            "passed": rec["passed"],
+            "total": rec["total"],
+            "ts": rec["ts"],
+        })
+    return {"thinking": think, "pack_version": pv, "rows": rows}
 
 
 def list_pack_summary(pack: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -1603,6 +1936,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_hint.add_argument("--note", default="")
     p_hint.add_argument("--json", action="store_true")
 
+    p_refresh = sub.add_parser("refresh", help="Refresh external benchmark reference feeds (lazy fleet_bench_feeds)")
+    p_refresh.add_argument("--source", choices=("tbench", "epoch", "all"), default="all")
+    p_refresh.add_argument("--force", action="store_true")
+    p_refresh.add_argument("--json", action="store_true")
+
+    p_compare = sub.add_parser("compare", help="Compare the exact same thinking arm across agents")
+    p_compare.add_argument("--thinking", required=True, help="Exact thinking arm level to compare")
+    p_compare.add_argument("--pack-version", default=None, help="Restrict to one probe pack_version")
+    p_compare.add_argument("--json", action="store_true")
+
+    p_ref = sub.add_parser("record-ref", help="Record a confirmed external benchmark reference row")
+    p_ref.add_argument("agent")
+    p_ref.add_argument("--source", required=True)
+    p_ref.add_argument("--snapshot-id", required=True)
+    p_ref.add_argument("--row-key", required=True)
+    p_ref.add_argument("--model-label", required=True)
+    p_ref.add_argument("--effort", required=True)
+    p_ref.add_argument("--harness", required=True)
+    p_ref.add_argument("--score", type=_ref_score_arg, required=True)
+    p_ref.add_argument("--ci95", type=_nonneg_float_arg, default=None)
+    p_ref.add_argument("--match", choices=MATCH_KINDS, default="confirmed")
+    p_ref.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -1671,6 +2027,58 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 _emit_json(rec)
             else:
                 print(_format_hint_brief(rec).strip())
+                print("  saved to {}".format(benchmarks_path()))
+            return 0
+        if args.command == "refresh":
+            feeds = _load_feeds_module()
+            refresh_fn = getattr(feeds, "refresh", None) if feeds is not None else None
+            if not callable(refresh_fn):
+                raise BenchmarkError(
+                    "fleet_bench_feeds module is unavailable or lacks refresh(); "
+                    "cannot refresh external benchmark feeds"
+                )
+            result = refresh_fn(source=args.source, force=args.force)
+            if args.json:
+                _emit_json(result if isinstance(result, dict) else {"result": result})
+            else:
+                print("refresh: source={} force={} ok".format(args.source, args.force))
+                print("  result: {}".format(
+                    json.dumps(result, ensure_ascii=True, sort_keys=True)[:400]
+                    if isinstance(result, (dict, list)) else result))
+            return 0
+        if args.command == "compare":
+            data = compare_same_thinking(args.thinking, pack_version=args.pack_version)
+            if args.json:
+                _emit_json(data)
+            else:
+                header = "thinking={} pack={}".format(data["thinking"], data["pack_version"] or "any")
+                if not data["rows"]:
+                    print("no micro_bench records for {}".format(header))
+                for row in data["rows"]:
+                    scores = ",".join("{}={:.2f}".format(k, row["scores_by_tier"][k])
+                                        for k in TIERS if k in row["scores_by_tier"])
+                    print("{} model={} pack={} max_tier={} passed={}/{} scores=[{}]".format(
+                        row["agent_id"], row["model"], row["pack_version"],
+                        row["max_tier"], row["passed"], row["total"], scores))
+            return 0
+        if args.command == "record-ref":
+            rec = record_external_ref(
+                args.agent,
+                source=args.source,
+                snapshot_id=args.snapshot_id,
+                row_key=args.row_key,
+                model_label=args.model_label,
+                effort=args.effort,
+                harness=args.harness,
+                score=args.score,
+                ci95=args.ci95,
+                match=args.match,
+            )
+            if args.json:
+                _emit_json(rec)
+            else:
+                print("  external_ref: source={} snapshot={} model={} effort={} score={} match={}".format(
+                    rec["source"], rec["snapshot_id"], rec["model_label"], rec["effort"], rec["score"], rec["match"]))
                 print("  saved to {}".format(benchmarks_path()))
             return 0
         parser.error("unknown command")
@@ -2304,10 +2712,13 @@ def self_test() -> int:
 
                 def _all_micro_valid() -> bool:
                     return len(parsed) == 4 and all(
-                        r.get("ev") == "micro_bench" and set(r.keys()) == MICRO_KEYS and validate_micro_record(r)
+                        r.get("ev") == "micro_bench"
+                        and MICRO_REQUIRED_KEYS.issubset(set(r.keys()))
+                        and set(r.keys()).issubset(MICRO_KEYS)
+                        and validate_micro_record(r)
                         for r in parsed
                     )
-                check("mocked E2E benchmarks.jsonl has 4 valid lines matching locked schema exactly", _all_micro_valid)
+                check("mocked E2E benchmarks.jsonl has 4 valid lines matching the arm-aware schema", _all_micro_valid)
 
                 # CLI run --json via mocked delegate.
                 out_buf = io.StringIO()
@@ -2372,7 +2783,7 @@ def self_test() -> int:
                 )
                 return (written and modes == ["read-only", "write"] and args_ok
                         and result["agent_id"] == "sol" and result["model"] == "Canonical/Model"
-                        and result["thinking"] == "none" and result["passed"] == 2)
+                        and result["thinking"] == "default" and result["passed"] == 2)
             check("alias canonicalization, mode preflight, synthetic tag, and explicit role/tier", _canonical_alias_and_mode_preflight)
 
             def _delegate_identity_mismatch_non_measurement() -> bool:
@@ -2463,6 +2874,201 @@ def self_test() -> int:
                     return (result["status"] == "non_measurement" and result["reason"] == "preflight_failed"
                             and not delegate_mock.called and not os.path.exists(budget))
             check("missing CLI binary is preflight non_measurement with zero JSONL writes", _missing_binary_preflight)
+
+            # Thinking-arm schema and routing-contract self-tests.
+            def _blank_thinking_stays_default() -> bool:
+                meta = {"agent_id": "sol", "model": "m"}
+                return (_normalized_resolved_identity(meta, None)[2] == "default"
+                        and _normalized_resolved_identity(meta, "default")[2] == "default"
+                        and _normalized_resolved_identity(meta, "none")[2] == "none"
+                        and _normalized_resolved_identity(meta, "high")[2] == "high"
+                        and _normalized_resolved_identity(dict(meta, thinking="low"), None)[2] == "low"
+                        and _normalized_resolved_identity(dict(meta, thinking="none"), None)[2] == "none")
+            check("blank resolved thinking stays 'default', distinct from explicit 'none' and requested levels",
+                  _blank_thinking_stays_default)
+
+            def _arm_schema_backward_compat() -> bool:
+                rec = build_micro_record("arm-agent", "m1", "low", pack["pack_version"],
+                                         {"L0": True}, {"L0": 1.0}, {"L0": 1.0}, 1, 1, ts=100.0)
+                old = {k: v for k, v in rec.items() if k not in MICRO_OPTIONAL_KEYS}
+                subset = dict(old, model_resolved="m1", timed_out_tiers=["L1"])
+                return (set(old.keys()) == MICRO_REQUIRED_KEYS
+                        and validate_micro_record(old)
+                        and validate_micro_record(subset)
+                        and not validate_micro_record(dict(old, bogus_key=1))
+                        and not validate_micro_record(dict(old, model_resolved=""))
+                        and not validate_micro_record(dict(old, adapter=7))
+                        and not validate_micro_record(dict(old, timeout_s=-5.0))
+                        and not validate_micro_record(dict(old, timed_out_tiers=["L9"]))
+                        and not validate_micro_record(dict(old, run_ids={"L0": 5}))
+                        and not validate_micro_record(dict(old, cost_api_eq=float("nan"))))
+            check("micro schema accepts old 14-key rows plus typed optional subsets and rejects malformed arms",
+                  _arm_schema_backward_compat)
+
+            def _timed_out_tiers_run_ids_and_env_strip() -> bool:
+                with _new_temp_dir(prefix="selftest-arm-meta-") as td:
+                    budget = os.path.join(td, "budget")
+                    seen_envs: List[dict] = []
+                    seen_timeouts: List[float] = []
+
+                    def delegate_fake(cmd, cwd, env, timeout_s):  # noqa: ANN001
+                        probe = prompts_to_probe[cmd[-1]]
+                        seen_envs.append(dict(env))
+                        seen_timeouts.append(float(timeout_s))
+                        with open(env["AGY_DELEGATE_RESULT_FILE"], "w", encoding="utf-8") as fh:
+                            json.dump({"exit_code": 124, "agent_id": "sol", "run_id": "run-" + probe["tier"]}, fh)
+                        if probe["grader"] == "python_tests":
+                            _write_workspace_files(cwd, probe["reference_files"])
+                            stdout = "implemented\n"
+                        else:
+                            stdout = probe["reference_output"]
+                        return {"returncode": 124, "stdout": stdout, "stderr": "",
+                                "timed_out": False, "latency_s": 1.0}
+
+                    def resolve_fake(agent, thinking=None, mode="write"):  # noqa: ANN001
+                        return {"agent_id": "sol", "model": "m", "thinking": "", "mode": mode, "route": "claude"}
+
+                    with mock.patch.dict(os.environ, {"AGY_BUDGET_DIR": budget, "AA_API_KEY": "secret-key"}), \
+                            mock.patch.object(fleet_compat, "find_git_bash", return_value="bash"), \
+                            mock.patch.object(fleet_compat, "resolve_windows_command", side_effect=lambda c: c), \
+                            mock.patch.object(mod, "_resolve_agent_metadata", side_effect=resolve_fake), \
+                            mock.patch.object(mod, "_run_delegate", side_effect=delegate_fake):
+                        result = run_benchmark("pi", tiers="L0,L1", timeout=180)
+                    written_path = os.path.join(budget, "benchmarks.jsonl")
+                    return (os.path.exists(written_path) and validate_micro_record(result)
+                            and result["timed_out_tiers"] == ["L0", "L1"]
+                            and result["run_ids"] == {"L0": "run-L0", "L1": "run-L1"}
+                            and result["timeout_s"] == 180.0
+                            and result["adapter"] == "claude"
+                            and result["model_resolved"] == "m"
+                            and result["cost_api_eq"] is None
+                            and result["passed"] == 0 and result["max_tier"] == "L0"
+                            and len(seen_envs) == 2
+                            and all("AA_API_KEY" not in env for env in seen_envs)
+                            and all(tmo == 200.0 for tmo in seen_timeouts))
+            check("timed_out_tiers/run_ids/timeout_s recorded and AA_API_KEY stripped from delegate env",
+                  _timed_out_tiers_run_ids_and_env_strip)
+
+            def _arms_preserve_all_thinking_levels() -> bool:
+                with _new_temp_dir(prefix="selftest-arms-") as td:
+                    budget = os.path.join(td, "budget")
+                    with mock.patch.dict(os.environ, {"AGY_BUDGET_DIR": budget}):
+                        for think in ("low", "high", "xhigh"):
+                            _append_record(build_micro_record(
+                                "arms-agent", "m-" + think, think, pack["pack_version"],
+                                {"L0": True, "L1": True}, {"L0": 1.0, "L1": 0.5},
+                                {"L0": 1.0, "L1": 2.0}, 2, 2,
+                                ts={"low": 1.0, "high": 2.0, "xhigh": 3.0}[think],
+                            ))
+                        st = collect_status("arms-agent")
+                        thinkings = [a["thinking"] for a in st["arms"]]
+                        return (len(st["arms"]) == 3
+                                and set(thinkings) == {"low", "high", "xhigh"}
+                                and thinkings == sorted(thinkings)
+                                and st["micro_bench"]["thinking"] == "xhigh"
+                                and st["max_tier"] == "L1"
+                                and set(st.keys()) == {"agent_id", "max_tier", "micro_bench",
+                                                       "external_hint", "arms", "external_refs"})
+            check("arms[] preserves low + high + xhigh simultaneously without clobbering",
+                  _arms_preserve_all_thinking_levels)
+
+            def _compare_same_thinking_filters() -> bool:
+                with _new_temp_dir(prefix="selftest-compare-") as td:
+                    budget = os.path.join(td, "budget")
+                    with mock.patch.dict(os.environ, {"AGY_BUDGET_DIR": budget}):
+                        for aid, think, ts in (("cmp-a", "high", 1.0), ("cmp-a", "low", 2.0),
+                                               ("cmp-b", "high", 3.0)):
+                            _append_record(build_micro_record(
+                                aid, "m", think, pack["pack_version"], {"L0": True}, {"L0": 1.0},
+                                {"L0": 1.0}, 1, 1, ts=ts))
+                        data = compare_same_thinking("high")
+                        data_low = compare_same_thinking("low", pack_version=pack["pack_version"])
+                        return (data["thinking"] == "high"
+                                and sorted(r["agent_id"] for r in data["rows"]) == ["cmp-a", "cmp-b"]
+                                and all(r["thinking"] == "high" for r in data["rows"])
+                                and len(data_low["rows"]) == 1 and data_low["rows"][0]["agent_id"] == "cmp-a"
+                                and compare_same_thinking("high", pack_version="2026.10-old")["rows"] == [])
+            check("compare_same_thinking returns only the exact matching thinking arm", _compare_same_thinking_filters)
+
+            def _external_ref_roundtrip() -> bool:
+                with _new_temp_dir(prefix="selftest-ref-") as td:
+                    budget = os.path.join(td, "budget")
+                    with mock.patch.dict(os.environ, {"AGY_BUDGET_DIR": budget}):
+                        ref = record_external_ref(
+                            "ref-agent", source="tbench", snapshot_id="tbench@2026-12-21#47075614602d",
+                            row_key="row-1", model_label="m", effort="high", harness="cli",
+                            score=92.5, ci95=1.5,
+                        )
+                        st = collect_status("ref-agent")
+                        bad_calls = [
+                            lambda: record_external_ref("ref-agent", "s", "snap", "k", "m", "high", "cli", 101.0),
+                            lambda: record_external_ref("ref-agent", "s", "snap", "k", "m", "high", "cli", -1.0),
+                            lambda: record_external_ref("ref-agent", "s", "bad snap!", "k", "m", "high", "cli", 50.0),
+                            lambda: record_external_ref("ref-agent", "s", "snap", "k", "m", "high", "cli", 50.0, match="fuzzy"),
+                            lambda: record_external_ref("ref-agent", "s", "snap", "k", "m", "high", "cli", float("nan")),
+                            lambda: record_external_ref("ref-agent", "s", "snap", "k", "m", "high", "cli", 50.0, ci95=-1.0),
+                        ]
+                        rejected_all = True
+                        for fn in bad_calls:
+                            try:
+                                fn()
+                            except ValueError:
+                                continue
+                            rejected_all = False
+                            break
+                        return (validate_ref_record(ref) and set(ref.keys()) == REF_KEYS
+                                and ref["match"] == "confirmed" and ref["ci95"] == 1.5
+                                and st["external_refs"]["tbench"] == ref
+                                and st["micro_bench"] is None and st["external_hint"] is None
+                                and len(_read_events()) == 1
+                                and rejected_all)
+            check("external_ref validation and per-source retrieval work and reject malformed refs",
+                  _external_ref_roundtrip)
+
+            def _ref_compare_refresh_cli() -> bool:
+                with _new_temp_dir(prefix="selftest-ref-cli-") as td:
+                    budget = os.path.join(td, "budget")
+                    with mock.patch.dict(os.environ, {"AGY_BUDGET_DIR": budget}):
+                        out_ref = io.StringIO()
+                        with contextlib.redirect_stdout(out_ref):
+                            rc_ref = main([
+                                "record-ref", "cli-agent", "--source", "epoch", "--snapshot-id", "epoch-v3",
+                                "--row-key", "r9", "--model-label", "m", "--effort", "low",
+                                "--harness", "cli", "--score", "77.5", "--ci95", "2.0", "--json",
+                            ])
+                        ref_rec = json.loads(out_ref.getvalue())
+                        _append_record(build_micro_record(
+                            "cli-agent", "m", "high", pack["pack_version"], {"L0": True}, {"L0": 1.0},
+                            {"L0": 1.0}, 1, 1, ts=50.0))
+                        out_cmp = io.StringIO()
+                        with contextlib.redirect_stdout(out_cmp):
+                            rc_cmp = main(["compare", "--thinking", "high", "--json"])
+                        cmp_data = json.loads(out_cmp.getvalue())
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            with mock.patch.dict(sys.modules, {"fleet_bench_feeds": None}):
+                                rc_refresh = main(["refresh", "--source", "tbench", "--json"])
+                        return (rc_ref == 0 and validate_ref_record(ref_rec)
+                                and rc_cmp == 0 and len(cmp_data["rows"]) == 1
+                                and cmp_data["rows"][0]["thinking"] == "high"
+                                and rc_refresh == 2)
+            check("record-ref/compare CLI work and refresh fails cleanly when feeds module is absent",
+                  _ref_compare_refresh_cli)
+
+            def _ledger_cost_join_best_effort() -> bool:
+                with _new_temp_dir(prefix="selftest-ledger-join-") as td:
+                    budget = os.path.join(td, "budget")
+                    os.makedirs(budget, exist_ok=True)
+                    ledger_path = os.path.join(budget, "ledger.jsonl")
+                    with open(ledger_path, "w", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"ev": "end", "run_id": "run-L0", "ts": 1000.0, "cost_api_eq": 0.25}) + "\n")
+                        fh.write(json.dumps({"ev": "end", "run_id": "run-L1", "ts": 1001.0, "cost_api_eq": 0.5}) + "\n")
+                        fh.write(json.dumps({"ev": "end", "run_id": "run-other", "ts": 1002.0, "cost_api_eq": 9.0}) + "\n")
+                    with mock.patch.dict(os.environ, {"AGY_BUDGET_DIR": budget}):
+                        joined = _ledger_cost_for_run_ids({"L0": "run-L0", "L1": "run-L1"})
+                        missing = _ledger_cost_for_run_ids({"L0": "run-absent"})
+                    return (joined == 0.75 and missing is None
+                            and _ledger_cost_for_run_ids({}) is None)
+            check("ledger cost join is best-effort by run_id and never fails the benchmark", _ledger_cost_join_best_effort)
 
             def _bad_run_args_write_nothing() -> bool:
                 before = len(_read_events(os.path.join(e2e_budget, "benchmarks.jsonl")))
