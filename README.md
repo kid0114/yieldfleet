@@ -15,6 +15,15 @@ It also schedules work around your rolling 5-hour and weekly subscription usage 
 
 Run YieldFleet as a Google Antigravity plugin (`agy-fleet`), a Pi Package (`yieldfleet`), or a standalone CLI (`yf` / `aw`). It calls the official CLIs already installed on your machine using Python 3.9+ standard library only—no pip dependencies, no Node or Electron runtime, and no proxy server.
 
+**Start with automatic routing** (`aw` and `yf` are interchangeable):
+```bash
+aw run --role project-coding --owns scripts/ -- "Implement feature X."
+aw run --role review -- "Review the current changes."
+aw plan --role project-coding
+aw budget --brief
+```
+`run` selects and executes; `plan` previews the same decision policy without starting a worker. Explicit pins such as `aw sol -- "Implement feature X."` are overrides, not the default workflow: they keep the requested agent or fail admission, never silently substitute another agent. Use only providers and projects you are authorized to run.
+
 ![YieldFleet multi-pool 5h/7d quota overview and live KPI dashboard](docs/images/budget-en.png)
 *Local WebUI overview: live 5-hour and 7-day subscription windows, expiring-allowance priority badges, focus-pool status, and active worker KPIs.*
 
@@ -27,7 +36,7 @@ Run YieldFleet as a Google Antigravity plugin (`agy-fleet`), a Pi Package (`yiel
 
 - **Multi-dimensional single-agent evaluation & combo tracking (no single black-box score)**
   Single-agent evaluation in YieldFleet is explicitly **multi-dimensional rather than one opaque composite score**. Instead of hiding trade-offs behind a single number, it exposes inspectable views of each model's quality, speed, deadline adherence, expected cost structure, per-tier capability profile, and Bayesian drift from prior expectations—alongside `orchestrator-executor-reviewer` combo tracking in the local ledger (WebUI `Control`, `Insights`, `Pareto`, and `Combos` views).
-  Models are tracked across three switchable 2D Pareto planes and five capability pillars, with empirical sample counts and coverage shown next to scores. Starter priors and auto-trial apply from Run #1 across any two or more pools (or a single Antigravity environment) and adapt online, avoiding high-tier quota spend where a lighter or expiring pool reaches comparable frontier quality.
+  Models are tracked across three switchable 2D Pareto planes and five capability pillars, with empirical sample counts and coverage shown separately. The selected-class headline is unblended `100 × p_rank` (uncertainty-adjusted reliability), not a coverage-weighted composite. Conservative starter priors apply from Run #1 and adapt from local evidence; automatic exploration credits are disabled.
 
   ![Role x Specialty multi-axis Pareto frontier with switchable scatter planes and deadline cutoffs](docs/images/pareto-en.png)
   *Multi-axis Role × Specialty Pareto scatter (Speed × Quality plane shown): measured `n≥5` frontier curve and `1.0×` effective deadline cutoffs for Project Coding and Review, switchable across Speed × Quality, Cost × Quality, and Cost × Speed.*
@@ -90,7 +99,7 @@ Run YieldFleet as a Google Antigravity plugin (`agy-fleet`), a Pi Package (`yiel
   Developed, tested, and used daily on Google Antigravity, it keeps active worker run states, heartbeats, observation-only native `invoke_subagent` and `/swarm` telemetry, and 5h/7d pool windows synchronized in real time into the local ledger and WebUI (alongside zero-token `/fleet` hooks, pure-XDG standalone CLI mode without `~/.gemini`, and native Pi Package support).
 
 - **Warm KV-cache affinity & write-safety guards (`--owns`, exit `75`)**
-  Reuses warm pools and sessions when possible (91.7% median warm cache hit in personal logs); `yf run` automatically maintains per-module sticky sessions (`--module` or inferred from `--owns`, opt out with `--fresh`) with 24h semantic reuse and automatic rotation on 8 turns, 100k context, branch switches, errors, or concurrent lock contention. Supports `--owns PATH` to scope write tasks in repositories; retries once on safe Turn-1 quota errors, and exits with code `75` (`HANDOFF_REQUIRED`) if files were modified or the run is past Turn 1.
+  Reuses warm pools and sessions when possible (91.7% median warm cache hit in personal logs); `yf run` automatically maintains per-module sticky sessions (`--module` or inferred from `--owns`, opt out with `--fresh`) with 24h semantic reuse and automatic rotation on 8 turns, 100k context, branch switches, errors, or concurrent lock contention. Supports `--owns PATH` to scope write tasks in repositories; automatic dispatch retries once on safe Turn-1 quota errors, and exits with code `75` (`HANDOFF_REQUIRED`) if files were modified or the run is past Turn 1. Explicit pins and resumed identities never automatically switch agents.
 
 - **Cross-family review with a 2-round cap**
   Routes code review to a different model family than the executor and caps audit-fix loops at 2 rounds (22.6% of self-claimed-clean reviewed runs were downgraded in personal logs).
@@ -158,7 +167,7 @@ pi install https://github.com/kid0114/yieldfleet.git
 Requires `python3` on `PATH` and has no external npm runtime dependencies. Inside Pi, `/fleet` provides local panel and pool controls, `/yf` runs CLI queries, and `/skill:yieldfleet` loads the delegation workflow.
 
 **Initial configuration:** Run `yf discover --json` to detect installed CLIs and native thinking levels, then edit `agents.json` down to the subscriptions you hold.
-Starter priors and auto-trial apply from the first run and update as local run outcomes are recorded.
+Conservative starter priors apply from the first run and update as local run outcomes are recorded; there is no automatic exploration override.
 
 ![Role-first 6-tile agent registration drawer with expected baseline preview](docs/images/agents-drawer-en.png)
 *Role-first agent registration drawer (`Auto`, `Light`, `Worker`, `Senior`, `Reviewer`, `Custom`) with Prior S0 baseline preview and CLI discovery.*
@@ -169,11 +178,12 @@ Starter priors and auto-trial apply from the first run and update as local run o
 
 | Command | Purpose |
 |---|---|
-| `yf budget --brief` | Show 5h/7d headroom, cooldowns, and expiring allowance (`--refresh` polls fresh telemetry) |
-| `yf plan --role project-coding --specialty backend-systems` | List candidate pools for a task without starting a run |
-| `yf run --role scout -- "Summarize the test layout."` | Select a pool and run a read-only scout task |
-| `yf run --role project-coding --owns scripts/ -- "Handle Turn-1 quota retry."` | Run a write task scoped to an explicit path with automatic per-module sticky session reuse (`--module`, `--fresh` to opt out) |
-| `yf <agent> --dynamic-timeout -- "Review recent changes in adapters/."` | Run a chosen pool with activity-aware timeout renewal |
+| `yf run --role project-coding --owns scripts/ -- "Implement feature X."` | Automatically select and execute a scoped write task, preserving eligible warm sticky sessions |
+| `yf run --role review -- "Review the current changes."` | Automatically route a read-only review |
+| `yf plan --role project-coding --specialty backend-systems` | Preview the same automatic decision policy without starting a run |
+| `yf budget --brief` | Inspect effective pool economics, weekly opportunity and independent guards (`--refresh` polls telemetry) |
+| `yf run --role scout -- "Summarize the test layout."` | Automatically route a read-only scout task |
+| `yf sol --dynamic-timeout -- "Review recent changes in adapters/."` | Explicit pin / override; keep this agent or return an availability error |
 | `yf inspect <run_id>` | View timing, exit class, cache statistics, and outcome details |
 | `yf rate <run_id> clean --user` | Record a user rating (`clean`, `rework`, `takeover`, or `fail`) |
 | `yf workflow status` / `yf workflow done accepted` | Check review workflow state or mark a reviewed workflow complete |
@@ -209,9 +219,19 @@ flowchart LR
 ```
 
 - **Check quota windows & eligibility** — Exclude pools in cooldown, out of 5h/7d allowance, missing required tool support, or constrained by a shared-account alias.
-- **Rank along the Pareto frontier** — Combine expiring 7-day quota and reset timing with online per-role priors, orchestrator-executor-reviewer combo history, and warm session state.
+- **Rank by risk-adjusted Expected Cost (EC)** — Establish authorization, execution safety and task suitability first, then minimize modeled EC using uncertainty-adjusted `p_rank`. Pareto views and Expected Loss are diagnostics, not alternative automatic rankers.
 - **Monitor execution** — Reuse warm sessions when available, extend timeouts only while output or tool events continue, fail over once on clean Turn-1 quota errors, and exit `75` (`HANDOFF_REQUIRED`) if files or multi-turn state were already touched.
 - **Review and update online** — Route review to a different model family with a 2-round cap, then store outcomes and user ratings in the local ledger to update Pareto rankings and `Combos` views.
+
+### v1.0 routing economics and safety
+
+- **Modeled cost, not a bill:** EC ($) combines quota-equivalent consumption, time, timeout risk, rework/escalation and takeover assumptions. It is a risk-adjusted routing estimate, not actual provider billing, an invoice, or a guaranteed saving. Subscription fees and metered charges remain governed by your provider.
+- **Adaptive weekly pacing:** The stronger expiry curve starts with **72h–96h** remaining, depending on effective surplus (**84h midpoint**), with a gentle **Day 1–3** ahead-of-pace nudge rather than an early-week cliff. Tail margins taper near reset; an unknown reset earns no expiry discount and still protects low remaining quota.
+- **Continuous 5h blend:** Five-hour headroom continuously blends weekly lambda toward conservation from 50% to 20% remaining, with no reset-imminence relief. `budget --brief` sorts available pools by rounded pool lambda, reset urgency, reset hours, descending effective weekly quota, then pool id; unavailable pools come last. `EXPIRING` weekly opportunity remains visible alongside `BURST_GUARDED` / `CONSERVE`, `RESET_UNKNOWN`, or `COOLDOWN`. Pool lambda describes economics, not permission to use a discount on every task.
+- **Healthy-anchor quality gate:** Economic discounts never bypass suitability. Qualification uses a healthy, non-conserving quality anchor where available; a conserving pool cannot exclude healthy alternatives just by setting the reference. Burn eligibility also requires absolute `p_rank` floors (L1 0.58, L2 0.68, L3 0.75, L4 0.80).
+- **Warm sticky sessions:** Preserve eligible warm sessions and explicit workspace / `-s` resume semantics instead of discarding context for a marginal price change; `--fresh` opts out. Safety, health and quota admission still apply.
+- **Shared-pool atomic reservations:** Before execution, workers reserve estimated usage under a cross-process lock keyed by canonical billing identity. Aliases share headroom; leases and completion reconciliation prevent simultaneous workers from spending the same known quota. Unknown usage is conservatively concurrency-limited, not unlimited capacity.
+- **Explicit pin notices:** Accepted conserving or burst-guarded pins get one facts-only pre-run stderr line on Turn 1 of a new session. JSON, quiet, `/fleet only` and resume contexts suppress it; rejected/cooldown pins get an admission error instead. The notice never recommends redispatch or claims completion.
 
 ## Comparison with Related Tools
 

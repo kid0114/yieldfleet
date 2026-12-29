@@ -2,29 +2,28 @@
 # yf / aw - portable YieldFleet launcher that keeps /tasks rows clean.
 # Reads agents, aliases, pools, and thinking defaults via agent-registry.py.
 #
-# Usage:
+# Primary workflow (aw and yf accept the same arguments):
+#   aw run --role project-coding --owns scripts/ -- "Implement feature X."
+#   aw run --role review -- "Review the current changes."
+#   aw plan --role project-coding [--specialty <spec>] [--json]
+#   aw budget --brief [--refresh]
+#
+# Explicit pin / override (never automatically substitutes another agent):
+#   aw sol "audit reserve.py lock" -- "Inspect reserve.py..."
 #   aw <agent-or-alias> ["short label"] [--quick|--ephemeral|--eng] [agent-delegate options...] -- "<prompt>"
+#
+# Other commands:
 #   yf --version | -V
 #   yf gate <on|off|ask|auto|deny> | fleet <subcommand...>
 #   aw list [--json]
 #   aw discover [--json] [--all]
-#   aw budget [--brief|--refresh|--markdown|--json|pick|set ...]
-#   aw plan --role <role> [--specialty <spec>] [--json]
+#   aw budget [--refresh|--markdown|--json|pick|set ...]
 #   aw propose [--list|--approve kind:id|--dismiss kind:id|--kind role|specialty --id slug --label label] [--json]
-#   aw run --role <role> [--specialty <spec>] [--owns PATH ...] -- "<prompt>"
 #   aw inspect <executor_run_id> [--json]
 #   aw panel [ensure|serve|pair|revoke|stop|--lan|--open|--port N]
 #   aw rate <run_id> <clean|rework|takeover|fail|unrated> [--note TEXT] [--user]
 #   aw workflow <new | done [verdict] [opts] | status [--workspace DIR] [--workflow ID] | verdict <wf_id> <verdict> [opts] | close <wf_id> <closure> [opts]>
 #   aw main-rate [<conversation_id>|current] <clean|drifted|stalled|unrated> [--rated-through TS] [--note TEXT]
-#
-# Examples:
-#   aw sol "audit reserve.py lock" -- "Inspect reserve.py..."
-#   aw astra "deep backend review" -s /tmp/agy-del-rev -- "Review..."
-#   aw k3 "quick check" --quick -- "Read first 20 lines..."
-#   aw k3.1 "refactor engine" --eng -s /tmp/agy-del-k3 -- "Refactor..."
-#   aw spark "add unit tests" --write --contributor off -- "Write..."
-#   aw opus "review UX flow" --ephemeral -- "Critique..."
 set -uo pipefail
 
 INVOKED_CLI_NAME="$(basename "$0")"
@@ -54,7 +53,7 @@ fi
 [[ $# -ge 1 ]] || set -- --help
 case "$1" in
   -h|--help)
-    sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '/^# Primary workflow/,/^set -uo pipefail/{ /^set -uo pipefail/d; s/^# \{0,1\}//; p; }' "${BASH_SOURCE[0]}"
     echo ""
     exec "$DELEGATE" --help
     ;;
@@ -441,7 +440,7 @@ case "$1" in
       --conversation-id="$CONV_ID" --label="$LABEL" ${EXTRA[@]+"${EXTRA[@]}"}
     ;;
   -*)
-    echo "aw: first argument must be an agent id or alias (got '$1'); put preset flags after the agent name, e.g.: aw k3 --quick -- \"...\"" >&2
+    echo "aw: unknown command '$1'; use: aw run --role project-coding -- \"...\" (or aw <agent> to pin explicitly)" >&2
     exit 2
     ;;
 esac
@@ -457,4 +456,4 @@ if [[ $# -ge 2 && "$1" != -* && "$2" == -* ]]; then
   shift
 fi
 
-exec "$DELEGATE" "$SPEC" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} "$@"
+exec "$DELEGATE" "$SPEC" --no-fallback ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} "$@"

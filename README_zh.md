@@ -15,6 +15,15 @@ YieldFleet 是一个本地运行的编程 Agent 路由器与多 Agent 编排工�
 
 可作为 Google Antigravity 插件（`agy-fleet`）、Pi Package（`yieldfleet`）或独立命令行工具（`yf` / `aw`）使用。纯 Python 3.9+ 标准库实现：无 pip 第三方依赖、无 Node 或 Electron 运行时，不做 API 中转或代理，直接调用本机已安装的官方 CLI。
 
+**默认从自动路由开始**（`aw` 与 `yf` 参数一致）：
+```bash
+aw run --role project-coding --owns scripts/ -- "Implement feature X."
+aw run --role review -- "Review the current changes."
+aw plan --role project-coding
+aw budget --brief
+```
+`run` 自动选择并执行；`plan` 预览同一决策策略，不启动 Worker。`aw sol -- "Implement feature X."` 等显式指定属于覆盖选项，不是默认入口：保留指定 Agent，或返回准入错误，绝不悄悄换用其他 Agent。只使用你获授权的服务商和项目。
+
 ![YieldFleet 多池 5h/7d 配额总览与实时状态面板](docs/images/budget-zh.png)
 *本地 WebUI 总览：实时 5 小时与 7 天订阅窗口、临期优先消耗标识、限定池状态与在途 Worker 指标。*
 
@@ -27,7 +36,7 @@ YieldFleet 是一个本地运行的编程 Agent 路由器与多 Agent 编排工�
 
 - **多维单 Agent 评估与组合追踪（拒绝单一黑盒分数）**
   YieldFleet 的单 Agent 评估是**显式的多维评估，而非一个不透明的综合黑盒分数**。系统不把质量、速度与成本之间的取舍压缩进一个数字里，而是并列提供可逐项核查的观测视图：耗时与干净完成率的帕累托关系、期望成本构成、分层能力画像，以及相对先验的贝叶斯偏移；同时追踪本地账本中的“编排器—执行者—审查者”组合表现（对应 WebUI 的 `Control`、`Insights`、`Pareto` 与 `Combos` 视图）。
-  所有模型均可按三个可切换的二维帕累托平面和五个能力支柱分别查看，分数旁直接标注实测样本量与覆盖率。初始先验与自动试探从第 1 次运行起生效（支持任意 2 个以上订阅池或单个 Antigravity 环境），并随实测结果在线更新，在较轻量或临近过期的池能达到相近前沿表现时节省高阶模型配额。
+  所有模型均可按三个可切换的二维帕累托平面和五个能力支柱分别查看，实测样本量与覆盖率独立展示。当前所选任务类别的主分数为未混合的 `100 × p_rank`（考虑不确定性的可靠性），不再以覆盖率加权合成。保守初始先验从第 1 次运行起生效，随本地证据更新；自动探索奖励已禁用。
 
   ![角色 × 专长多维帕累托前沿：三轴可切换散点平面与时限截断线](docs/images/pareto-zh.png)
   *多维「角色 × 专长」帕累托散点图（当前展示 Speed × Quality 速度 × 质量平面）：Project Coding 与 Review 的实测样本门槛（`n≥5`）前沿曲线与 `1.0×` 有效截止时限线，可一键切换 Speed × Quality、Cost × Quality、Cost × Speed 三种平面。*
@@ -90,7 +99,7 @@ YieldFleet 是一个本地运行的编程 Agent 路由器与多 Agent 编排工�
   该项目主要在 Google Antigravity 的开发、测试与日常使用中演进，会将在途 Worker 的运行状态、心跳、只读观测的原生 `invoke_subagent` 与 `/swarm` 遥测以及 5h/7d 额度窗口实时同步至本地账本与 WebUI（同时提供零 Token `/fleet` 钩子、不创建 `~/.gemini` 的纯 XDG 独立 CLI 与原生 Pi Package 支持）。
 
 - **热 KV-Cache 亲和与写入安全保护（`--owns`、退出码 `75`）**
-  在条件允许时复用已有热缓存的池与会话（个人记录中热缓存命中率中位数为 91.7%）；`yf run` 会自动复用按模块划分的粘性会话（`--module` 或从 `--owns` 推断，传 `--fresh` 可退出复用），在 24 小时内复用热语义上下文与 KV-Cache，并在达到 8 轮、100k 上下文、切换分支、发生错误或并发锁竞争时自动轮换会话。支持通过 `--owns PATH` 限定写入任务在仓库中的路径范围；首轮未改动文件时遇到配额错误会自动换池重试一次，若文件已修改或运行已超过第 1 轮，则以退出码 `75`（`HANDOFF_REQUIRED`）停止并等待交接。
+  在条件允许时复用已有热缓存的池与会话（个人记录中热缓存命中率中位数为 91.7%）；`yf run` 会自动复用按模块划分的粘性会话（`--module` 或从 `--owns` 推断，传 `--fresh` 可退出复用），在 24 小时内复用热语义上下文与 KV-Cache，并在达到 8 轮、100k 上下文、切换分支、发生错误或并发锁竞争时自动轮换会话。支持通过 `--owns PATH` 限定写入任务在仓库中的路径范围；自动派发在首轮未改动文件时遇到配额错误会换池重试一次，若文件已修改或运行已超过第 1 轮，则以退出码 `75`（`HANDOFF_REQUIRED`）停止并等待交接。显式指定和续接身份绝不自动换用其他 Agent。
 
 - **跨模型家族审查与 2 轮上限**
   将代码审查分配给与执行者不同的模型家族，并将“审查—修复”循环限制在 2 轮以内（个人运行记录中，自报通过且进入审查的运行有 22.6% 被另一模型家族降级）。
@@ -158,7 +167,7 @@ pi install https://github.com/kid0114/yieldfleet.git
 只需 `python3` 在 `PATH` 中，无第三方 npm 运行时依赖。在 Pi 中可用 `/fleet` 控制本地面板与订阅池，用 `/yf` 查询命令行状态，用 `/skill:yieldfleet` 加载任务派发说明。
 
 **初始配置：** 运行 `yf discover --json` 探测本机已安装的 CLI 与原生推理档位，再将 `agents.json` 精简为你实际持有的订阅池。
-初始先验与自动试探从第 1 次运行起生效，并随本地记录的运行结果逐步更新。
+保守初始先验从第 1 次运行起生效，并随本地记录的运行结果逐步更新，不启用自动探索覆盖。
 
 ![角色化六宫格外部代理登记抽屉与预期基线预览](docs/images/agents-drawer-zh.png)
 *角色化代理登记抽屉（自动 / 轻量 / 开发 / 资深 / 审查顾问 / 自定义），自动预览 Prior S0 预期基线并与 CLI 探测联动。*
@@ -169,11 +178,12 @@ pi install https://github.com/kid0114/yieldfleet.git
 
 | 命令 | 说明 |
 |---|---|
-| `yf budget --brief` | 查看 5h/7d 余量、冷却状态与临近重置的额度（加 `--refresh` 拉取最新遥测） |
-| `yf plan --role project-coding --specialty backend-systems` | 查看任务对应的候选池排序，不启动运行 |
-| `yf run --role scout -- "Summarize the test layout."` | 选择订阅池并执行只读探查任务 |
-| `yf run --role project-coding --owns scripts/ -- "Handle Turn-1 quota retry."` | 执行限定路径范围的代码写入任务，并自动复用按模块划分的粘性会话（`--module` / `--fresh` 退出复用） |
-| `yf <agent> --dynamic-timeout -- "Review recent changes in adapters/."` | 使用指定池运行任务，并开启基于输出进展的动态超时 |
+| `yf run --role project-coding --owns scripts/ -- "Implement feature X."` | 自动选择并执行限定路径的写入任务，保留符合条件的热粘性会话 |
+| `yf run --role review -- "Review the current changes."` | 自动路由只读审查任务 |
+| `yf plan --role project-coding --specialty backend-systems` | 预览同一自动决策策略，不启动运行 |
+| `yf budget --brief` | 查看有效池经济性、每周机会与独立护栏（加 `--refresh` 拉取遥测） |
+| `yf run --role scout -- "Summarize the test layout."` | 自动路由只读探查任务 |
+| `yf sol --dynamic-timeout -- "Review recent changes in adapters/."` | 显式指定 / 覆盖选项；保持指定 Agent，或返回可用性错误 |
 | `yf inspect <run_id>` | 查看耗时、退出分类、缓存统计与运行结果记录 |
 | `yf rate <run_id> clean --user` | 记录人工评分（`clean`、`rework`、`takeover` 或 `fail`） |
 | `yf workflow status` / `yf workflow done accepted` | 查看审查工作流状态，或将已审查流程标记完成 |
@@ -209,9 +219,19 @@ flowchart LR
 ```
 
 - **检查额度窗口与可用条件** — 排除处于冷却期、5h/7d 余量不足、缺少所需工具能力或受共享账号别名限制的订阅池。
-- **沿帕累托前沿排序候选池** — 结合临近重置的 7 天余量与重置时间窗，综合在线更新的角色先验、“编排—执行—审查”组合历史表现与热会话状态。
+- **按风险调整后的期望成本（EC）排序** — 先确认授权、执行安全与任务适配，再使用考虑不确定性的 `p_rank` 最小化建模 EC。帕累托视图与 Expected Loss 用于诊断，不是另一套自动排序器。
 - **运行过程监测** — 优先复用热会话，仅在流式输出或工具事件持续推进时延长超时；首轮无文件改动时遇到配额错误可换池重试一次，涉及文件改动或多轮状态后以退出码 `75`（`HANDOFF_REQUIRED`）停止。
 - **跨家族审查与在线更新** — 交由不同模型家族执行最多 2 轮审查，并将结果与人工评分写入本地账本，持续更新 Pareto 排序与 WebUI `Combos` 组合视图。
+
+### v1.0 路由经济性与安全边界
+
+- **建模成本不等于账单：** EC（$）综合配额等价消耗、时间、超时风险、返工/升级与接管假设，是风险调整后的路由估计，不是服务商实际计费、发票或节省保证。订阅费与按量费用仍以服务商规则为准。
+- **自适应周节奏：** 较强的临期曲线按有效盈余在剩余 **72h–96h** 开始（**84h 中点**），并在 **Day 1–3（第 1–3 天）** 对超前于使用进度的余量施加温和倾斜，而非周初突变。临近重置时安全余量逐步收窄；重置时间未知时不给临期折扣，仍保护低余额。
+- **连续 5h 混合：** 当 5 小时余量从 50% 降至 20% 时，将周 lambda 连续混合至保守水平，不因即将重置而解除保护。`budget --brief` 按池 lambda（两位小数）、重置紧迫度、剩余小时、有效周余额降序及池 ID 排序，不可用池置后。`EXPIRING` 每周机会与 `BURST_GUARDED` / `CONSERVE` 护栏独立显示，并明确标注 `RESET_UNKNOWN`、`COOLDOWN`。池 lambda 仅描述经济性，不代表所有任务都有资格使用折扣。
+- **健康锚点质量门槛：** 折扣不能绕过任务适配。存在健康且非保守候选时，以其建立质量参考；不能让保守池仅凭参考分数排除健康替代项。折扣还须满足绝对 `p_rank` 门槛：L1 0.58、L2 0.68、L3 0.75、L4 0.80。
+- **保留热粘性会话：** 不因微小价格差丢弃符合条件的热上下文，保留显式工作区和 `-s` 续接语义；`--fresh` 可退出复用。安全、健康与额度准入仍然有效。
+- **共享池原子预留：** Worker 在执行前按规范计费身份持有跨进程锁，预留预计用量；别名共享余量。租约和完成后的遥测核对避免多个 Worker 同时花费同一份已知额度；未知用量按保守并发上限处理，不视为无限容量。
+- **显式指定提示：** 被接受的保守或突发受限指定，仅在新会话首轮执行前向 stderr 输出一行事实通知。JSON、quiet、`/fleet only` 和续接场景不输出；被拒绝或冷却中的指定返回准入错误，不建议重新派发，也不声称任务已完成。
 
 ## 与相关工具的对比
 

@@ -54,6 +54,32 @@ fleet_metrics = _load_sibling('fleet_metrics.py', 'runtime_fleet_metrics')
 HARD_FAIL_CLASSES = fleet_metrics.HARD_FAILURES | frozenset({'nonzero'})
 
 
+def format_explicit_pin_notice(
+    agent_id: str, canonical_pool_id: str, guard_state: str, pool_lambda: float, *,
+    turn: int = 1, json_mode: bool = False, quiet: bool = False,
+    fleet_only: bool = False, is_resume: bool = False,
+) -> Optional[str]:
+    """Format an accepted explicit pin's facts; callers emit it after admission, before execution."""
+    if (turn != 1 or json_mode or quiet or fleet_only or is_resume
+            or guard_state not in ("CONSERVE", "BURST_GUARDED")):
+        return None
+    return (f"[fleet] pinned={agent_id} pool={canonical_pool_id} "
+            f"state={guard_state} lambda={pool_lambda:.4f}. Running as pinned.")
+
+
+def cmd_pin_notice(args: argparse.Namespace) -> int:
+    if args.state in ("COOLDOWN", "REJECTED", "DENIED", "UNAVAILABLE"):
+        print(f"agent-runtime: admission denied for pinned={args.agent} pool={args.pool} "
+              f"state={args.state}", file=sys.stderr)
+        return 3
+    notice = format_explicit_pin_notice(
+        args.agent, args.pool, args.state, args.pool_lambda, turn=args.turn,
+        json_mode=args.json, quiet=args.quiet, fleet_only=args.fleet_only, is_resume=args.is_resume)
+    if notice is not None:
+        print(notice, file=sys.stderr)
+    return 0
+
+
 def normalize_role(role: Optional[str]) -> str:
     return fleet_metrics.normalize_role(role)[0]
 
@@ -1391,6 +1417,8 @@ def cmd_run(
     argv = [delegate_path, chosen_agent, "--role", role, "--role-source", "explicit",
             "--write" if mode == "write" else "--read-only",
             "-t", str(timeout_s), "-C", workspace]
+    if not auto_selected:
+        argv.append("--no-fallback")  # Explicit agents and resumed identities are never substituted.
     if timeout_is_planner:
         argv.append("--planner-budget")
     elif hard_timeout:
@@ -1765,6 +1793,43 @@ def run_self_tests() -> int:
         tests.append((name, bool(ok)))
 
     now = 1800000000.0
+    import io
+    for state, lam in (("CONSERVE", 2.6), ("BURST_GUARDED", 1.49123)):
+        expected = f"[fleet] pinned=sol pool=gpt-pi state={state} lambda={lam:.4f}. Running as pinned."
+        check(f"U04: {state} pin notice is exactly the frozen facts-only line",
+              format_explicit_pin_notice("sol", "gpt-pi", state, lam) == expected)
+        pin_flags = ["pin-notice", "--agent", "sol", "--pool", "gpt-pi",
+                     "--state", state, "--lambda", str(lam)]
+        out, err = io.StringIO(), io.StringIO()
+        with patch("sys.stdout", out), patch("sys.stderr", err):
+            pin_rc = main(pin_flags)
+        check(f"U04: {state} CLI emits one pre-run notice to stderr only",
+              pin_rc == 0 and out.getvalue() == "" and err.getvalue() == expected + "\n")
+        for flag, kwargs in (
+            ("--json", {"json_mode": True}), ("--quiet", {"quiet": True}),
+            ("--fleet-only", {"fleet_only": True}), ("--is-resume", {"is_resume": True}),
+        ):
+            out, err = io.StringIO(), io.StringIO()
+            with patch("sys.stdout", out), patch("sys.stderr", err):
+                suppressed_rc = main([*pin_flags, flag])
+            check(f"U05: {state} notice is strictly suppressed under {flag}",
+                  format_explicit_pin_notice("sol", "gpt-pi", state, lam, **kwargs) is None
+                  and suppressed_rc == 0 and out.getvalue() == err.getvalue() == "")
+    for turn in (0, 2, 3):
+        check(f"U05: pin notice is absent on turn {turn}",
+              format_explicit_pin_notice("sol", "gpt-pi", "CONSERVE", 2.6, turn=turn) is None)
+    for state in ("NORMAL", "EXPIRING_SURPLUS", "COOLDOWN", "REJECTED", "DENIED", "UNAVAILABLE"):
+        check(f"pin notice never claims acceptance for {state}",
+              format_explicit_pin_notice("sol", "gpt-pi", state, 2.6) is None)
+    for state in ("COOLDOWN", "REJECTED", "DENIED", "UNAVAILABLE"):
+        out, err = io.StringIO(), io.StringIO()
+        with patch("sys.stdout", out), patch("sys.stderr", err):
+            denied_rc = main(["pin-notice", "--agent", "sol", "--pool", "gpt-pi",
+                              "--state", state, "--lambda", "2.6"])
+        check(f"rejected {state} pin receives an admission error rather than a successful notice",
+              denied_rc == 3 and out.getvalue() == "" and "admission denied" in err.getvalue()
+              and "Running as pinned" not in err.getvalue())
+
     # 1. is_auto_degraded tests
     runs = [
         {"run_id": "r_1", "agent_id": "spark", "role": "write", "model": "muse-spark-1.3", "ts": now - 3600, "exit_code": 0, "exit_class": "ok"},
@@ -2364,6 +2429,13 @@ def run_self_tests() -> int:
                 got = json.load(open(argv_log)) if os.path.isfile(argv_log) else []
                 return rc_argv, got
 
+            rc_pin, pin_argv = delegate_argv(agent="sol", fresh=True)
+            check("U03: explicit agent stays exact and disables delegate quota substitution",
+                  rc_pin == 0 and pin_argv[0] == "sol" and "--no-fallback" in pin_argv)
+            rc_workspace, workspace_argv = delegate_argv(dir=repo, fresh=True)
+            check("U07: explicit workspace is preserved even when the invoking working directory differs",
+                  rc_workspace == 0 and workspace_argv[workspace_argv.index("-C") + 1] == os.path.realpath(repo))
+
             with open(gate_path, "w", encoding="utf-8") as stream:
                 json.dump({"only_agents": {"agents": ["pi"], "expires_at": None}}, stream)
             for launcher in ("yf", "custom-cli_1.2", "", "bad name", "yf;echo", "yf\n"):
@@ -2465,6 +2537,21 @@ def run_self_tests() -> int:
                   and locked_decision[1]['agent'] == expected_plan['agent_id'])
 
             reset_store()
+            # Deny every configured identity for one provider; even a favorable pool cannot revive it.
+            provider_denied = [aid for aid, cfg in neon_agents.items() if cfg.get("pool") == "gpt-pi"]
+            rtmod.save_policy({"deny_agents": provider_denied}, reg_mod=rmod)
+            denied_provider_run = admitted_run()
+            denied_provider = (denied_provider_run[1] or {}).get("agent")
+            check("U06: automatic dispatch never selects an identity belonging to a denied provider pool",
+                  provider_denied and denied_provider_run[0] == 0 and denied_provider is not None
+                  and denied_provider not in provider_denied)
+            rtmod.save_policy({"deny_agents": list(neon_agents)}, reg_mod=rmod)
+            all_denied_run = admitted_run()
+            check("U06: denying every provider refuses automatic dispatch without starting a worker",
+                  all_denied_run[0] == 3 and all_denied_run[1] is None and not active_rows())
+            rtmod.save_policy({"deny_agents": []}, reg_mod=rmod)
+
+            reset_store()
             auto_first = admitted_run()
             auto_agent = (auto_first[1] or {}).get("agent")
             auto_pool = neon_agents[auto_agent]["pool"]
@@ -2501,12 +2588,15 @@ def run_self_tests() -> int:
                 plan_only_calls = ranker.call_count
             bmod.set_override("gpt-pi", cooldown_min=30)
             cooled_warm = admitted_run(session=warm_dir)
+            cooled_pin = admitted_run(agent="sol")
             bmod.set_override("gpt-pi", clear=True)
             check("warm -s resume keeps its agent without re-ranking while reserving the shared pool",
                   warm[0] == 0 and warm[1]["agent"] == "sol" and warm_dir in warm[1]["argv"] and plan_only_calls == 1
+                  and "--no-fallback" in warm[1]["argv"]
                   and sum(r["state"] == "active" for r in warm[1]["rows"].values()) == 2)
-            check("warm -s resume and explicit pins still respect a reactive cooldown",
-                  cooled_warm[0] == 3 and cooled_warm[1] is None and "cooldown" in cooled_warm[2])
+            check("U03: warm -s resume and explicit pins reject cooldown without substitution or an accepted-pin notice",
+                  all(result[0] == 3 and result[1] is None and "cooldown" in result[2]
+                      and "Running as pinned" not in result[2] for result in (cooled_warm, cooled_pin)))
 
             reset_store()
             beats = []
@@ -3386,6 +3476,17 @@ def main(argv=None) -> int:
     p_insp.add_argument("run_id")
     p_insp.add_argument("--json", action="store_true")
 
+    p_pin = sub.add_parser("pin-notice", help="Emit facts for an admitted explicit pin; no dispatch")
+    p_pin.add_argument("--agent", required=True)
+    p_pin.add_argument("--pool", required=True, help="Canonical billing pool identity")
+    p_pin.add_argument("--state", required=True, help="Effective pool guard state after admission")
+    p_pin.add_argument("--lambda", dest="pool_lambda", type=float, required=True)
+    p_pin.add_argument("--turn", type=int, default=1)
+    p_pin.add_argument("--json", action="store_true")
+    p_pin.add_argument("--quiet", action="store_true")
+    p_pin.add_argument("--fleet-only", action="store_true")
+    p_pin.add_argument("--is-resume", "--resume", action="store_true")
+
     p_chk = sub.add_parser("session-check", help="Read-only reuse verdict for an explicit -s STATE_DIR "
                            f"(exit 0=resume, 2=corrupt meta.json, {SESSION_BLOCKED_EXIT}=blocked under enforce)")
     p_chk.add_argument("--state-dir", required=True)
@@ -3400,6 +3501,8 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.self_test:
         return run_self_tests()
+    if args.cmd == "pin-notice":
+        return cmd_pin_notice(args)
     if args.cmd == "session-check":
         return cmd_session_check(args)
     if args.cmd == "run":

@@ -832,6 +832,38 @@ if [[ $NO_BUDGET_REFRESH -eq 0 && "${AGY_BUDGET_AUTOREFRESH:-1}" != "0" && -f "$
   unset BUDGET_NOTICES _notice_line
 fi
 
+# Facts-only Turn-1 explicit pin notice on CONSERVE / BURST_GUARDED pools (suppressed for aw run,
+# resumes, --quiet, --json, and active /fleet only focus locks). Never blocks or recommends switches.
+if [[ -z "${AGY_RUN_ID:-}" && $IS_RESUME -eq 0 && "${QUIET:-0}" -eq 0 && "${JSON_OUTPUT:-0}" -eq 0 && -f "$BUDGET_PY" && -f "$SCRIPT_DIR/agent-runtime.py" ]]; then
+  "$PYTHON_BIN" - "$SCRIPT_DIR" "$AGENT_ID" "$POOL" "${ANTIGRAVITY_CONVERSATION_ID:-}" <<'PY' || true
+import importlib.util, os, sys
+sdir, aid, pool, conv_id = sys.argv[1:5]
+sys.path.insert(0, sdir)
+def _load(name, fname):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(sdir, fname))
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); return mod
+try:
+    bmod = _load("agent_budget_pin", "agent-budget.py")
+    rmod = _load("agent_runtime_pin", "agent-runtime.py")
+    snap = bmod.get_snapshot(refresh=False)
+    ev = bmod.evaluate_budget(snap, conv_id=conv_id or None)
+    if ev.get("gate_pool"):
+        sys.exit(0)
+    canon = bmod.canonical_billing_pool(pool) if hasattr(bmod, "canonical_billing_pool") else pool
+    pinfo = (ev.get("pools") or {}).get(pool) or (ev.get("pools") or {}).get(canon) or {}
+    gstate = str(pinfo.get("five_hour_guard") or pinfo.get("state") or "").upper()
+    if gstate not in ("CONSERVE", "BURST_GUARDED"):
+        if str(pinfo.get("state") or "").upper() in ("CONSERVE", "BURST_GUARDED"):
+            gstate = str(pinfo.get("state")).upper()
+    lam = float(pinfo.get("pool_lambda") if pinfo.get("pool_lambda") is not None else 1.0)
+    line = rmod.format_explicit_pin_notice(aid, canon, gstate, lam, turn=1, fleet_only=bool(ev.get("gate_pool")), is_resume=False)
+    if line:
+        print(line, file=sys.stderr)
+except Exception:
+    pass
+PY
+fi
+
 # Lazily reap expired (>48h inactive, lock-verified) /tmp/agy-* artifacts on startup
 if [[ -f "$HYGIENE_PY" ]]; then
   "$PYTHON_BIN" "$HYGIENE_PY" reap 2>/dev/null || true

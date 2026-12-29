@@ -6838,13 +6838,13 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
 .wt-main .dot { flex: 0 0 auto; flex-shrink: 0; margin-top: 5px; }
 .wt-main strong { min-width: 0; overflow-wrap: anywhere; }
 
-/* Control: comprehensive scores, five stepped pillars, and responsive dispatch ladder.
+/* Control: evidence-aware reliability cards, five stepped pillars, and responsive dispatch ladder.
    Classic nodes remain mounted; only their presentation changes with the view. */
 #rtVizBox { min-width: 0; }
 #rtViewModeSeg { display: flex; width: 100%; margin-bottom: 16px; }
 #rtViewModeSeg > button { flex: 1 1 0; min-width: 0; word-break: normal; overflow-wrap: normal; white-space: nowrap; min-height: 42px; }
 :root:not([data-theme="light"]) .hm-seg button.on { background: var(--surface-3); box-shadow: inset 0 0 0 1px var(--accent-border), 0 2px 5px rgba(0, 0, 0, .32); }
-#rtVizBox:not([data-rt-view="detail"]) > :is(#rtInspBanner, #rtDiffBanner, #rtLegend, #rtBars, #rtGatedBox) { display: none; }
+#rtVizBox:not([data-rt-view="detail"]) > :is(#rtInspBanner, #rtDiffBanner, #rtLegend, #rtBars, #rtGatedBox, #rtDiagBox) { display: none; }
 #rtVizBox:not([data-rt-view="detail"]) :is(#rtCostBasisSeg, #rtAllVarBtn, #rtAllRolesBtn) { display: none; }
 #rtLadderBox[hidden], #rtLadderDetail[hidden] { display: none; }
 .rt-ladder-box { --rt-slate: #91b6bd; --rt-blue: #8caeff; --rt-violet: #b8a1ff; --rt-purple: #d5a5f5; --rt-gold: #f5cb79; min-width: 0; color: var(--text); }
@@ -6860,9 +6860,8 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
 .rt-ladder-controls .hm-seg > button { min-height: 36px; white-space: normal; }
 .rt-ladder-pill, .rt-evidence { display: inline-flex; align-items: center; gap: 4px; padding: 3px 7px; border: 1px solid var(--border-strong); border-radius: 20px; color: var(--text-2); font-size: 11px; line-height: 1.4; }
 .rt-evidence { white-space: nowrap; }
-.rt-evidence.is-prior { border-style: dashed; }
+.rt-evidence.is-estimated { border-style: dashed; }
 .rt-ladder-box .rt-burn-tag { color: var(--amber-text); background: var(--amber-soft); border-color: var(--amber-border); }
-.rt-ladder-box .rt-specialist { color: var(--rt-purple); border-color: var(--border-strong); }
 .rt-spot-clear { font: inherit; font-size: 12px; background: var(--accent-soft); color: var(--text); cursor: pointer; max-width: 100%; }
 .rt-spot-clear .mono { overflow-wrap: anywhere; min-width: 0; }
 .rt-comp-list { display: grid; gap: 12px; }
@@ -6872,10 +6871,21 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
 .rt-agent-link { min-height: 24px; border: 0; padding: 3px 0; background: none; color: var(--text); font-weight: 700; text-align: left; cursor: pointer; min-width: 0; overflow-wrap: anywhere; font-size: 12px; line-height: 1.5; }
 .rt-agent-link:hover { color: var(--accent-hover); text-decoration: underline; text-underline-offset: 3px; }
 .rt-comp-head .rt-agent-link { flex: 1 1 auto; font-size: 15px; }
-.rt-comp-score { display: flex; align-items: baseline; gap: 3px; flex: 0 0 auto; font-size: 28px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; color: var(--text-2); }
-.rt-comp-score small { font-size: 10px; font-weight: 500; color: var(--text-2); }
-.rt-comp-score.is-excellent { color: var(--green); }
-.rt-comp-score.is-strong { color: var(--rt-blue); }
+.rt-comp-score { display: flex; align-items: baseline; gap: 3px; flex: 0 0 auto; font-size: 28px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; color: var(--text); }
+.rt-comp-class { margin-top: 6px; color: var(--text-2); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.rt-evidence-heading { margin: 8px 0 -4px; color: var(--text-2); font-size: 12px; font-weight: 650; }
+/* Estimates stay readable but recede behind rated models. */
+.rt-comp-card.is-estimated { background: var(--surface-2); border-style: dashed; }
+.rt-comp-card.is-estimated .rt-comp-score, .rt-grid-candidate.is-estimated .rt-grid-score { color: var(--text-2); font-weight: 500; }
+.rt-pillar.is-estimated .rt-pillar-chart > span { opacity: .35; }
+.rt-pillar.is-estimated .rt-pillar-bottom > strong { color: var(--text-2); font-weight: 500; }
+.rt-grid-candidate.is-estimated .rt-agent-link { color: var(--text-2); font-weight: 500; }
+.rt-grid-score { color: var(--text); font-size: 13px; }
+.rt-grid-medal.is-plain { color: var(--text-2); font-size: 11px; }
+.rt-detail-ec { font-size: 13px; color: var(--text-2); }
+.rt-excluded { margin: 14px 0; }
+.rt-excluded h4 { margin: 0; font-size: 13px; }
+.rt-diag > .hm-seg { margin-top: 8px; }
 .rt-comp-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 10px 0 14px; }
 .rt-wins { color: var(--text-2); font-size: 11px; margin-inline-start: auto; }
 .rt-pillars { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); align-items: end; gap: 8px; }
@@ -6894,8 +6904,6 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
 .rt-pillar-frontier_l4 .rt-pillar-chart { height: 58px; }
 .rt-pillar-bottom { display: flex; align-items: center; justify-content: space-between; gap: 3px; flex-wrap: wrap; }
 .rt-pillar-bottom > strong { font-size: 20px; font-variant-numeric: tabular-nums; }
-.rt-pillar-rank { font-size: 10px; color: var(--text-2); background: var(--surface-3); border-radius: 4px; padding: 1px 4px; }
-.rt-pillar-rank.is-winner { color: var(--rt-pillar-color); }
 .rt-pillar-signal { min-height: 18px; display: flex; align-items: center; gap: 4px; font-size: 10px; color: var(--text-2); }
 .rt-pillar-signal .rt-evidence { padding: 0; border: 0; font-size: 10px; }
 :root[data-theme="light"] .rt-pillar-signal, :root[data-theme="light"] .rt-pillar-signal .rt-evidence { color: var(--text); opacity: 1; font-weight: 650; }
@@ -6996,7 +7004,6 @@ table.mx-table tfoot .subline { font-weight: 500; font-size: 12px; color: var(--
   .rt-comp-rank { font-size: 12px; }
   .rt-comp-head .rt-agent-link { font-size: 13px; flex-basis: 100px; }
   .rt-comp-score { font-size: 25px; }
-  .rt-comp-score small { font-size: 9px; }
   .rt-comp-badges { margin-bottom: 12px; }
   .rt-wins { margin-inline-start: 0; flex: 1 1 100%; }
   .rt-pillar { padding: 7px; }

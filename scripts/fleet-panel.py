@@ -361,16 +361,20 @@ def _evaluate_all_compat(budget_mod, snap: Dict[str, Any], *, overrides: Any, re
                          gate_pool: Any, now: float) -> Dict[str, Any]:
     """budget_mod.evaluate_all with raw_overrides so elapsed cooldowns surface as refresh_pending.
 
-    Tolerates a legacy evaluate_all that predates the raw_overrides keyword.
+    Also passes outstanding reservations, so displayed balances match what the next dispatch
+    can actually spend. Tolerates a legacy evaluate_all that predates either keyword.
     """
     kwargs: Dict[str, Any] = {"overrides": overrides, "reg_data": reg_data, "gate_pool": gate_pool, "now": now}
     try:
         params = inspect.signature(budget_mod.evaluate_all).parameters
         takes_raw = "raw_overrides" in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
+        takes_reservations = "reservations" in params
     except (TypeError, ValueError):
-        takes_raw = False
+        takes_raw = takes_reservations = False
     if takes_raw:
         kwargs["raw_overrides"] = _budget_raw_overrides(budget_mod)
+    if takes_reservations and callable(getattr(budget_mod, "load_reservations", None)):
+        kwargs["reservations"] = budget_mod.load_reservations()
     return budget_mod.evaluate_all(snap, **kwargs)
 
 
@@ -1546,6 +1550,7 @@ def _data_revision(budget_mod, reg_mod, gate_mod) -> Tuple[Tuple[str, int, int],
         os.path.join(budget_dir, 'main_outcomes.jsonl'),
         budget_mod._overrides_path(),
         budget_mod._snapshot_path(),
+        os.path.join(budget_dir, 'reservations.json'),
         os.path.join(budget_dir, 'cli-history-cache.json'),
         os.environ.get('AGY_TAXONOMY_PROPOSALS') or os.path.join(budget_dir, 'taxonomy-proposals.json'),
         os.path.expanduser(prices) if prices else budget_mod._config_path('prices.json', 'AGY_PRICES_FILE'),
@@ -5607,6 +5612,10 @@ def run_self_tests() -> int:
             tests.append(("transcript tail never follows symlink directory components",
                           _inspect_transcript_tail(brain_dir, "tail-cases") == (False, "", [])))
 
+            def evaluated(saved_policy):
+                """Saved policy as routing evaluates it: a legacy live_engine never changes the EC ranker."""
+                return dict(saved_policy, live_engine='expected_cost')
+
             # Phase 2 routing reads only cached files, even with stale/missing telemetry.
             snapshot_path = os.path.join(bdir, 'snapshot.json')
             routing_snapshot = _load_json_safe(snapshot_path, {})
@@ -5618,8 +5627,14 @@ def run_self_tests() -> int:
                               c_routing == 200 and routing['ok'] and routing['simulate_no_burn'] is False
                               and set(routing['roles']) == {'scout', 'fast-task', 'project-coding', 'review', 'advisor'}
                               and routing['role_order'] == list(srv.routing_mod.ROLES)
+                              and routing['live_engine'] == 'expected_cost'
+                              # Qualified pairs are ranked; quality-excluded ones stay visible only as exclusions.
                               and all(role['candidates'] and role['gated_out']
-                                      and all(set(role[engine]['ranked']) == {c['pair_id'] for c in role['candidates']}
+                                      and role['ec']['ranked'] == [c['pair_id'] for c in role['decision']['ordered_candidates']]
+                                      and {c['pair_id'] for c in role['candidates']} - set(role['ec']['ranked'])
+                                      == {c['pair_id'] for c in role['gated_out'] if c['reason'] == 'quality_envelope'}
+                                      and all(set(role[engine]['ranked']) == {c['pair_id'] for c in role['candidates']
+                                                                              if c['qualification_status'] == 'qualified'}
                                               and role[engine]['winner'] in role[engine]['ranked']
                                               and role[engine]['diff_sentence'] for engine in ('ec', 'loss'))
                                       and all('total' in c['ec'] and 'total' in c['loss'] for c in role['candidates'])
@@ -5630,7 +5645,13 @@ def run_self_tests() -> int:
                               and routing['specialty_catalog']['long-context-synthesis']['requires'] == ['long_ctx_1m']
                               and routing['timeout_model']['kind'] == 'gamma_exponential'
                               and all(role['selected_specialty'] is None and not role['authority_available']
-                                      and not role['specialty_fallback'] and role['unconstrained_winner'] == role['auto_winner']
+                                      and not role['specialty_fallback']
+                                      # A near-tie winner may cost slightly more than the raw EC minimum.
+                                      and 0 <= min(c['expected_cost'] for c in role['candidates']
+                                                   if c['pair_id'] == role['auto_winner'])
+                                      - min(c['expected_cost'] for c in role['candidates']
+                                            if c['pair_id'] == role['unconstrained_winner'])
+                                      <= role['decision']['near_tie_band'] + 1e-9
                                       and all(isinstance(c['specialty_authorities'], list) and not c['authority_match']
                                               and c['duration_model']['kind'] == 'gamma_exponential'
                                               and c['effective_deadline_s'] == role['deadline_s']
@@ -5707,7 +5728,7 @@ def run_self_tests() -> int:
                     patch.object(srv, 'maybe_auto_refresh',
                                  side_effect=AssertionError('ladder scheduled refresh')):
                 c_lad, lad_get = http_req(base + '/api/routing/ladder')
-                tests.append(('GET /api/routing/ladder returns 200 comprehensive 4x5 ladder without collectors',
+                tests.append(('GET /api/routing/ladder returns 200 evidence-aware 4x5 ladder without collectors',
                               c_lad == 200 and lad_get['ok'] is True and lad_get['simulate_no_burn'] is False
                               and [t['id'] for t in lad_get['tiers']] == ['L1', 'L2', 'L3', 'L4']
                               and set(lad_get['grid']) == {'L1', 'L2', 'L3', 'L4'}
@@ -5715,9 +5736,34 @@ def run_self_tests() -> int:
                                       for t in ('L1', 'L2', 'L3', 'L4'))
                               and lad_get['grid']['L1']['review']['applicable'] is False
                               and lad_get['grid']['L2']['review']['applicable'] is False
-                              and abs(sum(lad_get['weights'].values()) - 1.0) < 1e-9
+                              and all(a['total_cells'] == 11 and 'live_score' not in a for a in lad_get['agents'])
                               and len(lad_get['agents']) > 0
                               and bool(json.dumps(lad_get, allow_nan=False))))
+                equal_cells = []
+                for tier_id, role_id in (('L1', 'scout'), ('L2', 'project-coding'), ('L3', 'review'), ('L4', 'advisor')):
+                    cli_plan = srv.routing_mod.plan_for_role(
+                        srv.budget_mod, srv.reg_mod, role_id, complexity_tier=tier_id, live_fx=srv.get_live_fx())
+                    cell = lad_get['grid'][tier_id][role_id]
+                    sliced = http_req(base + '/api/routing?complexity_tier=' + tier_id)[1]['roles'][role_id]
+                    cli_order = [c['pair_id'] for c in cli_plan['decision']['ordered_candidates']]
+                    equal_cells.append(bool(cli_order) and cell['ordered_pair_ids'] == cli_order == sliced['ec']['ranked']
+                                       and cell['winner']['pair_id'] == cli_order[0]
+                                       and [c['pair_id'] for c in cell['candidates']]
+                                       == [pid for pid in cli_order if pid in {c['pair_id'] for c in cell['candidates']}]
+                                       and not set(cli_order) & {pid for row in cell['excluded'] for pid in row['pair_ids']}
+                                       and {pid: row['reason'] for row in cell['excluded'] for pid in row['pair_ids']}
+                                       == cli_plan['decision']['excluded_reasons'])
+                tests.append(('Dispatch Now, EC Breakdown and the CLI plan agree on order, winner and exclusions',
+                              len(equal_cells) == 4 and all(equal_cells)))
+                tests.append(('U01/U02 unrated agents are marked estimated below rated ones and coverage stays a plain count',
+                              all(row['evidence_group'] == 'estimated' or row['local_rated_count'] > 0
+                                  for a in lad_get['agents'] for row in a['cells'].values())
+                              and all([row['evidence_group'] == 'estimated' for row in cell['reliability']]
+                                      == sorted(row['evidence_group'] == 'estimated' for row in cell['reliability'])
+                                      for tier_cells in lad_get['grid'].values() for cell in tier_cells.values())
+                              and all(a['covered_cells'] == len(a['cells']) for a in lad_get['agents'])
+                              and [a['agent_id'] for a in lad_get['agents']]
+                              == lad_get['reliability_order']['project-coding']))
                 c_lad_sim, lad_sim = http_req(base + '/api/routing/ladder?simulate_no_burn=1&conv_id=ladder-conv-1')
                 c_lad_0, lad_0 = http_req(base + '/api/routing/ladder?simulate_no_burn=0')
                 tests.append(('GET /api/routing/ladder honors simulate_no_burn=1 and =0',
@@ -5746,7 +5792,7 @@ def run_self_tests() -> int:
                 tests.append(('POST /api/routing/ladder returns 200 for empty body and valid draft policy',
                               c_lad_post == 200 and lad_post['ok'] is True and lad_post['simulate_no_burn'] is False
                               and c_lad_post_draft == 200 and lad_post_draft['ok'] is True
-                              and lad_post_draft['live_engine'] == 'expected_loss'
+                              and lad_post_draft['live_engine'] == 'expected_cost'  # legacy drafts cannot switch the ranker
                               and lad_post_draft['simulate_no_burn'] is True))
 
                 preview_body = {'policy': {'auto_trial': {'bonus_usd': 0.4}, 'burn_guard': {'mode': 'off'}}}
@@ -5787,8 +5833,8 @@ def run_self_tests() -> int:
             routing_patch = {'mode': 'manual', 'live_engine': 'expected_loss', 'blind_spot_review': True,
                              'auto_trial': {'enabled': False, 'roles': ['fast-task'], 'max_n': 3,
                                             'bonus_usd': 0.2, 'bonus_loss': 4.0, 'exclude_agents': ['codex']},
-                             'role_overrides': {'project-coding': {'pin': 'k3:xhigh', 'escalate_to': 'sol',
-                                                                  'specialty': 'long-context-synthesis',
+                             'role_overrides': {'project-coding': {'pin': 'sol2:max', 'escalate_to': 'sol',
+                                                                  'specialty': 'backend-systems',
                                                                   'deadline_s': 180.0, 'timeout_s': 240.0}}}
             with patch.object(srv.budget_mod, 'collect_live_snapshot', side_effect=AssertionError('routing POST started collectors')) as collectors:
                 c_saved, saved_routing = http_req(base + '/api/routing/config', 'POST', routing_patch, {'Origin': base})
@@ -5797,31 +5843,42 @@ def run_self_tests() -> int:
                           c_saved == 200 and set(saved_routing) == {'ok', 'policy', 'routing'} and saved_routing['ok']
                           and policy['mode'] == 'manual' and policy['live_engine'] == 'expected_loss'
                           and policy['blind_spot_review'] is True and policy['auto_trial'] == routing_patch['auto_trial']
-                          and policy['role_overrides']['project-coding'] == {'pin': 'k3:xhigh', 'pin_set_at': fixed_now,
+                          and policy['role_overrides']['project-coding'] == {'pin': 'sol2:max', 'pin_set_at': fixed_now,
                                                                             'escalate_to': 'sol', 'cooldown_fallback': None,
-                                                                            'specialty': 'long-context-synthesis',
+                                                                            'specialty': 'backend-systems',
                                                                             'deadline_s': 180.0, 'timeout_s': 240.0}
                           and _load_json_safe(routing_path, None) == policy
                           and os.stat(routing_path).st_mode & 0o777 == 0o600))
             tests.append(('POST routing config returns updated routing and pinned resolution without collectors',
-                          c_saved == 200 and saved_routing['routing']['policy'] == policy
+                          c_saved == 200 and saved_routing['routing']['policy'] == evaluated(policy)
                           and saved_routing['routing']['mode'] == 'manual'
-                          and saved_routing['routing']['live_engine'] == 'expected_loss'
-                          and saved_routing['routing']['roles']['project-coding']['winner']['pair_id'] == 'k3:xhigh'
+                          and saved_routing['routing']['live_engine'] == 'expected_cost'
+                          and saved_routing['routing']['roles']['project-coding']['winner']['pair_id'] == 'sol2:max'
+                          and saved_routing['routing']['roles']['project-coding']['auto_winner'] != 'sol2:max'
                           and saved_routing['routing']['roles']['project-coding']['winner']['source'] == 'pin'
                           and not collectors.called and bool(json.dumps(saved_routing, allow_nan=False))))
             c_roundtrip, routing_roundtrip = http_req(base + '/api/routing')
             post_role = saved_routing['routing']['roles']['project-coding']
             tests.append(('POST routing config persists specialty and timeout overrides, reflected in subsequent GET authority routing',
-                          c_saved == c_roundtrip == 200 and routing_roundtrip['policy'] == policy
+                          c_saved == c_roundtrip == 200 and routing_roundtrip['policy'] == evaluated(policy)
                           and routing_roundtrip['roles']['project-coding'] == post_role
-                          and post_role['selected_specialty'] == 'long-context-synthesis'
+                          and post_role['selected_specialty'] == 'backend-systems'
                           and post_role['authority_available'] and not post_role['specialty_fallback']
                           and post_role['winner']['authority_match']
                           and all(c['effective_deadline_s'] == 180.0 and c['effective_timeout_s'] == 240.0
-                                  and c['capabilities']['long_ctx_1m'] for c in post_role['candidates'])
+                                  for c in post_role['candidates'])
                           and all(next(c for c in post_role['candidates'] if c['pair_id'] == post_role[engine]['winner'])['authority_match']
                                   for engine in ('ec', 'loss'))))
+            c_blocked, blocked_pin = http_req(base + '/api/routing/preview', 'POST', {'policy': {'role_overrides': {
+                'project-coding': {'pin': 'k3:xhigh', 'specialty': 'long-context-synthesis'}}}}, {'Origin': base})
+            blocked_role = blocked_pin['routing']['roles']['project-coding']
+            tests.append(('pin outside the quality envelope is reported as blocked with its reason, never silently ranked',
+                          c_blocked == 200 and blocked_role['winner']['source'] == 'pin_blocked_gate'
+                          and blocked_role['winner']['pinned_pair_id'] == 'k3:xhigh'
+                          and blocked_role['winner']['pinned_unavailable_reason'] == 'quality_envelope'
+                          and 'k3:xhigh' not in blocked_role['ec']['ranked']
+                          and all(c['capabilities']['long_ctx_1m'] for c in blocked_role['candidates'])
+                          and _load_json_safe(routing_path, None) == policy))
             catalog_before = _load_json_safe(routing_path, None)
             custom_role_body = dict(id='data-audit', label='Data Audit', description='Read-only data review',
                                     mode='read-only', min_tier=3, deadline_s=150, inherit_from='review')
@@ -5831,7 +5888,8 @@ def run_self_tests() -> int:
                 tests.append(('POST routing roles saves a normalized custom role and returns its live routing under the write lock',
                               c_role == 200 and set(role_saved) == {'ok', 'role_id', 'policy', 'routing'}
                               and role_saved['ok'] and role_saved['role_id'] == 'data-audit'
-                              and role_saved['policy'] == role_saved['routing']['policy'] == _load_json_safe(routing_path, None)
+                              and evaluated(role_saved['policy']) == role_saved['routing']['policy']
+                              and role_saved['policy'] == _load_json_safe(routing_path, None)
                               and role_saved['policy']['custom_roles']['data-audit']['wait_usd_per_min'] == 0.25
                               and role_saved['policy']['custom_roles']['data-audit']['bad_outcome_usd'] == 2.0
                               and role_saved['routing']['roles']['data-audit']['is_custom']
@@ -5840,7 +5898,8 @@ def run_self_tests() -> int:
                 tests.append(('POST routing specialties saves explicit authorities and exposes the custom catalog entry',
                               c_spec == 200 and set(spec_saved) == {'ok', 'specialty_id', 'policy', 'routing'}
                               and spec_saved['ok'] and spec_saved['specialty_id'] == 'data-ops'
-                              and spec_saved['policy'] == spec_saved['routing']['policy'] == _load_json_safe(routing_path, None)
+                              and evaluated(spec_saved['policy']) == spec_saved['routing']['policy']
+                              and spec_saved['policy'] == _load_json_safe(routing_path, None)
                               and spec_saved['routing']['specialty_catalog']['data-ops'] ==
                               dict(label='Data Ops', requires=['web_search'], authority_agents=['sol'], is_custom=True)))
                 c_update, updated_role = http_req(base + '/api/routing/roles', 'POST',
@@ -5870,7 +5929,8 @@ def run_self_tests() -> int:
                               and 'data-audit' not in role_deleted['policy']['custom_roles']
                               and 'data-audit' not in role_deleted['policy']['role_overrides']
                               and 'data-audit' not in role_deleted['routing']['roles']
-                              and role_deleted['policy'] == role_deleted['routing']['policy'] == catalog_before
+                              and role_deleted['policy'] == catalog_before
+                              and role_deleted['routing']['policy'] == evaluated(catalog_before)
                               and not catalog_collect.called))
             proposal_url = base + '/api/routing/proposals'
             proposal_body = dict(kind='specialty', id='etl-work', spec=dict(
@@ -5899,7 +5959,8 @@ def run_self_tests() -> int:
                           and prop_update['proposal']['sample_count'] == 6
                           and set(prop_approve) == {'ok', 'approved', 'policy', 'routing'}
                           and prop_approve['approved']['spec'] == prop_update['proposal']['spec']
-                          and prop_approve['policy'] == _load_json_safe(routing_path, None) == prop_get['policy']
+                          and prop_approve['policy'] == _load_json_safe(routing_path, None)
+                          and prop_get['policy'] == evaluated(prop_approve['policy'])
                           and prop_get['specialty_catalog']['etl-work']['label'] == 'ETL / SQL'
                           and prop_get['taxonomy_proposals']['pending'] == []))
             role_proposal = dict(kind='role', id='etl-review', spec=dict(
@@ -6114,7 +6175,7 @@ def run_self_tests() -> int:
                                        {'role_overrides': {'project-coding': {'escalate_to': 'astra'}},
                                         'auto_trial': {'enabled': True}}, {'Origin': base})
             tests.append(('POST routing config merges nested patches without clearing pins or trial settings',
-                          c_patch == 200 and patched['policy']['role_overrides']['project-coding']['pin'] == 'k3:xhigh'
+                          c_patch == 200 and patched['policy']['role_overrides']['project-coding']['pin'] == 'sol2:max'
                           and patched['policy']['role_overrides']['project-coding']['pin_set_at'] == fixed_now
                           and patched['policy']['role_overrides']['project-coding']['escalate_to'] == 'astra'
                           and patched['policy']['auto_trial'] == dict(routing_patch['auto_trial'], enabled=True)))
@@ -6278,7 +6339,7 @@ def run_self_tests() -> int:
                     {'pool_economics': {'kimi': {'monthly_usd': 25, 'resets_per_month': 4.33}}}, {'Origin': base})
                 c_econ_get, econ_get = http_req(base + '/api/routing')
                 tests.append(('POST economics per-pool patches deep-merge other pools and fields and round-trip through GET',
-                              c_econ_patch == c_econ_get == 200 and econ_get['policy'] == econ_patched['policy']
+                              c_econ_patch == c_econ_get == 200 and econ_get['policy'] == evaluated(econ_patched['policy'])
                               and econ_get['economics'] == econ_patched['routing']['economics']
                               and econ_get['policy']['usd_cny_rate'] == 7.6
                               and econ_get['policy']['pool_economics']['kimi'] == dict(
@@ -8798,6 +8859,26 @@ def run_self_tests() -> int:
                               and any(w.get("label") == "cache-probe" for w in worker_ov["workers"])
                               and not any(w.get("label") == "cache-probe" for w in viewer_ov["workers"])))
 
+                # Another process reserving quota must show up without waiting for the overview TTL.
+                kimi_before = next(r for r in viewer_ov["budget"]["rows"] if r["pool"] == "kimi")
+                holder = {"canonical_pool_id": "kimi", "pool": "kimi", "agent_id": "k3", "state": "active",
+                          "created_at": clock.return_value, "usage_known": True,
+                          "estimated_window_usage": {"wk_pct": 7.0, "h5_pct": 11.0}}
+                reservations_file = os.path.join(bdir, "reservations.json")
+                try:
+                    with patch.object(srv.budget_mod, "_reservation_release_reason", return_value=None):
+                        _atomic_write_json(reservations_file, {"version": 1, "reservations": {"probe": holder}})
+                        _, reserved_ov = http_req(base + "/api/overview")
+                finally:
+                    os.unlink(reservations_file)
+                kimi_held = next(r for r in reserved_ov["budget"]["rows"] if r["pool"] == "kimi")
+                tests.append(("overview reports reservation-adjusted remaining quota next to the provider reading",
+                              kimi_before["reserved_wk_pct"] == 0.0 and kimi_held["reserved_wk_pct"] == 7.0
+                              and kimi_held["weekly_rem_pct"] == kimi_before["weekly_rem_pct"]
+                              and kimi_held["weekly_eff_rem_pct"] == kimi_before["weekly_rem_pct"] - 7.0
+                              and kimi_held["window_5h_eff_rem_pct"] == kimi_before["window_5h_rem_pct"] - 11.0
+                              and kimi_held["in_flight_pool_count"] == 1))
+
                 # A frozen revision proves the explicit clear, not the file stat, exposes each edit.
                 with patch(__name__ + "._data_revision", return_value=()):
                     srv.clear_response_cache()
@@ -8805,13 +8886,16 @@ def run_self_tests() -> int:
                     http_req(base + "/api/gate", "POST", {"action": "set_only", "agents": ["muse"], "duration": "24h"},
                              {"Origin": base})
                     _, gate_after = http_req(base + "/api/overview")
-                    engine_before = http_req(base + "/api/routing")[1]["live_engine"]
-                    engine_new = "expected_loss" if engine_before == "expected_cost" else "expected_cost"
-                    c_config, _ = http_req(base + "/api/routing/config", "POST", {"live_engine": engine_new}, {"Origin": base})
-                    engine_after = http_req(base + "/api/routing")[1]["live_engine"]
-                    ladder_after = http_req(base + "/api/routing/ladder")[1]["live_engine"]
+                    routing_before = http_req(base + "/api/routing")[1]
+                    ladder_before = http_req(base + "/api/routing/ladder")[1]
+                    denied_aid = ladder_before["agents"][0]["agent_id"]
+                    c_config, _ = http_req(base + "/api/routing/config", "POST", {
+                        "live_engine": "expected_loss",
+                        "deny_agents": [*routing_before["policy"]["deny_agents"], denied_aid]}, {"Origin": base})
+                    routing_after = http_req(base + "/api/routing")[1]
+                    ladder_after = http_req(base + "/api/routing/ladder")[1]
                     kept = len(srv.response_cache._entries)
-                    http_req(base + "/api/routing/preview", "POST", {"policy": {"live_engine": engine_before}}, {"Origin": base})
+                    http_req(base + "/api/routing/preview", "POST", {"policy": {"deny_agents": []}}, {"Origin": base})
                     http_req(base + "/api/routing/config", "POST", {}, {"Origin": "https://evil.example"})
                     kept_after_reads = len(srv.response_cache._entries)
                     cleared = []
@@ -8827,7 +8911,11 @@ def run_self_tests() -> int:
                 tests.append(("mutating endpoints clear the response cache before replying",
                               (gate_before["gate"]["active_focus"] or {}).get("agents") != ["muse"]
                               and gate_after["gate"]["active_focus"]["agents"] == ["muse"]
-                              and c_config == 200 and engine_after == ladder_after == engine_new
+                              and c_config == 200 and denied_aid not in routing_before["policy"]["deny_agents"]
+                              and denied_aid in routing_after["policy"]["deny_agents"]
+                              and denied_aid not in {a["agent_id"] for a in ladder_after["agents"]}
+                              # Saving a legacy engine preference never switches the authoritative ranker.
+                              and routing_after["live_engine"] == ladder_after["live_engine"] == "expected_cost"
                               and len(cleared) == 6 and all(cleared)))
                 tests.append(("draft previews and rejected cross-origin writes keep the response cache warm",
                               kept_after_reads == kept > 0))

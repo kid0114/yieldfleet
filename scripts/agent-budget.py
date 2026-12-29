@@ -3964,6 +3964,7 @@ def _display_rows(ev: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int, int]:
             "weekly_opportunity": info.get("weekly_opportunity"),
             "five_hour_guard": info.get("five_hour_guard"),
             "pool_lambda": info.get("pool_lambda"),
+            "reset_bucket": info.get("reset_bucket"),
             "weekly_hours_left": info.get("weekly_hours_left"),
             "weekly_expired": bool(info.get("weekly_expired")),
             "window_5h_expired": bool(info.get("window_5h_expired")),
@@ -4124,49 +4125,77 @@ def render_budget_card(ev: Dict[str, Any], *, markdown: bool = False) -> str:
 
 
 def render_budget_brief(ev: Dict[str, Any]) -> str:
-    """Render exact 1-line cache-safe pull signal for agy (`aw budget --brief`)."""
+    """One-line pool economics, with weekly opportunity independent of admission guards."""
     rows, _, _ = _display_rows(ev)
     age_s = fmt_age(ev["age_sec"])
     stale_prefix = "⚠stale " if ev["stale"] else ""
 
-    exp_parts: List[str] = []
-    ok_names: List[str] = []
-    cd_names: List[str] = []
-    conserve_names: List[str] = []
+    def sort_key(r):
+        lam = r["pool_lambda"] if _finite_num(r["pool_lambda"]) else 1.0
+        bucket = r["reset_bucket"] if _finite_num(r["reset_bucket"]) else 3.5
+        hours = r["weekly_hours_left"] if _finite_num(r["weekly_hours_left"]) else 999.0
+        rem = r["weekly_eff_rem_pct"]
+        if not _finite_num(rem):
+            rem = r["weekly_rem_pct"] if _finite_num(r["weekly_rem_pct"]) else 0.0
+        unavailable = r["gated"] or r["state"] == "COOLDOWN" or r["allowance_unavailable"]
+        return (unavailable, round(lam, 2), bucket, hours, -rem, r["pool"])
 
+    rows.sort(key=sort_key)
+    segs: List[str] = []
     for r in rows:
-        short_name = "gpt" if r["label"].startswith("gpt") else ("agy" if r["is_hub"] else r["pool"])
+        # Keep canonical display pool ids: collapsing all GPT pools to "gpt" hides independent budgets.
+        short_name = r["pool"]
+        unavailable = r["gated"] or r["state"] == "COOLDOWN" or r["allowance_unavailable"]
+        expiring = r["weekly_opportunity"] == "EXPIRING_SURPLUS" or r["state"] == "EXPIRING_SURPLUS"
+        wk_rem = r["weekly_eff_rem_pct"]
+        if not _finite_num(wk_rem):
+            wk_rem = r["weekly_rem_pct"]
+        wk = f"{wk_rem:.0f}%" if _finite_num(wk_rem) else "?"
+        hours = r["weekly_hours_left"]
+        rst = fmt_duration_compact(hours * 3600) if _finite_num(hours) and hours > 0 else "?"
+        h5_rem = r["window_5h_eff_rem_pct"]
+        if not _finite_num(h5_rem):
+            h5_rem = r["window_5h_rem_pct"]
+        h5 = f"{h5_rem:.0f}%" if _finite_num(h5_rem) else "?"
+        lam = f"{r['pool_lambda']:.2f}" if _finite_num(r["pool_lambda"]) and not unavailable else "—"
+
+        states = []
+        if expiring:
+            states.append("EXPIRING")
+        elif r["weekly_opportunity"] == "DEFICIT":
+            states.append("DEFICIT")
+        if not _finite_num(hours) or hours <= 0:
+            states.append("RESET_UNKNOWN")
+        if r["state"] == "CONSERVE" or r["five_hour_guard"] == "CONSERVE":
+            states.append("CONSERVE")
+        elif r["burst_guarded"] or r["five_hour_guard"] == "BURST_GUARDED":
+            states.append("BURST_GUARDED")
+        elif r["five_hour_guard"] == "UNVERIFIED":
+            states.append("5H_UNVERIFIED")
+        if r["state"] == "COOLDOWN":
+            states.append("COOLDOWN")
+        if r["allowance_unavailable"]:
+            states.append("UNAVAILABLE")
         if r["gated"]:
-            continue
-        if r["glyph"] == "▲":
-            wk = f"{r['weekly_rem_pct']:.0f}%" if isinstance(r["weekly_rem_pct"], (int, float)) else "?"
-            rst = fmt_duration_compact(r["weekly_hours_left"] * 3600) if isinstance(r["weekly_hours_left"], (int, float)) else "?"
+            states.append("GATED")
+        if not states:
+            states.append("NORMAL")
+
+        if expiring and not unavailable:
             ag = ",".join(r["agents"]) if r["agents"] else short_name
             rc = f" +{r['reset_credits_count']}↺" if r["reset_credits_count"] > 0 else ""
             ann = f" ann{fmt_duration_compact(r['extra_reset_hours_left'] * 3600)}" if r["announced_reset"] else ""
-            exp_parts.append(f"▲{short_name} {wk}↻{rst}{rc}{ann}({ag})")
-        elif r["state"] == "COOLDOWN":
-            cd_names.append(f"⊘{short_name}")
-        elif r["state"] == "CONSERVE":
-            conserve_names.append(short_name)
+            head = f"▲{short_name} {wk}↻{rst}{rc}{ann}({ag})"
         else:
-            ok_names.append(short_name)
+            head = f"⊘{short_name}" if unavailable else f"{short_name} ok"
+            head += f" {wk}↻{rst}"
+        segs.append(f"{head} 5h={h5} λ={lam} {'/'.join(states)}")
 
     gate_rule = _normalize_gate_rule(ev.get("gate_rule") or ev.get("gate_pool"))
     if gate_rule:
         only_s = f"{gate_rule['mode']}:{','.join(gate_rule['agents'])}"
     else:
         only_s = "only:off"
-
-    segs: List[str] = []
-    if exp_parts:
-        segs.append(" ".join(exp_parts))
-    if ok_names:
-        segs.append(" ".join(ok_names) + " ok")
-    if conserve_names:
-        segs.append("conserve:" + ",".join(conserve_names))
-    if cd_names:
-        segs.append(" ".join(cd_names))
     segs.append(only_s)
     pending = sorted(pk for pk, info in (ev.get("pools") or {}).items()
                      if isinstance(info, dict) and info.get("refresh_pending"))
@@ -10098,6 +10127,45 @@ def _run_self_tests(real_codex_wham=None) -> int:
         and "⚠ stale" in card_stale and "Burn first:" not in card_stale
         and "\n" not in brief and brief.startswith("[budget 2m]") and "▲kimi" in brief and "⊘grok" in brief,
     ))
+
+    # Brief ordering is economic, not a regrouping by opportunity or guard labels.
+    brief_specs = [
+        ("cheap", 0.50, 7.0, 90.0, 70.0, "NORMAL"),
+        ("bucket-first", 1.001, 1.0, 80.0, 70.0, "NORMAL"),
+        ("hours-first", 1.002, 2.0, 60.0, 70.0, "NORMAL"),
+        ("more-quota", 1.003, 2.0, 70.0, 90.0, "NORMAL"),
+        ("tie-a", 1.004, 2.0, 70.0, 80.0, "NORMAL"),
+        ("tie-z", 1.001, 2.0, 70.0, 80.0, "NORMAL"),
+        ("unknown", 1.0, 3.5, None, 80.0, "NORMAL"),
+        ("guarded", 1.49, 7.0, 44.0, 64.0, "NORMAL"),
+        ("conserving", 2.6, 7.0, 44.0, 64.0, "CONSERVE"),
+        ("unavailable", 0.1, 0.0, 12.0, 50.0, "NORMAL"),
+        ("cooled", 0.2, 0.0, 12.0, 1.0, "COOLDOWN"),
+    ]
+    brief_pools = {}
+    for pk, lam, bucket, hours, rem, state in reversed(brief_specs):
+        brief_pools[pk] = {
+            "pool_lambda": lam, "reset_bucket": bucket, "weekly_hours_left": hours,
+            "weekly_eff_rem_pct": rem, "weekly_rem_pct": 100.0, "state": state,
+            "window_5h_eff_rem_pct": 34.0 if pk == "guarded" else 90.0,
+            "weekly_opportunity": "EXPIRING_SURPLUS" if pk in ("guarded", "conserving") else "NORMAL",
+            "five_hour_guard": "BURST_GUARDED" if pk == "guarded" else "CLEAR",
+            "allowance_unavailable": pk == "unavailable",
+        }
+    brief_ev = dict(ev_open, pools=brief_pools, gate_rule=None, gate_pool=None)
+    before_brief = json.dumps(brief_ev, sort_keys=True)
+    ordered_brief = render_budget_brief(brief_ev)
+    brief_positions = [ordered_brief.index(pk) for pk, *_ in brief_specs]
+    tests.append(("brief sorts by rounded lambda, reset bucket, hours, effective quota and pool id; unavailable last",
+                  brief_positions == sorted(brief_positions)))
+    tests.append(("brief independently shows expiring weekly opportunity under burst and conservation guards",
+                  "▲guarded 64%↻" in ordered_brief and "EXPIRING/BURST_GUARDED" in ordered_brief
+                  and "▲conserving 64%↻" in ordered_brief and "EXPIRING/CONSERVE" in ordered_brief
+                  and "5h=34%" in ordered_brief))
+    tests.append(("brief exposes unknown reset and cooldown without mutating machine-readable evaluation",
+                  "RESET_UNKNOWN" in ordered_brief and "⊘cooled" in ordered_brief
+                  and "COOLDOWN" in ordered_brief and "UNAVAILABLE" in ordered_brief
+                  and "\n" not in ordered_brief and json.dumps(brief_ev, sort_keys=True) == before_brief))
 
     ev_expired = evaluate_all({"collected_at": base_now - 30, "pools": {"kimi": expired_week}}, now=base_now)
     expired_rows, _, _ = _display_rows(ev_expired)

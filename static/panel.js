@@ -5,9 +5,14 @@
   // English phrases are stable translation keys; placeholders keep identifiers untouched.
   const I18N = { zh: {
     "Local control panel": "本地控制台", "Fleet sections": "控制台分区",
-    "Overall Score": "综合评分", "Comprehensive Score": "综合评分", "Dispatch Ladder": "阶梯网格", "EC Breakdown": "明细拆解",
+    "Reliability": "可靠度", "Confidence-adjusted reliability": "置信校正可靠度", "Dispatch Now": "即时调度", "Dispatch Ladder": "阶梯网格", "EC Breakdown": "明细拆解",
     "Routing visualization": "路由可视化", "Routing rankings": "路由评分排名",
-    "Observed (n≥1)": "仅实测", "Live (+Burn)": "实时含临期", "Intrinsic": "纯实力原分",
+    "Rated only": "仅有评级", "Established": "充分实测", "Provisional": "初步实测", "Est.": "估算", "Not assessed": "未评估",
+    "Task class": "任务类别", "Modeled risk-adjusted EC": "建模风险调整 EC", "Excluded": "已排除",
+    "Modeled estimate, not a provider invoice.": "模型估算值，并非服务商账单。",
+    "near-tie EC; #1 won on reset horizon / Loss": "EC 几乎打平；第一名凭重置周期 / Loss 胜出",
+    "Diagnostics: Expected Loss": "诊断：期望损失 (Loss)", "Breakdown metric": "拆解指标",
+    "Loss is a secondary diagnostic. It never changes which model is dispatched.": "Loss 仅为辅助诊断指标，不会改变实际调度的模型。",
     "Spotlight agent": "聚光灯", "Clear spotlight": "清除聚光灯", "Near tie": "几乎打平",
     "Loading dispatch ladder…": "正在加载调度阶梯…", "Retry ladder": "重试阶梯",
     "Why #2 lost to #1": "第二名为何不敌第一名", "Quota / Cash (pre-burn)": "配额 / 现金（抵扣前）", "Trial Credit": "试用抵扣",
@@ -121,14 +126,14 @@
     "Overrides NotificationTimeoutSeconds via PreToolUse.": "通过 PreToolUse 覆盖 NotificationTimeoutSeconds。",
     "Default (70-100s)": "默认（70–100s）", "25 seconds": "25 秒", "45 seconds": "45 秒", "80 seconds": "80 秒",
     "120 seconds": "120 秒", "{count} seconds": "{count} 秒", "Off (0-token workers)": "关闭（零 Token 进程）", "Save": "保存",
-    "Routing policy & dual-engine scoring": "路由策略与双引擎评分", "Loading Phase 2 multi-parameter routing evaluation…": "加载第二阶段多参数路由评估…",
+    "Routing policy & expected-cost ranking": "路由策略与期望成本排序", "Loading Phase 2 multi-parameter routing evaluation…": "加载第二阶段多参数路由评估…",
     "Discard": "放弃修改", "Save policy": "保存策略", "Mode": "模式", "Routing mode": "路由模式",
-    "Guided": "引导", "Manual": "手动", "Live engine": "当前引擎", "Live scoring engine": "当前评分引擎",
+    "Guided": "引导", "Manual": "手动",
     "Burn guard": "Burn 检查官", "Burn inspector guard": "Burn 约束检查官", "Shadow": "影子观测",
     "Auto-Trial": "自动试用", "(scout / fast-task)": "（scout / fast-task）", "Cross-family review": "跨模型家族审查",
     "Auto-Trial exclusions": "自动试用排除名单", "Action role": "任务角色", "Active recommendation": "当前推荐",
     "Pin override": "手动固定", "Error escalation": "出错升级", "Cooldown fallback": "冷却回退",
-    "Loading routing roles…": "加载路由角色…", "Select a role": "选择角色", "Preview scorer": "预览评分引擎",
+    "Loading routing roles…": "加载路由角色…", "Select a role": "选择角色",
     "Control complexity tier": "路由控制复杂度等级",
     "Pooled 30-day routing with each role's own tier gate": "近 30 天合并样本，各职能沿用自身段位门禁",
     "L1 slice · Tier 1+ executors": "L1 切片 · Tier 1+ 执行者",
@@ -176,7 +181,6 @@
     "No eligible candidates for this role under current gates.": "当前限制下，此角色无可用候选。",
     "est {time}": "预计 {time}", "on-time": "按时通过", "clean": "一次通过", "esc → {agent}": "升级 → {agent}",
     "trial": "试用抵扣", "Gated out ({count} agents)": "已排除（{count} 个代理）", "Routing unavailable: {error}": "路由不可用：{error}",
-    "Mode: {mode} · Live engine: {engine} · EC vs Loss agree on {agreed}/{roles} roles · 30d empirical + tier priors": "模式：{mode} · 当前引擎：{engine} · EC 与 Loss 在 {agreed}/{roles} 个角色上一致 · 近 30 天实测 + 等级先验",
     "({count} excluded from automatic low-risk trials)": "（{count} 个代理不参与低风险自动试用）",
     "Auto (best)": "自动（最优）", "{pair} (gated)": "{pair}（已排除）", "Default ({agent})": "默认（{agent}）",
     "Auto fallback": "自动回退", "Pin cooldown → fallback": "固定项冷却 → 回退", "Pin blocked ({reason})": "固定项受限（{reason}）",
@@ -343,8 +347,6 @@
     "Routing mode": "路由模式",
     "Custom": "自定义",
     "Manual": "手动",
-    "Live engine": "生效引擎",
-    "Live scoring engine": "实时生效评分引擎",
     "(scout / fast-task)": "（快查 / 轻任务）",
     "Cross-family review": "跨家族盲区审查",
     "Action role": "动作职能",
@@ -806,20 +808,20 @@
     },
     {
       id: "control-routing",
-      title: { en: "Routing policy & dual-engine scoring", zh: "路由策略与双引擎评分" },
+      title: { en: "Routing policy & expected-cost ranking", zh: "路由策略与期望成本排序" },
       body: {
-        en: `<p>agy-fleet routes each task by Expected Cost (EC $) or Expected Loss (Loss L). Three cost bases are available:</p>
+        en: `<p>agy-fleet first qualifies candidates on confidence-adjusted reliability, then dispatches the lowest <strong>modeled risk-adjusted Expected Cost (EC)</strong>. EC is a modeled estimate, not a provider invoice. Expected Loss is a secondary diagnostic and only helps settle near ties. Three cost bases are available for display:</p>
 <ul><li><strong>Effective</strong>: blended subscription quota-equivalent plus real cash (default).</li><li><strong>Sub. real</strong>: amortized subscription cash outlay.</li><li><strong>API list</strong>: direct pay-as-you-go API list price.</li></ul>
 <p>Controls include Burn guard (shadow/off), Auto-Trial for scout/fast-task, Cross-family review, Preferred agents (±15% EC band), and custom role types or task specialties.</p>`,
-        zh: `<p>agy-fleet 按 Expected Cost（EC $）或 Expected Loss（Loss L）为每个任务路由。三种成本口径：</p>
+        zh: `<p>agy-fleet 先按置信校正可靠度筛选合格候选，再调度<strong>建模风险调整 EC</strong> 最低者。EC 为模型估算值，并非服务商账单；Loss 仅为辅助诊断，只参与几乎打平时的裁定。三种展示用成本口径：</p>
 <ul><li><strong>综合 EC</strong>：订阅配额等效 + 真实现金（默认）。</li><li><strong>订阅实付</strong>：摊销后的订阅现金支出。</li><li><strong>直连 API</strong>：按量付费的 API 目录价。</li></ul>
 <p>控制项包括 Burn guard（影子/关闭）、scout / fast-task 自动试用、跨家族审查、偏好代理（±15% EC 容差）以及自定义角色类型与任务专长。</p>`
       },
       formulas: [
         {
           label: { en: "EC ($) rank total", zh: "EC ($) 排名总分" },
-          expr: "rank_total = quota + cash + wait + rework + timeout + takeover - trial_credit",
-          note: { en: "Lowest rank_total wins. trial_credit = bonus_usd only for Auto-Trial candidates.", zh: "rank_total 最低者胜出；仅 Auto-Trial 候选才有 trial_credit = bonus_usd。" }
+          expr: "rank_total = quota + cash + wait + rework + timeout + takeover",
+          note: { en: "Lowest rank_total among qualified candidates wins. Near ties are settled by reset horizon, then Loss.", zh: "合格候选中 rank_total 最低者胜出；几乎打平时依次比较重置周期与 Loss。" }
         },
         {
           label: { en: "Quota and pool multiplier", zh: "配额成本与池乘数" },
@@ -832,8 +834,8 @@
           note: { en: "P_to = P(timeout @ budget), the duration-model survival at the effective timeout.", zh: "P_to = P(timeout @ budget)，即有效超时点处时长模型的生存概率。" }
         },
         {
-          label: { en: "Loss (L) rank total", zh: "Loss (L) 排名总分" },
-          expr: "rank_total = quality + timeout + time + cash + quota - trial_credit\nquality = w * P_fin * (1 - p_clean) * (1.35 if degraded else 1)\ntimeout = w * (1 - P_fin)\ntime = min(30, 14 * occupied_s / deadline_s)\ncash = min(20, 25 * cash_usd)\nquota = min(25, 6.5 * lambda_pool * sub_unit / max(0.01, base_quota))\nw = 45 if min_tier >= 3 else 28",
+          label: { en: "Loss (L) diagnostic", zh: "Loss (L) 诊断分" },
+          expr: "loss = quality + timeout + time + cash + quota\nquality = w * P_fin * (1 - p_clean) * (1.35 if degraded else 1)\ntimeout = w * (1 - P_fin)\ntime = min(30, 14 * occupied_s / deadline_s)\ncash = min(20, 25 * cash_usd)\nquota = min(25, 6.5 * lambda_pool * sub_unit / max(0.01, base_quota))\nw = 45 if min_tier >= 3 else 28",
           note: { en: "P_fin = P(finish) at horizon = min(deadline, timeout budget).", zh: "P_fin = 在 horizon = min(截止时限, 超时预算) 内完成的概率。" }
         },
         {
@@ -1904,7 +1906,7 @@
       data: null, liveTwStatus: null, liveTwRules: [], error: "", loading: false, saving: false, seq: 0, started: false,
       lastAttempt: 0, selectedRole: null, preview: "expected_cost",
       simulateNoBurn: false, showAllVariants: false, draft: null, dirty: false,
-      ladder: { data: null, loading: false, error: "", stale: false, seq: 0, viewMode: "comprehensive", observedOnly: false, scoreBasis: "live", spotlightAgent: "", selectedCell: null },
+      ladder: { data: null, loading: false, error: "", stale: false, seq: 0, viewMode: "comprehensive", ratedOnly: false, gridView: "reliability", spotlightAgent: "", selectedCell: null },
       // Control-only complexity slice (all | L1..L4); never shared with state.insights.complexityTier.
       // `data` always stays the pooled payload (Insights/Workers read it); the L1..L4 slice lives in
       // `tierData`, paired by identity with the pooled `data` object it was fetched alongside (`tierBase`).
@@ -2598,11 +2600,16 @@
       const telemetryUnknown = !r.allowance_unavailable && (r.telemetry_unknown === true
         || (r.weekly_rem_pct == null && r.window_5h_rem_pct == null && String(r.source || "").includes("no quota API")));
       const quotaUnknownHtml = `<div class="subline muted tabular">${esc(t("No live quota API · 14d usage & cooldown"))}</div>`;
+      // Outstanding reservations are already spent for the next dispatch, so the meters show what is left after them.
+      const heldTip = tr("Remaining quota after reservations held by running workers", "扣除运行中进程预留后的剩余配额");
+      const heldNote = pctHeld => pctHeld > 0 ? `<span class="nowrap" title="${esc(heldTip)}">${esc(tr(`${pctHeld.toFixed(pctHeld < 10 ? 1 : 0)}% reserved`, `已预留 ${pctHeld.toFixed(pctHeld < 10 ? 1 : 0)}%`))}</span>` : "";
+      const wkHeld = finite(r.weekly_eff_rem_pct) && r.reserved_wk_pct > 0, h5Held = finite(r.window_5h_eff_rem_pct) && r.reserved_h5_pct > 0;
+      const joinNotes = (...notes) => notes.filter(Boolean).join(" · ");
       return [
         { className: "cell-pool", html: `<div class="budget-pool-head"><span class="budget-pool-name mono">${esc(r.label || r.pool)}</span>${expiredBadge}${twPill}</div>${rangeVol}` },
         { className: "cell-status", html: statusHtml },
-        { className: "cell-weekly", html: telemetryUnknown ? quotaUnknownHtml : quotaCell(r.weekly_rem_pct, r.weekly_hours_left, r, true, wkNote) },
-        { className: "cell-5h", html: telemetryUnknown ? `<span class="muted">—</span>` : quotaCell(r.window_5h_rem_pct, r.window_5h_hours_left, r, false, h5Note) },
+        { className: "cell-weekly", html: telemetryUnknown ? quotaUnknownHtml : quotaCell(wkHeld ? r.weekly_eff_rem_pct : r.weekly_rem_pct, r.weekly_hours_left, r, true, joinNotes(wkHeld && heldNote(r.reserved_wk_pct), wkNote)) },
+        { className: "cell-5h", html: telemetryUnknown ? `<span class="muted">—</span>` : quotaCell(h5Held ? r.window_5h_eff_rem_pct : r.window_5h_rem_pct, r.window_5h_hours_left, r, false, joinNotes(h5Held && heldNote(r.reserved_h5_pct), h5Note)) },
         { className: "cell-agents", html: `<span class="mono">${agentsHtml}</span>${credits}${extraResetHtml}` },
         { className: "cell-action", html: canBurn(r) ? `<button type="button" class="btn ghost sm" data-burn-pool="${esc(r.pool)}">${esc(tr("Burn 48h", "聚焦 48h"))}</button>` : '<span class="muted">—</span>' },
       ];
@@ -4777,7 +4784,8 @@
     const engine = state.routing.preview === "expected_loss" ? "loss" : "ec";
     const order = (engine === "loss" ? roleObj?.loss?.ranked : roleObj?.ec?.ranked) || [];
     const rankMap = new Map(order.map((pid, idx) => [pid, idx]));
-    const sorted = all.slice().sort((a, b) => (rankMap.get(a.pair_id) ?? 999) - (rankMap.get(b.pair_id) ?? 999));
+    // Pairs outside the decision's ranking (quality-excluded) are listed under "Gated out" instead.
+    const sorted = all.filter(c => rankMap.has(c.pair_id)).sort((a, b) => rankMap.get(a.pair_id) - rankMap.get(b.pair_id));
     if (state.routing.showAllVariants) return sorted;
     const seen = new Set();
     const out = [];
@@ -4805,6 +4813,9 @@
     if (reason === "excluded_pool") return tr("✕ excluded pool", "✕ 已排除配额池");
     if (reason === "same_family_review") return tr("✕ same family", "✕ 同家族回避");
     if (reason === "denied") return tr("✕ denied", "✕ 已禁用");
+    if (reason === "quality_envelope") return tr("✕ below quality bar", "✕ 低于质量门槛");
+    if (reason === "degraded") return tr("✕ degraded health", "✕ 健康降级");
+    if (reason === "recovery_probe_active") return tr("✕ recovery probe running", "✕ 恢复探测进行中");
     if (reason === "time_window") return tr("✕ Scheduled block", "✕ 定时屏蔽");
     if (String(reason).startsWith("cap:")) return `✕ ${capLabel(String(reason).slice(4))}`;
     return String(reason || tr("gated", "已拦截"));
@@ -6661,18 +6672,18 @@
     }
 
     const draft = routingPolicyDraft() || data?.policy || {};
-    const liveLbl = (draft.live_engine || data?.live_engine) === "expected_loss" ? "Loss (L)" : "EC ($)";
+    const liveLbl = t("Modeled risk-adjusted EC");
     text("rtVizTitle", tierLbl
       ? tr(`All roles · Cross-role overview · ${tierLbl}`, `全部职能 · 跨职能对比总览 · ${tierLbl}`)
       : tr("All roles · Cross-role overview", "全部职能 · 跨职能对比总览"));
     const skippedN = fullRoleOrder.length - roleOrder.length;
     text("rtVizMeta", tierLbl
       ? tr(
-        `${roleOrder.length}/${fullRoleOrder.length} roles apply at ${rt.complexityTier}${skippedN ? ` (${skippedN} below their floor)` : ""} · Live engine: ${liveLbl} · Click any role row above for role-specific formula · click empty space to return`,
-        `${rt.complexityTier} 下适用 ${roleOrder.length}/${fullRoleOrder.length} 个职能${skippedN ? `（${skippedN} 个低于职能底线）` : ""} · 生效引擎：${liveLbl} · 点击上方职能行查看该职能公式拆解 · 点击空白处返回总览`)
+        `${roleOrder.length}/${fullRoleOrder.length} roles apply at ${rt.complexityTier}${skippedN ? ` (${skippedN} below their floor)` : ""} · Ranked by ${liveLbl} · Click any role row above for role-specific formula · click empty space to return`,
+        `${rt.complexityTier} 下适用 ${roleOrder.length}/${fullRoleOrder.length} 个职能${skippedN ? `（${skippedN} 个低于职能底线）` : ""} · 排序依据：${liveLbl} · 点击上方职能行查看该职能公式拆解 · 点击空白处返回总览`)
       : tr(
-        `${roleOrder.length} roles · Live engine: ${liveLbl} · Click any role row above for role-specific formula · click empty space to return`,
-        `共 ${roleOrder.length} 个职能 · 生效引擎：${liveLbl} · 点击上方职能行查看该职能公式拆解 · 点击空白处返回总览`
+        `${roleOrder.length} roles · Ranked by ${liveLbl} · Click any role row above for role-specific formula · click empty space to return`,
+        `共 ${roleOrder.length} 个职能 · 排序依据：${liveLbl} · 点击上方职能行查看该职能公式拆解 · 点击空白处返回总览`
       ));
     setHtml($("rtInspBanner"), "");
 
@@ -6929,7 +6940,7 @@
 
   // Ladder requests deliberately own their sequence and errors: a missing/newer endpoint
   // must never disable the existing EC/Loss preview or mutate a policy draft.
-  // Only the Control tab's Comprehensive / Dispatch Ladder views read this payload. Anywhere else the
+  // Only the Control tab's Reliability / Dispatch Ladder views read this payload. Anywhere else the
   // request is skipped and the snapshot marked stale; ensureRoutingLadder() revalidates on the way back in.
   const routingLadderWanted = () => state.tab === "control" && state.routing.ladder.viewMode !== "detail";
   function ensureRoutingLadder() {
@@ -6962,7 +6973,7 @@
         ? { method: "POST", body: JSON.stringify({ policy: rt.draft, simulate_no_burn: Boolean(rt.simulateNoBurn) }) }
         : {});
       if (seq !== ld.seq) return;
-      if (!data?.ok || !Array.isArray(data.agents) || !Array.isArray(data.roles) || !data.grid) throw new Error(tr("Invalid ladder response", "阶梯响应格式无效"));
+      if (!data?.ok || !Array.isArray(data.agents) || !Array.isArray(data.roles) || !data.grid || !data.reliability_order) throw new Error(tr("Invalid ladder response", "阶梯响应格式无效"));
       ld.data = data;
       ld.error = "";
       if (ld.spotlightAgent && !data.agents.some(a => a.agent_id === ld.spotlightAgent)) ld.spotlightAgent = "";
@@ -6984,6 +6995,8 @@
 
   function syncRoutingViewMode() {
     const mode = state.routing.ladder.viewMode;
+    // The Loss diagnostic lives only inside EC Breakdown; leaving that view always returns to EC.
+    if (mode !== "detail") state.routing.preview = "expected_cost";
     const box = $("rtVizBox");
     if (box) box.dataset.rtView = mode;
     $("rtViewModeSeg")?.querySelectorAll("button[data-view]").forEach(btn => {
@@ -7003,19 +7016,42 @@
   const ladderSignedMoney = value => finite(value) ? `${value > 0 ? "+" : value < 0 ? "−" : ""}${fmtMoney(Math.abs(value))}` : "—";
   const ladderRoleLabel = role => roleLabel({ ...role, role: role?.id });
 
-  function ladderEvidenceHtml(n, tier, compact = false) {
-    const count = finite(n) ? Math.max(0, n) : 0;
-    const prior = count === 0;
-    const sparse = !prior && tier === "sparse";
-    const symbol = prior ? "◌" : sparse ? "◐" : "●";
-    const label = prior ? tr("Prior", "先验") : tr(`${sparse ? "Sparse" : "Observed"} · n=${count}`, `${sparse ? "稀疏实测" : "实测"} · n=${count}`);
-    return `<span class="rt-evidence${prior ? " is-prior" : ""}" title="${esc(label)}"${compact ? ` aria-label="${esc(label)}"` : ""}>${symbol}${compact ? "" : prior ? ` ${esc(tr("Prior", "先验"))}` : ` n=${esc(count)}`}</span>`;
+  // Evidence follows local ratings only; executions are listed apart so runs never look like ratings.
+  const ladderGroupLabel = group => t(group === "established" ? "Established" : group === "provisional" ? "Provisional" : "Est.");
+  const ladderCounts = e => tr(`${e.local_run_count} runs · ${e.local_rated_count} rated`, `${e.local_run_count} 次运行 · ${e.local_rated_count} 次评级`);
+  const ladderMuted = e => e?.evidence_group === "estimated" ? " is-estimated" : "";
+
+  function ladderEvidenceHtml(e, compact = false) {
+    const estimated = e.evidence_group === "estimated";
+    const symbol = estimated ? "◌" : e.evidence_group === "provisional" ? "◐" : "●";
+    const label = ladderGroupLabel(e.evidence_group);
+    const full = `${label} · ${ladderCounts(e)}`;
+    return `<span class="rt-evidence${estimated ? " is-estimated" : ""}" title="${esc(full)}"${compact ? ` aria-label="${esc(full)}"` : ""}>${symbol}${compact && !estimated ? "" : ` ${esc(label)}`}</span>`;
+  }
+
+  // Selected task class for reliability: the Control role selection, else project coding. A complexity
+  // slice narrows it to that tier's cell when the class is evaluated there.
+  function ladderClass(data) {
+    const rt = state.routing;
+    const role = data.roles.find(r => r.id === rt.selectedRole) || data.roles.find(r => r.id === data.default_class) || data.roles[0];
+    const tier = routingTierActive() ? rt.complexityTier : "";
+    const sliced = tier && data.reliability_order[`${tier}:${role.id}`] ? tier : "";
+    const key = sliced ? `${sliced}:${role.id}` : role.id;
+    return { role, key, entryOf: a => (sliced ? a.cells : a.classes)?.[key] || null, label: `${ladderRoleLabel(role)}${sliced ? ` · ${sliced}` : ""}` };
+  }
+
+  function ladderDispatchStatus(c) {
+    const pool = c.is_burn
+      ? ({ focus_pool: tr("Focus pool", "聚焦池"), expiring_credit: tr("Expiring reset credit", "重置额度临期"), announced_reset: tr("Announced reset", "已公告重置") }[c.burn_reason] || tr("Expiring surplus", "临期剩余额度"))
+      : c.burst_guarded ? tr("Burst guarded", "5h 突发保护")
+      : c.pool_state === "CONSERVE" ? tr("Conserve", "省着用") : tr("Normal", "正常");
+    return `${tr("Qualified", "合格")} · ${pool}`;
   }
 
   function ladderPriceHtml(c) {
     if (!c) return "—";
     const burn = finite(c.burn_credit) && c.burn_credit > 0.01;
-    return `<span class="rt-ladder-price tabular">${burn && finite(c.ec_base) ? `<del>${esc(fmtMoney(c.ec_base))}</del> ` : ""}<strong>${esc(finite(c.ec) ? fmtMoney(c.ec) : "—")}</strong>${burn ? ` <span class="rt-burn-tag" title="${esc(c.burn_reason || tr("Expiring-surplus credit", "临期剩余额度抵扣"))}">🔥</span>` : ""}</span>`;
+    return `<span class="rt-ladder-price tabular" title="${esc(`${t("Modeled risk-adjusted EC")} · ${t("Modeled estimate, not a provider invoice.")}`)}">${burn && finite(c.ec_base) ? `<del>${esc(fmtMoney(c.ec_base))}</del> ` : ""}<strong>${esc(finite(c.ec) ? fmtMoney(c.ec) : "—")}</strong>${burn ? ` <span class="rt-burn-tag" title="${esc(c.burn_reason || tr("Expiring-surplus credit", "临期剩余额度抵扣"))}">🔥</span>` : ""}</span>`;
   }
 
   function ladderSpotlightPill() {
@@ -7023,45 +7059,59 @@
     return aid ? `<button type="button" class="rt-ladder-pill rt-spot-clear" data-ladder-clear title="${esc(t("Clear spotlight"))}">◎ <span class="mono">${esc(aid)}</span> × <span class="sr-only">${esc(t("Clear spotlight"))}</span></button>` : "";
   }
 
-  function renderComprehensiveCards(data) {
+  // Row order comes from the server (evidence group, class reliability, rating count, agent id).
+  function renderReliabilityCards(data) {
     const ld = state.routing.ladder;
-    const intrinsic = ld.scoreBasis === "intrinsic";
-    const scoreOf = a => ladderScore(intrinsic ? a.intrinsic_score : a.live_score);
-    const agents = data.agents.filter(a => !ld.observedOnly || a.total_n >= 1).slice()
-      .sort((a, b) => (scoreOf(b) ?? -1) - (scoreOf(a) ?? -1) || String(a.agent_id).localeCompare(String(b.agent_id)));
+    const cls = ladderClass(data);
+    const byId = new Map(data.agents.map(a => [a.agent_id, a]));
+    const agents = (data.reliability_order[cls.key] || []).map(aid => byId.get(aid)).filter(Boolean)
+      .filter(a => !ld.ratedOnly || (cls.entryOf(a)?.local_rated_count || 0) > 0);
+    let lastGroup = "";
     return `<div class="rt-comp-list">${agents.length ? agents.map((a, idx) => {
-      const score = scoreOf(a);
-      const boost = !intrinsic && finite(a.burn_boost) && a.burn_boost > 0;
+      const entry = cls.entryOf(a);
+      const group = entry ? ladderGroupLabel(entry.evidence_group) : t("Not assessed");
+      const heading = group === lastGroup ? "" : `<h4 class="rt-evidence-heading">${esc(group)}</h4>`;
+      lastGroup = group;
       const spotlight = a.agent_id === ld.spotlightAgent;
       const pillars = RT_PILLARS.map(([id, en, zh]) => {
         const p = (a.pillars || []).find(item => item.id === id);
-        const val = p?.eligible ? ladderScore(intrinsic ? p.intrinsic_score : p.score) : null;
-        const enabled = p?.eligible && p.drill_tier && p.drill_role;
-        const tip = enabled ? tr(`${en}: open ${p.drill_tier} · ${p.drill_role} ranking and winner delta`, `${zh}：查看 ${p.drill_tier} · ${p.drill_role} 排名与差价拆解`) : tr("Not eligible", "不符合条件");
-        return `<button type="button" class="rt-pillar rt-pillar-${id}${p?.eligible ? "" : " is-ineligible"}"${enabled ? ` data-ladder-tier="${esc(p.drill_tier)}" data-ladder-role="${esc(p.drill_role)}"` : " disabled"} title="${esc(tip)}" aria-label="${esc(tip)}">
+        const cell = p?.eligible ? a.cells?.[`${p.drill_tier}:${p.drill_role}`] : null;
+        const val = cell ? ladderScore(cell.reliability_score) : null;
+        const cellLbl = cell ? `${p.drill_tier} · ${ladderRoleLabel(data.roles.find(r => r.id === p.drill_role) || { id: p.drill_role })}` : "";
+        const tip = cell
+          ? `${cellLbl} · ${t("Confidence-adjusted reliability")} ${ladderScoreText(cell.reliability_score)} · ${ladderGroupLabel(cell.evidence_group)} · ${ladderCounts(cell)}`
+          : tr("Not eligible", "不符合条件");
+        return `<button type="button" class="rt-pillar rt-pillar-${id}${cell ? ladderMuted(cell) : " is-ineligible"}"${cell ? ` data-ladder-tier="${esc(p.drill_tier)}" data-ladder-role="${esc(p.drill_role)}"` : " disabled"} title="${esc(tip)}" aria-label="${esc(tip)}">
           <span class="rt-pillar-label">${esc(tr(en, zh))}</span>
           <span class="rt-pillar-chart" aria-hidden="true"><span style="height:${val ?? 0}%"></span></span>
-          <span class="rt-pillar-bottom"><strong>${val == null ? "—" : Math.round(val)}</strong>${p?.eligible && finite(p.rank) ? `<span class="rt-pillar-rank${p.is_winner ? " is-winner" : ""}">${p.is_winner ? "★" : ""}#${esc(p.rank)}</span>` : ""}</span>
-          <span class="rt-pillar-signal">${p?.eligible ? `${!intrinsic && p.burn_credit > 0.01 ? "🔥 " : ""}${p.near_tie ? `<span title="${esc(t("Near tie"))}">≈</span>` : ""}${ladderEvidenceHtml(p.n, p.evidence_tier, true)}` : "—"}</span>
+          <span class="rt-pillar-bottom"><strong>${esc(ladderScoreText(val))}</strong></span>
+          <span class="rt-pillar-signal">${cell ? ladderEvidenceHtml(cell, true) : "—"}</span>
         </button>`;
       }).join("");
-      return `<article class="rt-comp-card${spotlight ? " is-spotlight" : ""}" data-ladder-card="${esc(a.agent_id)}">
+      return `${heading}<article class="rt-comp-card${spotlight ? " is-spotlight" : ""}${entry ? ladderMuted(entry) : " is-estimated"}" data-ladder-card="${esc(a.agent_id)}">
         <div class="rt-comp-head"><span class="rt-comp-rank">#${idx + 1}</span><button type="button" class="rt-agent-link mono" data-ladder-spotlight="${esc(a.agent_id)}" aria-pressed="${spotlight}">${esc(a.agent_id)}</button>
-          <span class="rt-comp-score ${score >= 85 ? "is-excellent" : score >= 75 ? "is-strong" : ""}" title="${esc(t("Comprehensive Score"))}">${esc(ladderScoreText(score))}<small>/100</small></span>
+          <span class="rt-comp-score" title="${esc(t("Confidence-adjusted reliability"))}">${esc(ladderScoreText(entry?.reliability_score))}</span>
         </div>
-        <div class="rt-comp-badges">${ladderEvidenceHtml(a.total_n, a.evidence_tier)}${boost ? `<span class="rt-ladder-pill rt-burn-tag" title="${esc(`${a.burn_reason || tr("Expiring surplus", "临期剩余额度")} · ${ladderScoreText(a.intrinsic_score)} → ${ladderScoreText(a.live_score)}`)}">🔥 +${esc(a.burn_boost.toFixed(1))}</span>` : ""}${a.is_specialist ? `<span class="rt-ladder-pill rt-specialist">${esc(tr(`Specialist ${Math.round(a.specialist_score || 0)}`, `专精 ${Math.round(a.specialist_score || 0)}`))}</span>` : ""}<span class="rt-wins">${esc(tr(`★ ${a.wins_count || 0} #1 · ${a.top2_count || 0} top-2`, `★ ${a.wins_count || 0} 项第一 · ${a.top2_count || 0} 项前二`))}</span></div>
+        <div class="rt-comp-class">${esc(cls.label)} · ${esc(entry ? t("Confidence-adjusted reliability") : tr("not assessed for this class", "此类别未评估"))}${entry?.thinking ? ` · <span class="mono">${esc(entry.thinking)}</span>` : ""}</div>
+        <div class="rt-comp-badges">${entry ? `${ladderEvidenceHtml(entry)}<span class="rt-ladder-pill tabular">${esc(ladderCounts(entry))}</span>` : ""}<span class="rt-ladder-pill tabular" title="${esc(tr("Class/tier cells this model is assessed in. Informational; never changes the score.", "该模型参与评估的类别/等级单元数，仅供参考，不影响分数。"))}">${esc(tr(`Coverage ${a.covered_cells}/${a.total_cells}`, `覆盖 ${a.covered_cells}/${a.total_cells}`))}</span><span class="rt-wins">${esc(tr(`★ ${a.wins_count || 0} dispatch #1`, `★ ${a.wins_count || 0} 项调度第一`))}</span></div>
         <div class="rt-pillars">${pillars}</div>
-        <div class="rt-comp-foot">${esc(tr(`Coverage ${Math.round(a.coverage_pct || 0)}% · ${a.eligible_cells || 0}/${a.total_cells || 0} cells`, `覆盖率 ${Math.round(a.coverage_pct || 0)}% · ${a.eligible_cells || 0}/${a.total_cells || 0} 个单元`))}${spotlight ? `<span>◎ ${esc(t("Spotlight agent"))}</span>` : ""}</div>
       </article>`;
-    }).join("") : `<div class="empty-state">${esc(tr("No models match this evidence filter.", "暂无符合此实测筛选条件的模型。"))}</div>`}</div>`;
+    }).join("") : `<div class="empty-state">${esc(tr("No rated models for this class yet.", "此类别暂无已评级模型。"))}</div>`}</div>`;
   }
 
   function ladderCandidateRow(c, position, winner = false) {
     if (!c) return `<div class="rt-grid-candidate">—</div>`;
     const ld = state.routing.ladder;
     const spot = c.agent_id === ld.spotlightAgent;
-    return `<div class="rt-grid-candidate${spot ? " is-spotlight" : ""}"><span class="rt-grid-medal" aria-hidden="true">${winner ? "♛" : position === 2 ? "②" : `#${position}`}</span><button type="button" class="rt-agent-link mono" data-ladder-spotlight="${esc(c.agent_id)}" aria-pressed="${spot}">${esc(c.agent_id)}</button>${ladderEvidenceHtml(c.n, c.evidence_tier, true)}
-      <span class="rt-grid-candidate-cost">${winner ? ladderPriceHtml(c) : esc(ladderSignedMoney(c.delta_to_winner))}</span>${!winner && c.near_tie ? `<span class="rt-near-tie">${esc(t("Near tie"))}</span>` : ""}</div>`;
+    return `<div class="rt-grid-candidate${spot ? " is-spotlight" : ""}"><span class="rt-grid-medal" aria-hidden="true">${winner ? "♛" : position === 2 ? "②" : `#${position}`}</span><button type="button" class="rt-agent-link mono" data-ladder-spotlight="${esc(c.agent_id)}" aria-pressed="${spot}">${esc(c.agent_id)}</button>${ladderEvidenceHtml(c, true)}
+      <span class="rt-grid-candidate-cost">${winner ? ladderPriceHtml(c) : esc(ladderSignedMoney(c.delta_to_winner))}</span>${!winner && c.near_tie ? `<span class="rt-near-tie" title="${esc(t("near-tie EC; #1 won on reset horizon / Loss"))}">${esc(t("Near tie"))}</span>` : ""}</div>`;
+  }
+
+  function ladderReliabilityRow(e, position) {
+    if (!e) return `<div class="rt-grid-candidate">—</div>`;
+    const spot = e.agent_id === state.routing.ladder.spotlightAgent;
+    return `<div class="rt-grid-candidate${spot ? " is-spotlight" : ""}${ladderMuted(e)}"><span class="rt-grid-medal is-plain" aria-hidden="true">#${position}</span><button type="button" class="rt-agent-link mono" data-ladder-spotlight="${esc(e.agent_id)}" aria-pressed="${spot}">${esc(e.agent_id)}</button>${ladderEvidenceHtml(e, true)}
+      <span class="rt-grid-candidate-cost"><strong class="rt-grid-score tabular" title="${esc(t("Confidence-adjusted reliability"))}">${esc(ladderScoreText(e.reliability_score))}</strong> <span class="tabular">${esc(ladderCounts(e))}</span></span></div>`;
   }
 
   function ladderCellHtml(data, tier, role) {
@@ -7070,9 +7120,12 @@
     if (!cell?.applicable) return `<article class="rt-grid-cell is-unavailable"><div class="rt-grid-mobile-role">${esc(label)}</div><span>—</span><small>${esc(tr(`Floor ${cell?.role_floor || role.floor || "—"}`, `底线 ${cell?.role_floor || role.floor || "—"}`))}</small></article>`;
     const ld = state.routing.ladder;
     const selected = ld.selectedCell?.tier === tier && ld.selectedCell?.role === role.id;
-    const spotlight = (cell.candidates || []).find(c => c.agent_id === ld.spotlightAgent && c.rank >= 3);
-    return `<article class="rt-grid-cell${selected ? " is-selected" : ""}" data-ladder-cell-tier="${esc(tier)}" data-ladder-cell-role="${esc(role.id)}"><button type="button" class="rt-cell-open" data-ladder-tier="${esc(tier)}" data-ladder-role="${esc(role.id)}" aria-expanded="${selected}" aria-controls="rtLadderDetail" title="${esc(tr(`Open ${tier} · ${label} candidate ranking`, `查看 ${tier} · ${label} 候选排名`))}"><span>${esc(label)}</span><span>${esc(tier)} ↗</span></button>
-      ${ladderCandidateRow(cell.winner, 1, true)}${ladderCandidateRow(cell.runner_up, 2)}${spotlight ? ladderCandidateRow(spotlight, spotlight.rank) : ""}
+    const byDispatch = ld.gridView === "dispatch";
+    const rows = (byDispatch ? cell.candidates : cell.reliability) || [];
+    const row = (item, i) => byDispatch ? ladderCandidateRow(item, i + 1, i === 0) : ladderReliabilityRow(item, i + 1);
+    const spotIdx = rows.findIndex((c, i) => i >= 2 && c.agent_id === ld.spotlightAgent);
+    return `<article class="rt-grid-cell${selected ? " is-selected" : ""}" data-ladder-cell-tier="${esc(tier)}" data-ladder-cell-role="${esc(role.id)}"><button type="button" class="rt-cell-open" data-ladder-tier="${esc(tier)}" data-ladder-role="${esc(role.id)}" aria-expanded="${selected}" aria-controls="rtLadderDetail" title="${esc(tr(`Open Dispatch Now for ${tier} · ${label}`, `查看 ${tier} · ${label} 即时调度`))}"><span>${esc(label)}</span><span>${esc(tier)} ↗</span></button>
+      ${row(rows[0], 0)}${row(rows[1], 1)}${spotIdx > 0 ? row(rows[spotIdx], spotIdx) : ""}
       ${cell.pinned ? `<span class="rt-ladder-pin">${esc(tr(`Pinned: ${cell.pinned}`, `已固定：${cell.pinned}`))}</span>` : ""}</article>`;
   }
 
@@ -7082,9 +7135,10 @@
     const bits = data.roles.flatMap(role => {
       const cell = data.grid[tier]?.[role.id];
       if (cell?.applicable !== true) return [];
-      const c = (cell.candidates || []).find(item => item.agent_id === aid);
+      const rows = (state.routing.ladder.gridView === "dispatch" ? cell.candidates : cell.reliability) || [];
+      const rank = rows.findIndex(item => item.agent_id === aid) + 1;
       const shortLabels = { scout: tr("Scout", "侦察"), "fast-task": tr("Fast", "轻量"), "project-coding": tr("Code", "工程"), review: tr("Review", "审查"), advisor: tr("Advisor", "顾问") };
-      return c ? [`${c.rank === 1 ? "♛" : c.rank === 2 ? "②" : `#${c.rank}`} ${shortLabels[role.id] || ladderRoleLabel(role)}`] : [];
+      return rank ? [`#${rank} ${shortLabels[role.id] || ladderRoleLabel(role)}`] : [];
     });
     if (chips) return bits.map(bit => `<span class="rt-grid-footprint-chip" title="${esc(bit)}">${esc(bit)}</span>`).join("") || esc(tr("No eligible cells", "无可派单元"));
     return bits.join(" · ") || tr("No eligible cells", "无可派单元");
@@ -7165,11 +7219,12 @@
     const delta = runner?.vs_winner_delta;
     const breakdown = delta ? ladderDeltaBreakdown(delta) : null;
     const factors = breakdown?.factors || [];
-    setHtml(panel, `<div class="rt-detail-heading"><h3>${esc(selected.tier)} · ${esc(ladderRoleLabel(role || { id: selected.role }))}</h3><button type="button" class="btn ghost sm" data-ladder-close>${esc(t("Close"))}</button></div>
-      <p class="rt-detail-hint">${esc(tr("Cell scores compare eligible candidates in this cell only. Prices show live EC and undiscounted EC; signed deltas are runner-up minus winner.", "单元评分仅对比此格内的可派候选。价格展示实时与抵扣前 EC；带符号差额为第二名减第一名。"))}</p>
-      ${runner ? `<div class="rt-why-card"><h4>${esc(t("Why #2 lost to #1"))}</h4><div class="rt-why-pairs mono">${esc(runner.agent_id)} → ${esc(cell.winner?.agent_id || "—")}</div>${delta ? `<div class="rt-delta-factors" style="--rt-delta-count:${factors.length + 1}" title="${esc(tr("Converted amounts are rounded together to reconcile with Net EC.", "换算金额统一舍入，使各项合计与净期望成本一致。"))}">${factors.map(([label, amount]) => `<div><span>${esc(label)}</span><strong class="tabular">${esc(amount)}</strong></div>`).join("")}<div class="rt-delta-net"><span>${esc(breakdown.netLabel)}</span><strong class="tabular">${esc(breakdown.net)}</strong></div></div>${breakdown.reconciled ? "" : `<p class="rt-delta-warning">${esc(tr("Server delta components do not reconcile with Net EC.", "服务端差额分项与净期望成本不一致。"))}</p>`}` : `<p>${esc(tr("Factor deltas are unavailable for this comparison.", "此对比暂无分项差额。"))}</p>`}${data.live_engine === "expected_loss" ? `<p>${esc(tr("Live dispatch uses Loss; EC deltas explain cost, not the Loss ranking.", "当前按 Loss 调度；EC 差额解释成本，不代表 Loss 排序依据。"))}</p>` : ""}${runner.near_tie ? `<span class="rt-near-tie">${esc(t("Near tie"))}</span>` : ""}</div>` : `<p>${esc(tr("No runner-up in this cell.", "此单元暂无第二名。"))}</p>`}
-      <ol class="rt-detail-candidates">${(cell.candidates || []).map(c => `<li class="rt-detail-candidate${c.agent_id === ld.spotlightAgent ? " is-spotlight" : ""}"><div class="rt-detail-agent"><strong>#${esc(c.rank)}</strong><button type="button" class="rt-agent-link mono" data-ladder-spotlight="${esc(c.agent_id)}" aria-pressed="${c.agent_id === ld.spotlightAgent}">${esc(c.agent_id)}</button>${ladderEvidenceHtml(c.n, c.evidence_tier)}${c.is_pinned ? `<span class="rt-ladder-pill">${esc(tr("Pinned", "已固定"))}</span>` : ""}</div><div class="rt-detail-metrics"><span>${esc(tr("Score", "评分"))} <strong>${esc(ladderScoreText(c.cell_score))}</strong> /100</span><span>${esc(t("Intrinsic"))} ${esc(ladderScoreText(c.cell_score_intrinsic))}</span><span>EC ${ladderPriceHtml(c)}</span><span>Δ ${esc(ladderSignedMoney(c.delta_to_winner))}</span><span>${esc(tr("Thinking", "思考"))}: ${esc(c.thinking || "—")}</span>${finite(c.loss) ? `<span>Loss ${esc(c.loss.toFixed(2))}</span>` : ""}${c.near_tie ? `<span class="rt-near-tie">${esc(t("Near tie"))}</span>` : ""}</div></li>`).join("")}</ol>
-      <button type="button" class="btn sm" data-ladder-classic>${esc(tr("Open classic EC / Loss / Compare", "打开经典 EC / Loss / 对比"))}</button>`);
+    setHtml(panel, `<div class="rt-detail-heading"><h3>${esc(t("Dispatch Now"))} — ${esc(selected.tier)} · ${esc(ladderRoleLabel(role || { id: selected.role }))}</h3><button type="button" class="btn ghost sm" data-ladder-close>${esc(t("Close"))}</button></div>
+      <p class="rt-detail-hint">${esc(tr("Live order taken directly from the routing decision. EC is modeled risk-adjusted cost, not a provider invoice; struck-through prices are before the burn discount. Δ is each candidate minus #1.", "实时顺序直接取自路由决策。EC 为建模风险调整成本，并非服务商账单；划线价为临期抵扣前价格。Δ 为该候选减去第一名。"))}</p>
+      ${runner ? `<div class="rt-why-card"><h4>${esc(t("Why #2 lost to #1"))}</h4><div class="rt-why-pairs mono">${esc(runner.agent_id)} → ${esc(cell.winner?.agent_id || "—")}</div>${delta ? `<div class="rt-delta-factors" style="--rt-delta-count:${factors.length + 1}" title="${esc(tr("Converted amounts are rounded together to reconcile with Net EC.", "换算金额统一舍入，使各项合计与净期望成本一致。"))}">${factors.map(([label, amount]) => `<div><span>${esc(label)}</span><strong class="tabular">${esc(amount)}</strong></div>`).join("")}<div class="rt-delta-net"><span>${esc(breakdown.netLabel)}</span><strong class="tabular">${esc(breakdown.net)}</strong></div></div>${breakdown.reconciled ? "" : `<p class="rt-delta-warning">${esc(tr("Server delta components do not reconcile with Net EC.", "服务端差额分项与净期望成本不一致。"))}</p>`}` : `<p>${esc(tr("Factor deltas are unavailable for this comparison.", "此对比暂无分项差额。"))}</p>`}${runner.near_tie ? `<span class="rt-near-tie">${esc(t("near-tie EC; #1 won on reset horizon / Loss"))}</span>` : ""}</div>` : `<p>${esc(tr("No runner-up in this cell.", "此单元暂无第二名。"))}</p>`}
+      <ol class="rt-detail-candidates">${(cell.candidates || []).map(c => `<li class="rt-detail-candidate${c.agent_id === ld.spotlightAgent ? " is-spotlight" : ""}"><div class="rt-detail-agent"><strong>#${esc(c.rank)}</strong><button type="button" class="rt-agent-link mono" data-ladder-spotlight="${esc(c.agent_id)}" aria-pressed="${c.agent_id === ld.spotlightAgent}">${esc(c.agent_id)}</button><span class="rt-detail-ec">EC ${ladderPriceHtml(c)}</span><span class="rt-ladder-pill">${esc(ladderDispatchStatus(c))}</span>${ladderEvidenceHtml(c)}${c.is_pinned ? `<span class="rt-ladder-pill">${esc(tr("Pinned", "已固定"))}</span>` : ""}</div><div class="rt-detail-metrics">${c.rank > 1 ? `<span>Δ ${esc(ladderSignedMoney(c.delta_to_winner))}</span>` : ""}<span title="${esc(t("Confidence-adjusted reliability"))}">${esc(t("Reliability"))} <strong>${esc(ladderScoreText(c.reliability_score))}</strong></span><span>${esc(ladderCounts(c))}</span><span>${esc(tr("Thinking", "思考"))}: ${esc(c.thinking || "—")}</span>${finite(c.diagnostic_loss) ? `<span class="muted">${esc(tr("Diagnostic Loss", "诊断 Loss"))} ${esc(c.diagnostic_loss.toFixed(2))}</span>` : ""}${c.rank > 1 && c.near_tie ? `<span class="rt-near-tie">${esc(t("near-tie EC; #1 won on reset horizon / Loss"))}</span>` : ""}</div></li>`).join("") || `<li class="rt-detail-candidate">${esc(tr("No qualified candidates right now.", "当前没有合格候选。"))}</li>`}</ol>
+      ${(cell.excluded || []).length ? `<div class="rt-excluded"><h4>${esc(t("Excluded"))} (${cell.excluded.length})</h4><p class="rt-detail-hint">${esc(tr("Not competing in this decision.", "未参与本次决策排序。"))}</p><div class="rt-gated-list">${cell.excluded.map(x => `<span class="rt-gated-item" title="${esc(x.pair_ids.map(fmtPair).join(", "))}"><strong class="mono">${esc(x.agent_id)}</strong><span>${esc(rtReasonLabel(x.reason, x.cooldown_hours_left))}${x.pair_ids.length > 1 ? ` ×${x.pair_ids.length}` : ""}</span></span>`).join("")}</div></div>` : ""}
+      <button type="button" class="btn sm" data-ladder-classic>${esc(tr("Open EC breakdown", "打开 EC 明细"))}</button>`);
   }
 
   function renderRoutingLadder() {
@@ -7180,7 +7235,7 @@
     if (ld.viewMode === "detail") return;
     const comp = ld.viewMode === "comprehensive";
     const focused = document.activeElement;
-    const focusAttr = ["data-ladder-filter", "data-ladder-basis", "data-ladder-spotlight", "data-ladder-clear", "data-ladder-spotlight-select", "data-ladder-role", "data-ladder-close", "data-ladder-classic"].find(attr => focused?.hasAttribute(attr));
+    const focusAttr = ["data-ladder-filter", "data-ladder-gridview", "data-ladder-class", "data-ladder-spotlight", "data-ladder-clear", "data-ladder-spotlight-select", "data-ladder-role", "data-ladder-close", "data-ladder-classic"].find(attr => focused?.hasAttribute(attr));
     const focusValue = focusAttr ? focused.getAttribute(focusAttr) : "";
     const focusTier = focused?.getAttribute("data-ladder-tier");
     const focusCell = focused?.closest("[data-ladder-cell-tier][data-ladder-cell-role]");
@@ -7190,8 +7245,10 @@
     const focusCellRole = focusCell?.getAttribute("data-ladder-cell-role") || "";
     const focusCardAgent = focusCard?.getAttribute("data-ladder-card") || "";
     const summaryTier = focused?.matches("summary") ? focused.parentElement?.dataset.ladderBand : "";
-    text("rtVizTitle", comp ? t("Comprehensive Score") : `${t("Dispatch Ladder")}${ld.activeTier ? ` · ${ld.activeTier}` : ""}`);
-    text("rtVizMeta", tr("Five pillars · evidence-aware scores · live dispatch footprint", "五维实力 · 实测证据 · 实时调度足迹") + (rt.dirty ? tr(" · Unsaved policy preview", " · 未保存策略预览") : "") + (rt.simulateNoBurn ? tr(" · Burn simulated off", " · 模拟关闭临期抵扣") : ""));
+    text("rtVizTitle", comp ? `${t("Confidence-adjusted reliability")}${ld.data ? ` · ${ladderClass(ld.data).label}` : ""}` : `${t("Dispatch Ladder")}${ld.activeTier ? ` · ${ld.activeTier}` : ""}`);
+    text("rtVizMeta", (comp || ld.gridView === "reliability"
+      ? tr("Rated models first; estimates always rank below them", "已评级模型优先；估算项始终排在其后")
+      : tr("Live dispatch order by modeled risk-adjusted EC", "按建模风险调整 EC 的实时调度顺序")) + (rt.dirty ? tr(" · Unsaved policy preview", " · 未保存策略预览") : "") + (rt.simulateNoBurn ? tr(" · Burn simulated off", " · 模拟关闭临期抵扣") : ""));
     const status = $("rtLadderStatus");
     if (status) {
       status.classList.toggle("is-error", Boolean(ld.error));
@@ -7205,9 +7262,13 @@
       return;
     }
     const data = ld.data;
-    setHtml($("rtLadderControls"), comp ? `<div class="hm-seg" role="group" aria-label="${esc(tr("Evidence filter", "证据筛选"))}">${[["all", t("All")], ["observed", t("Observed (n≥1)")]].map(([v, label]) => `<button type="button" data-ladder-filter="${v}" class="${ld.observedOnly === (v === "observed") ? "on" : ""}" aria-pressed="${ld.observedOnly === (v === "observed")}">${esc(label)}</button>`).join("")}</div><div class="hm-seg" role="group" aria-label="${esc(tr("Score basis", "评分口径"))}">${[["live", t("Live (+Burn)")], ["intrinsic", t("Intrinsic")]].map(([v, label]) => `<button type="button" data-ladder-basis="${v}" class="${ld.scoreBasis === v ? "on" : ""}" aria-pressed="${ld.scoreBasis === v}">${esc(label)}</button>`).join("")}</div>${ladderSpotlightPill()}`
-      : `<label class="rt-spotlight-label"><span>${esc(t("Spotlight agent"))}</span><select class="field" data-ladder-spotlight-select><option value="">${esc(tr("All", "全部模型"))}</option>${data.agents.map(a => `<option value="${esc(a.agent_id)}"${a.agent_id === ld.spotlightAgent ? " selected" : ""}>${esc(a.agent_id)}</option>`).join("")}</select></label>${ladderSpotlightPill()}<span class="rt-ladder-legend">${esc(tr("♛ #1 · ② #2 · ● Observed · ◐ Sparse · ◌ Prior · 🔥 Burn", "♛ 第一 · ② 第二 · ● 实测 · ◐ 稀疏 · ◌ 先验 · 🔥 临期"))}</span>`);
-    setHtml($("rtLadderContent"), comp ? renderComprehensiveCards(data) : renderDispatchGrid(data));
+    const seg = (attr, label, items, active) => `<div class="hm-seg" role="group" aria-label="${esc(label)}">${items.map(([v, txt]) => `<button type="button" ${attr}="${v}" class="${v === active ? "on" : ""}" aria-pressed="${v === active}">${esc(txt)}</button>`).join("")}</div>`;
+    const legend = tr("● Established (8+ rated) · ◐ Provisional (1–7) · ◌ Est. (0)", "● 充分实测（8+ 评级）· ◐ 初步实测（1–7）· ◌ 估算（0）");
+    setHtml($("rtLadderControls"), (comp
+      ? `<label class="rt-spotlight-label"><span>${esc(t("Task class"))}</span><select class="field" data-ladder-class>${data.roles.map(r => `<option value="${esc(r.id)}"${r.id === ladderClass(data).role.id ? " selected" : ""}>${esc(ladderRoleLabel(r))}</option>`).join("")}</select></label>${seg("data-ladder-filter", tr("Evidence filter", "证据筛选"), [["all", t("All")], ["rated", t("Rated only")]], ld.ratedOnly ? "rated" : "all")}${ladderSpotlightPill()}`
+      : `${seg("data-ladder-gridview", tr("Grid view", "网格视图"), [["reliability", t("Reliability")], ["dispatch", t("Dispatch Now")]], ld.gridView)}<label class="rt-spotlight-label"><span>${esc(t("Spotlight agent"))}</span><select class="field" data-ladder-spotlight-select><option value="">${esc(tr("All", "全部模型"))}</option>${data.agents.map(a => `<option value="${esc(a.agent_id)}"${a.agent_id === ld.spotlightAgent ? " selected" : ""}>${esc(a.agent_id)}</option>`).join("")}</select></label>${ladderSpotlightPill()}`)
+      + `<span class="rt-ladder-legend">${esc(legend)}${!comp && ld.gridView === "dispatch" ? esc(tr(" · 🔥 Burn discount", " · 🔥 临期抵扣")) : ""}</span>`);
+    setHtml($("rtLadderContent"), comp ? renderReliabilityCards(data) : renderDispatchGrid(data));
     renderLadderDetail(data);
     // Rebuilding ranked cards must not strand keyboard users on document.body.
     if (focusAttr && !focused.isConnected) {
@@ -7238,8 +7299,8 @@
     if (btn.hasAttribute("data-ladder-spotlight")) {
       ld.spotlightAgent = ld.spotlightAgent === btn.dataset.ladderSpotlight ? "" : btn.dataset.ladderSpotlight;
     } else if (btn.hasAttribute("data-ladder-clear")) ld.spotlightAgent = "";
-    else if (btn.hasAttribute("data-ladder-filter")) ld.observedOnly = btn.dataset.ladderFilter === "observed";
-    else if (btn.hasAttribute("data-ladder-basis")) ld.scoreBasis = btn.dataset.ladderBasis === "intrinsic" ? "intrinsic" : "live";
+    else if (btn.hasAttribute("data-ladder-filter")) ld.ratedOnly = btn.dataset.ladderFilter === "rated";
+    else if (btn.hasAttribute("data-ladder-gridview")) ld.gridView = btn.dataset.ladderGridview === "dispatch" ? "dispatch" : "reliability";
     else if (btn.hasAttribute("data-ladder-role")) {
       ld.selectedCell = { tier: btn.dataset.ladderTier, role: btn.dataset.ladderRole };
       ld.viewMode = "ladder";
@@ -7335,8 +7396,8 @@
       ? tr(`Formula 1 · Amortized Sub. Cost (${curSym})`, `公式 1 · 订阅实付折算 (${curSym})`)
       : rt.costBasis === "api_list"
         ? tr(`Formula 1 · Direct API List Cost (${curSym})`, `公式 1 · 直连 API 标价 (${curSym})`)
-        : tr(`Formula 1 · Expected Cost (EC ${curSym})`, `公式 1 · 期望成本 (EC ${curSym})`);
-    text("rtVizTitle", `${roleLabel(roleObj)} — ${rt.preview === "compare" ? tr("EC vs Loss Rank Compare", "EC 与 Loss 排名对比") : rt.preview === "expected_loss" ? (roleObj.inspector?.required ? tr("Formula 2 · Expected Loss (L · executor-only)", "公式 2 · 期望损失 (Loss L · 仅执行者)") : tr("Formula 2 · Expected Loss (L)", "公式 2 · 期望损失 (Loss L)")) : basisTitle}${tierLbl ? ` · ${tierLbl}` : ""}`);
+        : `${t("Modeled risk-adjusted EC")} (${curSym})`;
+    text("rtVizTitle", `${roleLabel(roleObj)} — ${rt.preview === "compare" ? tr("EC vs Loss Rank Compare", "EC 与 Loss 排名对比") : rt.preview === "expected_loss" ? (roleObj.inspector?.required ? tr("Diagnostic · Expected Loss (L · executor-only)", "诊断 · 期望损失 (Loss L · 仅执行者)") : tr("Diagnostic · Expected Loss (L)", "诊断 · 期望损失 (Loss L)")) : basisTitle}${tierLbl ? ` · ${tierLbl}` : ""}`);
     const badTxt = finite(roleObj.bad_outcome_usd) && roleObj.bad_outcome_usd > 0
       ? tr(`Bad outcome ${fmtUsd(roleObj.bad_outcome_usd)}`, `坏结果成本 ${fmtUsd(roleObj.bad_outcome_usd)}`)
       : "";
@@ -7420,19 +7481,19 @@
       const isLoss = rt.preview === "expected_loss";
       const engKey = isLoss ? "loss" : "ec";
       const scoreOf = c => (isLoss ? (c.loss || {}) : ecScoreOf(c));
-      const barCands = !isLoss && rt.costBasis !== "effective"
-        ? cands.slice().sort((a, b) => (scoreOf(a).rank_total ?? scoreOf(a).total ?? 9e9) - (scoreOf(b).rank_total ?? scoreOf(b).total ?? 9e9))
-        : cands;
-      text("rtDiffBanner", useServerDiff(engKey)
+      // Always the decision's own order: switching the display cost basis never re-ranks.
+      const barCands = cands;
+      const nearTieNote = !isLoss && barCands[0]?.near_tie && barCands[1]?.near_tie ? ` ${t("near-tie EC; #1 won on reset horizon / Loss")}` : "";
+      text("rtDiffBanner", (useServerDiff(engKey)
         ? ((isLoss ? roleObj.loss?.diff_sentence : roleObj.ec?.diff_sentence) || "")
-        : visibleDiffSentence(barCands, engKey));
+        : visibleDiffSentence(barCands, engKey)) + nearTieNote);
       const allSegDefs = isLoss
         ? [["quality", tr("Quality loss", "质量损失"), "rt-seg-quality"], ["timeout", tr("Timeout risk", "超时截断"), "rt-seg-timeout"], ["time", tr("Time loss", "耗时损失"), "rt-seg-time"], ["quota", tr("Quota", "配额权重"), "rt-seg-quota"], ["cash", tr("Cash", "现金"), "rt-seg-cash"]]
         : [["quota", tr("Quota eq.", "配额等效"), "rt-seg-quota"], ["cash", rt.costBasis === "sub_cash" ? tr(`Sub. cash ${curSym}`, `订阅实付 ${curSym}`) : rt.costBasis === "api_list" ? tr(`API price ${curSym}`, `API 标价 ${curSym}`) : tr(`Cash ${curSym}`, `现金 ${curSym}`), "rt-seg-cash"], ["wait", tr("Wait time", "等待时间"), "rt-seg-wait"], ["timeout", tr("Timeout clip", "超时截断"), "rt-seg-timeout"], ["rework", tr("Rework / Esc.", "返工/升级"), "rt-seg-rework"], ["takeover", tr("Takeover", "接管兜底"), "rt-seg-takeover"]];
       const hasQuota = barCands.some(c => finite(scoreOf(c).quota) && scoreOf(c).quota > 0);
       const hasCash = barCands.some(c => finite(scoreOf(c).cash) && scoreOf(c).cash > 0);
       const segDefs = allSegDefs.filter(([k]) => (k !== "quota" || hasQuota) && (k !== "cash" || hasCash));
-      setHtml($("rtLegend"), segDefs.map(([, lbl, cls]) => `<span class="rt-leg-item"><span class="rt-leg-dot ${cls}"></span>${esc(lbl)}</span>`).join("") + `<span class="rt-leg-item"><span class="rt-ev-badge prior">${esc(tr("prior", "先验"))}</span> n=0</span><span class="rt-leg-item"><span class="rt-ev-badge">n&lt;20</span> ${esc(tr("low-N", "小样本"))}</span>`);
+      setHtml($("rtLegend"), segDefs.map(([, lbl, cls]) => `<span class="rt-leg-item"><span class="rt-leg-dot ${cls}"></span>${esc(lbl)}</span>`).join("") + `<span class="rt-leg-item"><span class="rt-ev-badge prior">${esc(tr("prior", "先验"))}</span> n=0</span><span class="rt-leg-item"><span class="rt-ev-badge">n&lt;20</span> ${esc(tr("low-N", "小样本"))}</span>${isLoss ? "" : `<span class="rt-leg-item muted">${esc(t("Modeled estimate, not a provider invoice."))}</span>`}`);
 
       if (!barCands.length) {
         setHtml($("rtBars"), `<div class="empty-state">${esc(tr("No eligible candidates for this role under current gates.", "当前门禁下该职能无符合条件的候选。"))}</div>`);
@@ -7455,6 +7516,7 @@
             `<span class="pill">T${esc(c.tier)}</span>`,
             c.authority_match ? `<span class="pill auth">${esc(tr("Authority", "领域权威"))}</span>` : "",
             c.pair_id === pinId ? `<span class="pill info">${esc(tr("Pinned", "已固定"))}</span>` : "",
+            !isLoss && idx > 0 && c.near_tie ? `<span class="rt-near-tie">${esc(t("Near tie"))}</span>` : "",
             burnPillHtml(c).trim(),
             c.is_trial ? `<span class="pill ok">${esc(tr("Trial", "试探"))}</span>` : "",
             c.degraded ? `<span class="pill bad">${esc(tr("⚠ Degraded", "⚠ 降权"))}</span>` : "",
@@ -7940,28 +8002,15 @@
     const view = routingControlView(data);
     ensureRoutingTierSlice();
     const tierLbl = routingTierGateLabel();
-    // Only roles with BOTH engine winners are comparable; the rest are n/a, not disagreements.
-    // Roles below the active slice's floor are out of scope, not "unavailable". While a tier slice is
-    // loading or failed, the pooled agreement counts are suppressed (they would describe another view).
-    const liveLbl = (draft.live_engine || data.live_engine) === "expected_loss" ? "Loss (L)" : "EC ($)";
     const curMode = draft.mode || data.mode || "guided";
     const sliceFailed = Boolean(tierLbl && !view && rt.tierError && rt.tierFor === rt.complexityTier);
-    let agreeEn = "", agreeZh = "";
-    if (view) {
-      const cmpRoles = roleOrder.map(r => view.roles?.[r]).filter(Boolean).filter(routingRoleApplies);
-      const comparable = cmpRoles.filter(r => r.ec?.winner && r.loss?.winner);
-      const agreed = comparable.filter(r => r.ec.winner === r.loss.winner).length;
-      const unavailN = cmpRoles.length - comparable.length;
-      agreeEn = ` · EC vs Loss agree on ${agreed}/${comparable.length} roles${unavailN ? ` (${unavailN} n/a)` : ""}`;
-      agreeZh = ` · EC 与 Loss 在 ${agreed}/${comparable.length} 个可比职能一致${unavailN ? `（${unavailN} 个不可用）` : ""}`;
-    }
     const tierSubEn = !tierLbl ? "" : view ? ` · Complexity ${tierLbl}`
       : sliceFailed ? ` · ${tierLbl} slice unavailable: ${rt.tierError}` : ` · Loading ${tierLbl} slice…`;
     const tierSubZh = !tierLbl ? "" : view ? ` · 复杂度 ${tierLbl}`
       : sliceFailed ? ` · ${tierLbl} 切片不可用：${rt.tierError}` : ` · 正在加载 ${tierLbl} 切片…`;
     text("rtSub", tr(
-      `Mode: ${modeLabel(curMode)} · Live engine: ${liveLbl}${agreeEn}${rt.dirty ? " · Live preview (unsaved)" : " · 30d empirical + tier priors"}${tierSubEn}`,
-      `模式：${modeLabel(curMode)} · 生效引擎：${liveLbl}${agreeZh}${rt.dirty ? " · 实时预览中（未保存）" : " · 近 30 天实测 + 先验"}${tierSubZh}`
+      `Mode: ${modeLabel(curMode)} · Ranked by ${t("Modeled risk-adjusted EC")}${rt.dirty ? " · Live preview (unsaved)" : " · 30d empirical + tier priors"}${tierSubEn}`,
+      `模式：${modeLabel(curMode)} · 排序依据：${t("Modeled risk-adjusted EC")}${rt.dirty ? " · 实时预览中（未保存）" : " · 近 30 天实测 + 先验"}${tierSubZh}`
     ));
     syncSeg("rtComplexitySeg", routingTierActive() ? rt.complexityTier : "all");
     text("rtModeHint", curMode === "auto"
@@ -7969,7 +8018,6 @@
       : tr("Custom mode: honors your per-role Pin overrides (showing cost delta vs Auto) and falls back to formula recommendations for unpinned roles.", "自定义模式：优先遵守你手动固定的模型（并显示相对自动最优的差价），未固定职能按公式推荐。"));
 
     syncSeg("rtModeSeg", curMode === "auto" ? "auto" : "guided");
-    syncSeg("rtLiveSeg", draft.live_engine || "expected_cost");
     syncSeg("rtBurnGuardSeg", draft.burn_guard?.mode || "shadow");
     if ($("rtTrialEnabled")) $("rtTrialEnabled").checked = Boolean(draft.auto_trial?.enabled);
     if ($("rtBlindSpot")) $("rtBlindSpot").checked = Boolean(draft.blind_spot_review);
@@ -8042,9 +8090,9 @@
       const ov = draft.role_overrides?.[rKey] || {};
       const win = rObj.winner || {};
       const allEligible = Array.isArray(rObj.candidates) ? rObj.candidates : [];
-      const orderedIds = (draft.live_engine === "expected_loss" ? rObj.loss?.ranked : rObj.ec?.ranked) || [];
-      const rankIdx = new Map(orderedIds.map((pid, i) => [pid, i]));
-      const sortedPairs = allEligible.slice().sort((a, b) => (rankIdx.get(a.pair_id) ?? 999) - (rankIdx.get(b.pair_id) ?? 999));
+      const rankIdx = new Map((rObj.ec?.ranked || []).map((pid, i) => [pid, i]));
+      // A pin outside the ranking would be blocked, so only ranked pairs are offered.
+      const sortedPairs = allEligible.filter(c => rankIdx.has(c.pair_id)).sort((a, b) => rankIdx.get(a.pair_id) - rankIdx.get(b.pair_id));
       const pinVal = ov.pin || "";
       const pinOpts = [`<option value="">${esc(tr("Auto (best)", "自动（最优）"))}</option>`]
         .concat(sortedPairs.map(c => `<option value="${esc(c.pair_id)}"${pinVal === c.pair_id ? " selected" : ""}>${esc(fmtPair(c.pair_id))}${c.default_thinking ? " ★" : ""} · ${esc(fmtMoney(ecScoreOf(c).total))}</option>`));
@@ -8098,7 +8146,7 @@
       const scoreSub = outOfSlice
         ? `<div class="subline muted">${esc(tr(`Applies from ${rObj.role_floor || "a higher tier"}`, `自 ${rObj.role_floor || "更高等级"} 起适用`))}</div>`
         : win.pair_id
-          ? `<div class="subline muted tabular">${esc(fmtUsd(win.ec?.total))} EC · ${finite(win.loss?.total) ? `${win.loss.total.toFixed(1)} L` : "—"} · ${esc(fmtDuration(win.est_dur_s))}${esc(tmoBit)}</div>`
+          ? `<div class="subline muted tabular"><span title="${esc(`${t("Modeled risk-adjusted EC")} · ${t("Modeled estimate, not a provider invoice.")}`)}">EC ${esc(fmtUsd(win.ec?.total))}</span> · ${esc(fmtDuration(win.est_dur_s))}${esc(tmoBit)}</div>`
           : `<div class="subline muted">${esc(tr("No eligible pair", "无可用组合"))}</div>`;
 
       return `<tr class="${rKey === rt.selectedRole ? "is-selected" : ""}" data-rt-role="${esc(rKey)}" aria-selected="${rKey === rt.selectedRole ? "true" : "false"}">
@@ -18000,15 +18048,6 @@
       markRoutingDirty();
       renderRouting();
     });
-    on("rtLiveSeg", "click", event => {
-      const btn = event.target.closest("button[data-val]");
-      const d = routingPolicyDraft();
-      if (!btn || !d || d.live_engine === btn.dataset.val) return;
-      d.live_engine = btn.dataset.val;
-      if (state.routing.preview !== "compare") state.routing.preview = btn.dataset.val;
-      markRoutingDirty();
-      renderRouting();
-    });
     on("rtBurnGuardSeg", "click", event => {
       const btn = event.target.closest("button[data-val]");
       const d = routingPolicyDraft();
@@ -18427,6 +18466,11 @@
     });
     on("rtLadderBox", "click", handleRoutingLadderClick);
     on("rtLadderBox", "change", event => {
+      if (event.target.matches("[data-ladder-class]")) {
+        state.routing.selectedRole = event.target.value;
+        renderRouting();
+        return;
+      }
       if (!event.target.matches("[data-ladder-spotlight-select]")) return;
       state.routing.ladder.spotlightAgent = event.target.value;
       renderRoutingLadder();
@@ -18450,7 +18494,6 @@
       if (!btn) return;
       const rt = state.routing;
       const next = RT_COMPLEXITY_TIERS.includes(btn.dataset.val) ? btn.dataset.val : "all";
-      if (rt.ladder.viewMode === "comprehensive" && next !== "all") rt.ladder.viewMode = "detail";
       if (rt.ladder.viewMode === "ladder") {
         rt.ladder.activeTier = next === "all" ? "" : next;
         if (next !== "all") rt.ladder.openTiers = [next];
