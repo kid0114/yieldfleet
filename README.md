@@ -7,7 +7,7 @@ Set it once — routing adapts itself, with no static tables or constant retunin
 
 Your coding subscriptions run on rolling 5-hour/weekly/biweekly/monthly quota limits — unused headroom vanishes at reset, and hard tasks too often land on weak models. YieldFleet drops into Google Antigravity (`agy`), Pi (`pi-package`), Claude Code, OpenAI Codex CLI, Kimi, OMP, and Muse on macOS, Linux, and Windows 11 with pure Python 3.9+ stdlib, zero client fork, and zero API proxy. It combines dynamic economic routing (`p_rank`, `EC`), warm KV-cache sticky sessions, cross-family review, `L0–L4` + opt-in `Lx` capability probing, live zero-key leaderboards (`Terminal-Bench`, `AA Coding`, `LiveBench 2.0`), and a LAN/TUN mobile WebUI so every task goes to the right model before quota expires.
 
-<sub>Plugin-Level &amp; Non-Invasive &nbsp;|&nbsp; Dynamic Economic Routing &nbsp;|&nbsp; Antigravity Plugin · Pi Package · Standalone CLI &nbsp;|&nbsp; macOS · Linux · Windows 11</sub>
+<sub>Plugin-Level &amp; Non-Invasive &nbsp;|&nbsp; Zero Reverse Proxy &nbsp;|&nbsp; Dynamic Economic Routing &nbsp;|&nbsp; Antigravity Plugin · Pi Package · Standalone CLI &nbsp;|&nbsp; macOS · Linux · Windows 11</sub>
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="MIT License" /></a>
@@ -111,6 +111,7 @@ yf budget --brief
 ## Why YieldFleet
 
 - **Set it once — routing adapts itself** — No static model tables, no hand-tuned YAML workflows, and no constant manual switching. As quotas, speeds, real outcomes, and new models move, routing adjusts automatically.
+- **No reverse proxy — official CLIs, authorized use only** — YieldFleet never proxies traffic, relays API keys, pools shared accounts, or forks clients. It invokes your own logged-in official CLIs directly and reads official usage commands or local single-read quota snapshots (automation remains subject to each provider's terms of service).
 - **See what’s expiring before it vanishes** — Rolling `5h/7d/14d/30d` headroom drives a continuous pacing curve (`λ`, `h_equiv`) that blends 5h scarcity (`50% → 20%`) into a `5h guard` separate from weekly `EXPIRING` surplus, so expiring quota gets used without burning burst limits.
 - **Matched depth instead of one flagship for everything** — YieldFleet spreads work across all your subscriptions, model tiers, and thinking depths (`low` through `xhigh` / `max`). Routine lookups go to lighter, faster tiers; hard invariants and reviews get deeper reasoning. The healthy-anchor quality gate enforces absolute `p_rank` burn floors for expiring-quota discounts (`L1 0.58`, `L2 0.68`, `L3 0.75`, `L4 0.80`; `L0` lookup stays separate). Explicit pins run the agent you named or return an admission error, never a silent substitute, with a one-line facts-only notice on guarded pins.
 - **Learns from your runs, not benchmark tweets** — Bayesian `p_rank` updates online from real outcomes, latency, and timeouts, with `Established · Provisional · Est.` evidence labels and sample counts shown separately; workload latency calibration (`g_role ∈ [1.0, 2.5]`) and `--dynamic-timeout` adapt to how long your tasks actually take.

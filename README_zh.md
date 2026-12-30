@@ -7,7 +7,7 @@
 
 你的编程订阅受限于 5 小时 / 每周 / 双周 / 每月滚动额度，到期没用完就清零，难活还常被派给弱模型。YieldFleet 直接挂进 Google Antigravity（`agy`）、Pi（原生 `pi-package`）以及本机已登录的 Claude Code、OpenAI Codex CLI、Kimi、OMP、Muse，原生支持 macOS、Linux、Windows 11，采用纯 Python 3.9+ 标准库，零客户端魔改、零 API 代理中转。它以动态经济性路由（`p_rank`、`EC`）、热 KV-Cache 粘性会话、跨模型家族审查、`L0–L4` 与可选 `Lx` 能力探测、免 Key 实时榜单（`Terminal-Bench`、`AA Coding`、`LiveBench 2.0`）以及局域网 / TUN 手机 WebUI，在额度重置前把每一份订阅都用在刀刃上。
 
-<sub>插件级零入侵 &nbsp;|&nbsp; 动态经济性调度 &nbsp;|&nbsp; Antigravity 插件 · Pi Package · 独立 CLI &nbsp;|&nbsp; macOS · Linux · Windows 11</sub>
+<sub>插件级零入侵 &nbsp;|&nbsp; 零反代中转 &nbsp;|&nbsp; 动态经济性调度 &nbsp;|&nbsp; Antigravity 插件 · Pi Package · 独立 CLI &nbsp;|&nbsp; macOS · Linux · Windows 11</sub>
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="MIT License" /></a>
@@ -111,6 +111,7 @@ yf budget --brief
 ## 为什么选择 YieldFleet
 
 - **装好不用天天折腾，派活自己会进化** —— 不维护静态模型表，不用手写 YAML 工作流，也不用频繁手动切模型；额度、速度、真实结果和新模型一变，路由会自动跟着调整。
+- **零反代、零中转，直接调用官方 CLI** —— 不搭反代、不转发 API 请求、不搞共享号池、也不魔改客户端。YieldFleet 直接调用你本机已登录的官方 CLI，只读获取官方用量命令或本地凭据配额窗口（自动化使用仍须遵守各服务商服务条款）。
 - **在额度清零前看见并消化它** —— 围绕 5 小时 / 7 天 / 14 天 / 30 天（`5h/7d/14d/30d`）滚动余量连续调节经济曲线（`λ`、`h_equiv`），当 5h 余量从 50% 降到 20% 时触发独立的 `5h guard`（`5h 节流`），与周 `EXPIRING` 临期红利互不掩盖。
 - **按难度匹配思考深度，而不是凡事都砸给顶配模型** —— YieldFleet 在你的所有订阅、模型档位与思考深度（`low` 到 `xhigh` / `max`）之间错落分配任务：查检与小改走轻量快档，复杂不变量与审查用更深推理。健康锚点质量门为临期折扣设定绝对 `p_rank` 烧额底线（`L1 0.58`、`L2 0.68`、`L3 0.75`、`L4 0.80`；纯查检 `L0` 单独区分）。显式指定要么跑你点名的 Agent，要么返回准入错误，绝不偷换；受限指定仅给一行事实提示。
 - **从你的真实运行里学习，而不是看榜单跑分吹水** —— 贝叶斯 `p_rank` 按真实评级、耗时与超时在线更新，并用 `Established · Provisional · Est.`（`充分实测 · 初步实测 · 估算`）标明证据量；动态延迟校准（`g_role ∈ [1.0, 2.5]`）与 `--dynamic-timeout` 随真实任务时长自适应。
