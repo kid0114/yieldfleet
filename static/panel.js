@@ -71,7 +71,7 @@
     "Antigravity usage filter": "反重力用量显示切换", "No AGY": "不含 AGY", "+ Delegated AGY": "+ 派工 AGY",
     "+ Main AGY": "+ 含主控 AGY", "agy-main": "AGY 主控",
     "Native": "原生子代理", "Swarm": "Swarm", "AGY Native": "AGY 原生子代理",
-    "No live quota API · 14d usage & cooldown": "无余量接口 · 记录14天用量与冷却",
+    "No live quota API · {days}d usage & cooldown": "无余量接口 · 记录{days}天用量与冷却",
     "Include delegated agy-fleet runs and main-agent Antigravity turns (deduplicated by conversation ID; input and output tokens bucketed by each transcript turn's local date, matching agy-check; see /check for turn-level detail)": "同时包含派工 AGY 与主控 AGY 各轮用量（按会话 ID 去重；输入及输出 token 按 transcript 中每轮时间戳的本地日期归桶，与 agy-check 一致；分轮明细请看 /check）",
     "Exclude Antigravity (agy / agy-3p) so totals stay separate from agy-check": "排除反重力（agy / agy-3p），与 agy-check 统计严格不重叠",
     "Include agy-fleet dispatched agy & agy-3p ledger runs (excludes main interactive sessions)": "包含 agy-fleet 派工记录的 agy 与 agy-3p 用量（不扫主对话）",
@@ -2698,7 +2698,7 @@
       const actionCell = wakeBtn || burnBtn ? `<div class="cell-actions">${burnBtn}${wakeBtn}</div>` : '<span class="muted">—</span>';
       const telemetryUnknown = !r.allowance_unavailable && (r.telemetry_unknown === true
         || (r.weekly_rem_pct == null && r.window_5h_rem_pct == null && String(r.source || "").includes("no quota API")));
-      const quotaUnknownHtml = `<div class="subline muted tabular">${esc(t("No live quota API · 14d usage & cooldown"))}</div>`;
+      const quotaUnknownHtml = `<div class="subline muted tabular">${esc(t("No live quota API · {days}d usage & cooldown", { days: usageDays || 14 }))}</div>`;
       // Outstanding reservations are already spent for the next dispatch, so the meters show what is left after them.
       const heldTip = tr("Remaining quota after reservations held by running workers", "扣除运行中进程预留后的剩余配额");
       const heldNote = pctHeld => pctHeld > 0 ? `<span class="nowrap" title="${esc(heldTip)}">${esc(tr(`${pctHeld.toFixed(pctHeld < 10 ? 1 : 0)}% reserved`, `已预留 ${pctHeld.toFixed(pctHeld < 10 ? 1 : 0)}%`))}</span>` : "";
@@ -5071,8 +5071,16 @@
     return out;
   }
 
+  function fmtCooldownLeft(hours) {
+    if (!finite(hours)) return "";
+    if (hours > 0 && hours * 3600 < 60) return "<1m";
+    return typeof fmtDuration === "function" ? fmtDuration(Math.max(0, hours * 3600)) : `${Math.max(1, Math.ceil(hours * 60))}m`;
+  }
   function rtReasonLabel(reason, cooldownHours) {
-    if (reason === "cooldown") return tr(`⏱ cooldown${finite(cooldownHours) ? ` ${cooldownHours.toFixed(1)}h` : ""}`, `⏱ 冷却中${finite(cooldownHours) ? ` ${cooldownHours.toFixed(1)}h` : ""}`);
+    if (reason === "cooldown") {
+      const left = fmtCooldownLeft(cooldownHours);
+      return tr(`⏱ cooldown${left ? ` ${left}` : ""}`, `⏱ 冷却中${left ? ` ${left}` : ""}`);
+    }
     if (reason === "tier") return tr("✕ tier", "✕ 段位不足");
     if (reason === "complexity_floor") return tr("✕ below role floor", "✕ 低于职能复杂度底线");
     if (reason === "focus_pool") return tr("✕ focus pool", "✕ 非聚焦池");
@@ -5876,10 +5884,47 @@
     const boxes = [];
     const placed = new Map();
     const leaders = [];
-    // 12px real CSS-pixel glyph widths: CJK ~12px, mono ASCII ~7.3px (7.5px for bold winner labels).
-    const textWidth = (txt, isWin) => [...txt].reduce((sum, ch) => sum + (ch.charCodeAt(0) > 255 ? 12.5 : isWin ? 7.9 : 7.6), 9);
+    // CSS sets .rt-pareto-dot-lbl to 13px only in expanded Pareto above 640px, else 12px (mono, 600 weight).
+    const fontSize = state.insights.expandedCard === "pareto" && typeof window !== "undefined" && window.innerWidth > 640 ? 13 : 12;
+    const textWidth = txt => [...txt].reduce((sum, ch) => sum + (ch.codePointAt(0) > 255 ? 1.05 * fontSize : 0.67 * fontSize), 9);
     // Plot-area bounds: labels never touch the Y-axis ticks / rotated axis title (left) or the frame edges.
     const BOUND_L = padL + 4, BOUND_R = W - padR - 2, BOUND_T = padT + 2, BOUND_B = H - padB - 2;
+    const maxLabelW = Math.max(40, BOUND_R - BOUND_L);
+    // Middle-ellipsize display text only, preserving the thinking ':level' suffix and trailing '*'.
+    const ellipsizeMiddle = txt => {
+      if (textWidth(txt) <= maxLabelW) return txt;
+      const star = txt.endsWith("*") ? "*" : "";
+      const core = star ? txt.slice(0, -1) : txt;
+      const ci = core.lastIndexOf(":");
+      const tail = ci >= 0 ? `${core.slice(ci)}${star}` : star;
+      const headChars = [...(ci >= 0 ? core.slice(0, ci) : core)];
+      const build = keep => {
+        if (keep <= 0) return `…${tail}`;
+        const left = Math.ceil(keep / 2), right = Math.floor(keep / 2);
+        const parts = [...headChars.slice(0, left), "…"];
+        if (right) parts.push(...headChars.slice(headChars.length - right));
+        return `${parts.join("")}${tail}`;
+      };
+      let lo = 0, hi = headChars.length, best = "";
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const cand = build(mid);
+        if (textWidth(cand) <= maxLabelW) { best = cand; lo = mid + 1; } else hi = mid - 1;
+      }
+      if (best) return best;
+      // Pathological narrow plot where ':level' alone exceeds maxLabelW: end-truncate cleanly.
+      const all = [...txt];
+      for (let n = all.length - 1; n >= 1; n--) {
+        const cand = `${all.slice(0, n).join("")}…`;
+        if (textWidth(cand) <= maxLabelW) return cand;
+      }
+      return "…";
+    };
+    // Compute display text + measured width once per queue entry so placement retries never re-measure.
+    for (const entry of queue) {
+      entry.dispTxt = ellipsizeMiddle(entry.txt);
+      entry.dispW = textWidth(entry.dispTxt);
+    }
     const outOfView = b => b.x1 < BOUND_L || b.x2 > BOUND_R || b.y1 < BOUND_T || b.y2 > BOUND_B;
     const collides = (b, dotList, avoidDeadline, relaxed = false) => {
       if (avoidDeadline && finite(deadlineX) && b.x1 <= deadlineX + 4 && b.x2 >= deadlineX - 4) return true;
@@ -5895,12 +5940,12 @@
     const nonPriorDots = dots.filter(p => p.evCls !== "prior");
     const allMode = mode === "all";
     const winnerMode = mode === "winner";
-    // Shift a candidate box fully inside the plot bounds. A label wider than the plot is pinned to x1 = BOUND_L
-    // so it still renders. A shifted box drops its stale leader (ensureLeader recomputes it).
+    // Shift a candidate box fully inside the plot bounds: clamp x1 into [BOUND_L, BOUND_R - w] and apply
+    // the same dx to x, x1, x2. A shifted box drops its stale leader (ensureLeader recomputes it).
     const fit = t => {
-      let dx = 0, dy = 0;
-      if (t.x2 > BOUND_R) dx = BOUND_R - t.x2;
-      if (t.x1 + dx < BOUND_L) dx = BOUND_L - t.x1;
+      const maxX1 = Math.max(BOUND_L, BOUND_R - (t.x2 - t.x1));
+      const dx = Math.min(maxX1, Math.max(BOUND_L, t.x1)) - t.x1;
+      let dy = 0;
       if (t.y1 < BOUND_T) dy = BOUND_T - t.y1;
       else if (t.y2 > BOUND_B) dy = BOUND_B - t.y2;
       return dx || dy ? { ...t, x: t.x + dx, y: t.y + dy, x1: t.x1 + dx, x2: t.x2 + dx, y1: t.y1 + dy, y2: t.y2 + dy, leader: null } : t;
@@ -5914,8 +5959,8 @@
       return { ...t, leader: { x1: pt.cx + dx / d * pt.r, y1: pt.cy + dy / d * pt.r, x2: nx, y2: ny } };
     };
     const tryPlace = (entry, dotList, avoidDeadline, extended = false) => {
-      const { pt, txt } = entry;
-      const w = textWidth(txt, pt.kind === "win");
+      const { pt } = entry;
+      const w = entry.dispW;
       const r = pt.r;
       const dxNear = r + 3.5;
       const dxFar = extended ? r + 26 : dxNear;
@@ -5950,11 +5995,11 @@
       }
       return ensureLeader(tries.find(t => !overlaps(t, dotList, avoidDeadline)) || null, pt);
     };
-    // Six near-dot candidates clamped into the plot bounds. Never empty: if a label is wider than the plot
-    // every candidate is still returned (pinned to x1 = BOUND_L) so must-show labels can always render.
+    // Six near-dot candidates clamped into the plot bounds. Never empty: must-show labels always render
+    // at the clamped near-dot position rather than being dropped.
     const clampedFallbacks = entry => {
-      const { pt, txt } = entry;
-      const w = textWidth(txt, pt.kind === "win");
+      const { pt } = entry;
+      const w = entry.dispW;
       const dxN = pt.r + 4, up = pt.cy - pt.r - 4, down = pt.cy + pt.r + 12;
       const mk = (x, y, anchor, x1, x2) => ({ x, y, anchor, x1, x2, y1: y - 10, y2: y + 2, leader: null });
       const clamped = [
@@ -5990,7 +6035,7 @@
         }
         if (chosen) {
           boxes.push(chosen);
-          placed.set(entry.pt, { ...chosen, txt: entry.txt });
+          placed.set(entry.pt, { ...chosen, txt: entry.dispTxt });
           if (chosen.leader) leaders.push({ ...chosen.leader, pinKey: entry.pt.pinKey, kind: entry.pt.kind });
         }
       }
@@ -6358,7 +6403,7 @@
     const scrollHint = allowScroll && vw <= 640 ? chartScrollHintHtml() : "";
     const svgStyle = allowScroll ? `width:${W}px;min-width:${W}px;max-width:${W}px` : `width:100%;max-width:${W}px`;
     const svgHtml = `<svg class="${cls}" viewBox="0 0 ${W} ${H}" style="${svgStyle}" role="img" aria-label="${esc(ariaLabel)}">${paretoGridSvg(scale)}${backShapes.join("")}${leaderLines}${midShapes.join("")}${topShapes.join("")}${labels.join("")}</svg>`;
-    return `<div class="rt-pareto-wrap">${allowScroll ? `<div class="rt-pareto-scroll" data-pareto-scroll-key="${esc(scrollKey)}">${svgHtml}</div>${scrollHint}` : svgHtml}<div class="rt-pareto-hover-tip" aria-hidden="true"></div></div>`;
+    return `<div class="rt-pareto-wrap">${allowScroll ? `${scrollHint}<div class="rt-pareto-scroll" data-pareto-scroll-key="${esc(scrollKey)}">${svgHtml}</div>` : svgHtml}<div class="rt-pareto-hover-tip" aria-hidden="true"></div></div>`;
   }
 
   // Structured HTML hover popover for a Pareto dot/diamond.
@@ -6424,6 +6469,8 @@
       if (box.w && box.h) tip._tipBox = box;
     }
     const pad = 6;
+    const hintEl = wrap.querySelector(".chart-scroll-hint");
+    const topPad = hintEl && hintEl.offsetHeight ? Math.max(pad, hintEl.getBoundingClientRect().bottom - rect.top + 4) : pad;
     const tipW = Math.min(box.w || 240, Math.max(120, rect.width - pad * 2));
     const tipH = box.h || 100;
     const cx = trect.left - rect.left + trect.width / 2;
@@ -6443,8 +6490,8 @@
       const belowTop = trect.bottom - rect.top + 10;
       const aboveTop = trect.top - rect.top - tipH - 10;
       top = (belowTop + tipH + pad <= rect.height) ? belowTop
-        : (aboveTop >= pad) ? aboveTop
-        : Math.max(pad, Math.min(rect.height - tipH - pad, belowTop));
+        : (aboveTop >= topPad) ? aboveTop
+        : Math.max(topPad, Math.min(rect.height - tipH - pad, belowTop));
     }
     const minLeft = Math.max(pad, 8 - rect.left);
     const maxLeft = Math.min(rect.width - tipW - pad, (window.innerWidth || rect.right) - rect.left - tipW - 8);
@@ -6452,7 +6499,7 @@
     const vpMinTop = 8 - rect.top;
     const vpMaxTop = (window.innerHeight || rect.bottom) - rect.top - tipH - 8;
     const maxTop = Math.min(rect.height - tipH - pad, vpMaxTop);
-    const minTop = maxTop < pad ? vpMinTop : Math.max(pad, vpMinTop);
+    const minTop = maxTop < topPad ? vpMinTop : Math.max(topPad, vpMinTop);
     top = Math.max(minTop, Math.min(Math.max(minTop, maxTop), top));
     const transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
     if (tip._tipTransform !== transform) {
@@ -6595,6 +6642,10 @@
     return `${colorRow}<div class="rt-pareto-legend">${items.map(([s, l]) => `<span class="rt-leg-item">${s}${esc(l)}</span>`).join("")}</div>`;
   }
 
+  function paretoMissingCostNoticeHtml() {
+    return `<div class="rt-pareto-empty-notice" role="status">${esc(tr("Missing cost data: active unit cost is unavailable for all otherwise-plottable candidates on this cost axis. Switch to Speed / Quality axes or check pricing.", "缺少价格数据：当前成本轴下所有本可绘制的候选均缺少有效单价。请切换至速度/质量轴或检查价格设置。"))}</div>`;
+  }
+
   // Single-role Pareto: raw effective-duration axis, role + specialty policy header, n>=5 measured frontier.
   function renderParetoSvg(roleObj, candidates = paretoCandidatesForRole(roleObj)) {
     const body = $("rtParetoBody");
@@ -6630,7 +6681,9 @@
       winnerItem, showPriors,
     });
     if (!allPlot.length) {
-      setHtml(body, `${toolbar}<div class="rt-pareto-empty-notice" role="status">${esc(tr("No measured candidates to plot (all priors or censored-only).", "暂无实测候选可绘制（全部为仅先验或仅截断）。"))}</div>${footer}`);
+      const missingCost = rt.paretoAxes !== "speed_quality" && (plotIn.length + plotOff.length + plotCooldown.length + plotCensored.length) > 0;
+      const notice = missingCost ? paretoMissingCostNoticeHtml() : `<div class="rt-pareto-empty-notice" role="status">${esc(tr("No measured candidates to plot (all priors or censored-only).", "暂无实测候选可绘制（全部为仅先验或仅截断）。"))}</div>`;
+      setHtml(body, `${toolbar}${notice}${footer}`);
       return;
     }
     const containerW = paretoContainerWidth(body);
@@ -6763,13 +6816,20 @@
       authOnlyCount, specActive,
     }) + tierNote + filterNote + specNote;
     const axisOk = item => rt.paretoAxes === "speed_quality" || finite(paretoActiveUnitCost(item.c));
-    const plottedEntries = entries.map(e => ({
-      ...e,
-      plotIn: [...(showPriors ? e.inSplit.priors : []), ...e.inSplit.measured].filter(axisOk),
-      plotOff: [...(showPriors ? e.offSplit.priors : []), ...e.offSplit.measured].filter(axisOk),
-      plotCooldown: (showCooldown ? e.cooldownRaw : []).filter(axisOk),
-      plotCensored: (showCensored ? [...e.inSplit.censoredOnly, ...e.offSplit.censoredOnly] : []).filter(axisOk),
-    }));
+    const plottedEntries = entries.map(e => {
+      const rawIn = [...(showPriors ? e.inSplit.priors : []), ...e.inSplit.measured];
+      const rawOff = [...(showPriors ? e.offSplit.priors : []), ...e.offSplit.measured];
+      const rawCool = showCooldown ? e.cooldownRaw : [];
+      const rawCens = showCensored ? [...e.inSplit.censoredOnly, ...e.offSplit.censoredOnly] : [];
+      return {
+        ...e,
+        preCostCount: rawIn.length + rawOff.length + rawCool.length + rawCens.length,
+        plotIn: rawIn.filter(axisOk),
+        plotOff: rawOff.filter(axisOk),
+        plotCooldown: rawCool.filter(axisOk),
+        plotCensored: rawCens.filter(axisOk),
+      };
+    });
     const allPlot = plottedEntries.flatMap(e => [...e.plotIn, ...e.plotOff, ...e.plotCooldown, ...e.plotCensored]);
     const plotCount = e => e.plotIn.length + e.plotOff.length + e.plotCooldown.length + e.plotCensored.length;
     const winnerOf = e => e.inSplit.measured.find(i => i.c.pair_id === e.winId)
@@ -6780,7 +6840,9 @@
         priors: e.inSplit.priors, censoredOnly: e.inSplit.censoredOnly,
         winnerItem: winnerOf(e), showPriors, roleTag: true,
       })).join("");
-      setHtml(body, `${toolbar}${backBar}<div class="rt-pareto-empty-notice" role="status">${esc(tr("No measured candidates to plot (all priors or censored-only).", "暂无实测候选可绘制（全部为仅先验或仅截断）。"))}</div>${emptyFooter}`);
+      const missingCost = rt.paretoAxes !== "speed_quality" && plottedEntries.some(e => e.preCostCount > 0);
+      const notice = missingCost ? paretoMissingCostNoticeHtml() : `<div class="rt-pareto-empty-notice" role="status">${esc(tr("No measured candidates to plot (all priors or censored-only).", "暂无实测候选可绘制（全部为仅先验或仅截断）。"))}</div>`;
+      setHtml(body, `${toolbar}${backBar}${notice}${emptyFooter}`);
       return;
     }
 
@@ -6867,6 +6929,7 @@
             <div class="rt-pareto-empty-main">
               <div class="rt-pareto-empty-policy">${paretoRolePolicyText(e.role, data?.specialty_catalog)}</div>
               <div class="rt-pareto-empty-meta">
+                ${rt.paretoAxes !== "speed_quality" && e.preCostCount > 0 ? `<span class="rt-pareto-note-pill">${esc(tr("Missing unit cost for cost axis", "缺少有效单价（成本轴）"))}</span>` : ""}
                 ${priorCount > 0 ? `<span class="rt-pareto-note-pill">${esc(t("Untested priors: {count}", { count: priorCount }))}</span>` : ""}
                 ${winnerNote ? `<span class="rt-pareto-note-warn">${esc(winnerNote)}</span>` : ""}
               </div>
@@ -11182,7 +11245,8 @@
 
   function renderScorecardWidget(bodyEl, ctx) {
     mountScorecardCard();
-    renderScorecard(ctx.globalData);
+    // renderInsightCard / renderInsights run applyInsightsFamilyFilterInPlace once after widget render.
+    renderScorecard(ctx.globalData, false);
   }
 
   function renderSlowWindowWidget(bodyEl, ctx) {
@@ -15170,7 +15234,7 @@
     return `data-family="${esc(insightsFamilyOf(row))}" data-agent="${esc(row?.agent_id || "")}"`;
   }
 
-  function renderScorecard(globalData) {
+  function renderScorecard(globalData, applyFamilyDim = true) {
     const sc = state.scorecard;
     const selectedRoles = state.insights.roles;
     const hasRoleFilter = selectedRoles.length > 0;
@@ -15322,7 +15386,7 @@
         : ["", "Runs", "OK / Runs", "Duration p50/p90", "TTFT / tok/s", "Cache hit", "Est. $/run", "Trusted quality"];
       Array.from(trEl.children).forEach((td, i) => { if (labels[i]) td.dataset.label = labels[i]; });
     });
-    applyInsightsFamilyFilterInPlace();
+    if (applyFamilyDim) applyInsightsFamilyFilterInPlace();
   }
 
   const MISS_INFO_REASONS = new Set(["legacy_no_trace", "truncated_no_usage", "running_no_turn_yet"]);
@@ -18723,8 +18787,8 @@
         const next = segBtn.dataset.val === "role" ? "role" : "agent";
         if (state.scorecard.group === next) return;
         state.scorecard.group = next;
-        renderScorecard(state.usage.data);
-        renderInsights();
+        // Grouping is scorecard-local; renderInsightCard also stamps family dimming once.
+        renderInsightCard("scorecard");
       }
     });
     on("insightsGrid", "change", event => {
@@ -18735,7 +18799,6 @@
         state.scorecard.role = val;
         state.insights.roles = val ? [val] : [];
         invalidateInsightsFiltered();
-        renderScorecard(state.usage.data);
         renderInsights();
         return;
       }
@@ -18746,7 +18809,6 @@
         if (!state.insights.specialty) state.insights.paretoAuthOnly = false;
         invalidateInsightsParetoSpec();
         invalidateInsightsFiltered();
-        renderScorecard(state.usage.data);
         renderInsights();
       }
     });
@@ -20243,8 +20305,7 @@
       if (isControl) {
         renderRoutingViz(state.routing.data);
       } else {
-        renderInsights();
-        if (state.tab === "control" && state.routing.selectedRole != null) renderRoutingViz(state.routing.data);
+        renderInsightCard("pareto");
       }
     };
     on("insightsGrid", "change", event => {
@@ -20256,12 +20317,12 @@
       else if (chk.dataset.rtPareto === "cooldown") state.routing.paretoShowCooldown = Boolean(chk.checked);
       else if (chk.dataset.rtPareto === "censored") state.routing.paretoShowCensored = Boolean(chk.checked);
       else if (chk.dataset.rtPareto === "auth-only") state.insights.paretoAuthOnly = Boolean(chk.checked);
-      renderInsights();
+      renderInsightCard("pareto");
     });
     // Pin click / sticky-tip close / outside-click dismissal for any Pareto wrap (Insights grid or Control body).
     const rerenderPareto = wrap => {
       if (wrap?.closest("#rtParetoBody")) renderRoutingViz(state.routing.data);
-      else renderInsights();
+      else renderInsightCard("pareto");
     };
     const toggleParetoPin = dot => {
       const key = dot.dataset.paretoPin;
@@ -20313,8 +20374,7 @@
       if (isControl) {
         renderRoutingViz(state.routing.data);
       } else {
-        renderInsights();
-        if (state.tab === "control" && state.routing.selectedRole != null) renderRoutingViz(state.routing.data);
+        renderInsightCard("pareto");
       }
     };
     on("rtParetoBody", "click", handleParetoWrapClick);
@@ -20338,7 +20398,7 @@
       if (toggleOthersBtn) {
         state.routing.paretoShowOtherRoles = !state.routing.paretoShowOtherRoles;
         try { localStorage.setItem(PARETO_SHOW_OTHER_ROLES_KEY, state.routing.paretoShowOtherRoles ? "1" : "0"); } catch (_) {}
-        renderInsights();
+        renderInsightCard("pareto");
         return;
       }
       const rolePill = event.target.closest("button[data-rt-pareto-role]");
@@ -20385,22 +20445,21 @@
       const enableBtn = event.target.closest("[data-rt-pareto=\"enable-priors\"]");
       if (enableBtn) {
         state.routing.paretoShowPriors = true;
-        renderInsights();
+        renderInsightCard("pareto");
         return;
       }
       const viewBtn = event.target.closest("button[data-rt-pareto-view]");
       if (viewBtn) {
         state.routing.paretoView = viewBtn.dataset.rtParetoView === "overlay" ? "overlay" : "facets";
         if (state.routing.paretoView === "overlay") state.insights.expandedFacetRole = null;
-        renderInsights();
+        renderInsightCard("pareto");
         return;
       }
       const labelBtn = event.target.closest("button[data-rt-pareto-label]");
       if (labelBtn) {
         state.routing.paretoLabels = labelBtn.dataset.rtParetoLabel || "smart";
         try { localStorage.setItem("agy-fleet-pareto-labels", state.routing.paretoLabels); } catch (_) {}
-        renderInsights();
-        if (state.tab === "control" && state.routing.selectedRole != null) renderRoutingViz(state.routing.data);
+        renderInsightCard("pareto");
         return;
       }
       const axesBtn = event.target.closest("button[data-rt-pareto-axes]");
@@ -20409,8 +20468,7 @@
         if (!PARETO_AXES.includes(next) || state.routing.paretoAxes === next) return;
         state.routing.paretoAxes = next;
         try { localStorage.setItem("agy-fleet-pareto-axes", next); } catch (_) {}
-        renderInsights();
-        if (state.tab === "control" && state.routing.selectedRole != null) renderRoutingViz(state.routing.data);
+        renderInsightCard("pareto");
         return;
       }
       const tierBtn = event.target.closest("button[data-rt-pareto-tier]");
@@ -20432,8 +20490,7 @@
           state.routing.paretoSpeedScale = next;
           try { localStorage.setItem(PARETO_SPEED_SCALE_KEY, next); } catch (_) {}
         }
-        renderInsights();
-        if (state.tab === "control" && state.routing.selectedRole != null) renderRoutingViz(state.routing.data);
+        renderInsightCard("pareto");
         return;
       }
       const colorBtn = event.target.closest("button[data-rt-pareto-color-by]");
@@ -20442,8 +20499,7 @@
         if (!PARETO_COLOR_BY.includes(next) || state.routing.paretoColorBy === next) return;
         state.routing.paretoColorBy = next;
         try { localStorage.setItem(PARETO_COLOR_BY_KEY, next); } catch (_) {}
-        renderInsights();
-        if (state.tab === "control" && state.routing.selectedRole != null) renderRoutingViz(state.routing.data);
+        renderInsightCard("pareto");
         return;
       }
       const applyBtn = event.target.closest("button[data-rt-pareto-gate-apply]");
@@ -20455,8 +20511,7 @@
       if (gateBtn) {
         const preset = PARETO_GATE_PRESETS[gateBtn.dataset.rtParetoGate];
         if (!preset || !setParetoGateThresholds(preset.minN, preset.minConvs)) return;
-        renderInsights();
-        if (state.tab === "control" && state.routing.selectedRole != null) renderRoutingViz(state.routing.data);
+        renderInsightCard("pareto");
         return;
       }
     });
@@ -20536,7 +20591,7 @@
       }
       if (event.target.closest("[data-pareto-expand-back]")) {
         state.insights.expandedFacetRole = null;
-        renderInsights();
+        renderInsightCard("pareto");
       }
     });
     on("insightsGrid", "keydown", event => {
