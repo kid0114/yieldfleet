@@ -16,6 +16,8 @@ This index organizes YieldFleet's technical references, architecture notes, and 
 | [`QQ-GROUP.md`](QQ-GROUP.md) | Community QQ group (`1055633829`) and QR code |
 | [`../defaults/benchmark_probes.json`](../defaults/benchmark_probes.json) | Versioned `L0–L4` capability-boundary micro-benchmark probe pack, scoring rules, and living-benchmark references (`AA Coding Agent Index v2.1`, `LiveBench 2.0`, `SWE-bench Pro`, `Terminal-Bench`) |
 | [`../defaults/routing.json`](../defaults/routing.json) | Default routing policy parameters, `L0–L4` tier bands, burn floors, and role/specialty settings |
+| [`../defaults/AGENTS.example.md`](../defaults/AGENTS.example.md) | Optional, sanitized user-level rules template to copy into your own global or project instruction file (`GEMINI.md` / `AGENTS.md` / `CLAUDE.md`) — never auto-loaded and safe to customize |
+| [`../rules/AGENTS.md`](../rules/AGENTS.md) | Auto-loaded YieldFleet plugin rule (dispatch policy, worker briefs, review gates, `/fleet gate`); its agent roster block is refreshed via `scripts/agent-registry.py sync-rules` — do not overwrite with your user rules |
 | [`../install.sh`](../install.sh) | POSIX installer (`--mode standalone` / `--mode agy-plugin`, `--dry-run`, `--uninstall`, `--purge`) |
 | [`../install.ps1`](../install.ps1) | Native Windows installer (`-Mode standalone` / `-Mode agy-plugin`, `-DryRun`, `-Uninstall`, `-CliName`) |
 | [`../scripts/check-oss-hygiene.py`](../scripts/check-oss-hygiene.py) | Repository hygiene verifier (ensures zero leaked local paths, emails, IPs, or secrets) |

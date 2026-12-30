@@ -298,6 +298,8 @@ flowchart LR
 
 </details>
 
+> **提示 — 用户规则与插件规则的区别：** 可将 [`defaults/AGENTS.example.md`](defaults/AGENTS.example.md) 复制到你自己的全局或项目规则文件（如 `~/.gemini/config/GEMINI.md` 或 `<repo>/AGENTS.md`），按需启用语言与审查门禁规则；它独立于自动加载的插件规则 [`rules/AGENTS.md`](rules/AGENTS.md)（后者的 Agent 名单区块由 `scripts/agent-registry.py sync-rules` 自动刷新）。
+
 <details><summary><b>手机与远程访问（LAN 与 TUN）</b></summary>
 
 默认情况下，`yf panel` 严格绑定本机回环地址 `127.0.0.1:18920`。

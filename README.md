@@ -298,6 +298,8 @@ Automated usage remains subject to each provider's terms of service.
 
 </details>
 
+> **Tip — User rules vs. plugin rule:** Copy [`defaults/AGENTS.example.md`](defaults/AGENTS.example.md) into your own global or project instruction file (e.g. `~/.gemini/config/GEMINI.md` or `<repo>/AGENTS.md`) to add optional language and review-gating rules; it is separate from the auto-loaded plugin rule [`rules/AGENTS.md`](rules/AGENTS.md), whose roster block is refreshed via `scripts/agent-registry.py sync-rules`.
+
 <details><summary><b>Mobile &amp; Remote Access (LAN &amp; TUN)</b></summary>
 
 By default, `yf panel` binds strictly to `127.0.0.1:18920`.
