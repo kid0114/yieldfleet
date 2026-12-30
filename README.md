@@ -112,8 +112,9 @@ yf budget --brief
 
 - **Set it once — routing adapts itself** — No static model tables, no hand-tuned YAML workflows, and no constant manual switching. As quotas, speeds, real outcomes, and new models move, routing adjusts automatically.
 - **See what’s expiring before it vanishes** — Rolling `5h/7d/14d/30d` headroom drives a continuous pacing curve (`λ`, `h_equiv`) that blends 5h scarcity (`50% → 20%`) into a `5h guard` separate from weekly `EXPIRING` surplus, so expiring quota gets used without burning burst limits.
-- **Never burns weak models on hard work. Never silently swaps what you pinned.** — A healthy-anchor quality gate enforces absolute `p_rank` burn floors (`L1 0.58`, `L2 0.68`, `L3 0.75`, `L4 0.80`); explicit pins run the agent you named or return an admission error, with a one-line facts-only notice on guarded pins.
+- **Matched depth instead of one flagship for everything** — YieldFleet spreads work across all your subscriptions, model tiers, and thinking depths (`low` through `xhigh` / `max`). Routine lookups go to lighter, faster tiers; hard invariants and reviews get deeper reasoning. The healthy-anchor quality gate enforces absolute `p_rank` burn floors for expiring-quota discounts (`L1 0.58`, `L2 0.68`, `L3 0.75`, `L4 0.80`; `L0` lookup stays separate). Explicit pins run the agent you named or return an admission error, never a silent substitute, with a one-line facts-only notice on guarded pins.
 - **Learns from your runs, not benchmark tweets** — Bayesian `p_rank` updates online from real outcomes, latency, and timeouts, with `Established · Provisional · Est.` evidence labels and sample counts shown separately; workload latency calibration (`g_role ∈ [1.0, 2.5]`) and `--dynamic-timeout` adapt to how long your tasks actually take.
+- **Evaluate combos, not just models** — Lean harnesses for fast slices, full toolboxes for complete work, and charts that show where each one stops. The same model performs differently depending on the harness running it and the role it plays. YieldFleet evaluates both model and harness combinations across the `orchestrator → executor → reviewer` workflow, so you can keep the CLIs you already use and compare new ones without migrating: **Pi** keeps runtime overhead low for fast, focused slices; **Claude Code** and **Codex** offer a fuller toolbox for high-completeness work, at higher runtime cost. The 4×5 ladder, Pareto planes, combo scatter, and EC breakdowns show where each model and model–harness pair performs well and where it falls short.
 - **Live leaderboards anchor new models (`0` routing weight)** — Zero-key snapshots from `Terminal-Bench`, `AA Coding`, and `LiveBench 2.0` auto-fetch with `24h` conditional refresh (`ETag`) and unrated-only matching, alongside opt-in `L0–L4` local probes and frontier `Lx` capability probes.
 - **Warm caches, safe writes & 2-round cross-family review** — 24h sticky sessions reuse warm KV caches under a `min(500k, 80%)` context cap and rotate safely on branch switches, errors, or lock contention; clean Turn-1 quota errors fail over once, while touched files or Turn 2+ exit `75` (`HANDOFF_REQUIRED`) and reviews go to a different model family (2-round cap).
 - **Guardrails you control** — Per-pool and per-model scheduled time windows, an optional zero-token `/fleet gate` English check for inter-agent briefs, and pool lifecycle hygiene (`No enabled agents` demotion, `Inactive / Unsubscribed` cleanup, `awaiting_clock` clock activation).
@@ -127,6 +128,10 @@ See the [**full 16-pair EN/ZH gallery & docs index (`docs/README.md`)**](docs/RE
 
 <a href="docs/images/ladder-desktop-en.png"><img src="docs/images/ladder-desktop-en.png" alt="4x5 L1-L4 Dispatch Ladder Grid" width="100%" /></a>
 
+### Per-Tier Model Capability Cards (`Fast · L2 · L3 · Review · L4`)
+
+<a href="docs/images/overall-score-en.png"><img src="docs/images/overall-score-en.png" alt="Per-Tier Model Capability Cards" width="100%" /></a>
+
 ### Expected Cost (EC) Breakdown
 
 <a href="docs/images/ec-breakdown-en.png"><img src="docs/images/ec-breakdown-en.png" alt="5-Component Expected Cost Breakdown" width="100%" /></a>
@@ -135,6 +140,10 @@ See the [**full 16-pair EN/ZH gallery & docs index (`docs/README.md`)**](docs/RE
 
 <a href="docs/images/pareto-en.png"><img src="docs/images/pareto-en.png" alt="Role x Specialty Pareto Frontier" width="100%" /></a>
 
+### Bayesian Prior → Posterior &amp; Expectation Δ
+
+<a href="docs/images/insights-bayesian-en.png"><img src="docs/images/insights-bayesian-en.png" alt="Bayesian Prior to Posterior Replay and 3-Axis Expectation Delta" width="100%" /></a>
+
 ### Live Runs & Dynamic Timeouts
 
 <a href="docs/images/runs-en.png"><img src="docs/images/runs-en.png" alt="Live Worker Runs and Dynamic Timeouts" width="100%" /></a>
@@ -142,6 +151,18 @@ See the [**full 16-pair EN/ZH gallery & docs index (`docs/README.md`)**](docs/RE
 ### Multi-Agent Combos Flow
 
 <a href="docs/images/combos-en.png"><img src="docs/images/combos-en.png" alt="Multi-Agent Combos Flow" width="100%" /></a>
+
+### Multi-Agent Combos 2D Pareto Scatter
+
+<a href="docs/images/combos-scatter-en.png"><img src="docs/images/combos-scatter-en.png" alt="Multi-Agent Combos 2D Pareto Scatter" width="100%" /></a>
+
+### Execution Reliability &amp; Speed / Reasoning Depth
+
+<a href="docs/images/insights-reliability-en.png"><img src="docs/images/insights-reliability-en.png" alt="Execution Reliability and Speed / Reasoning Depth" width="100%" /></a>
+
+### 16-Week Multi-CLI Usage Heatmap
+
+<a href="docs/images/heatmap-en.png"><img src="docs/images/heatmap-en.png" alt="16-Week Multi-CLI Usage Heatmap" width="100%" /></a>
 
 ### Time Windows & English Gate
 
@@ -161,7 +182,7 @@ See the [**full 16-pair EN/ZH gallery & docs index (`docs/README.md`)**](docs/RE
   <a href="docs/images/ladder-mobile-en.png"><img src="docs/images/ladder-mobile-en.png" alt="Mobile Dispatch Ladder Bands" width="44%" /></a>
 </p>
 
-> **Environment & branding note:** Screenshots combine sanitized live-panel captures from daily dogfooding with Google Antigravity (`agy-yfleet` header, adapting automatically to `pi-yfleet`, `<host>-yfleet`, or `YieldFleet`) and static-JSON demo views (`Live Runs`, `Pareto Frontier`, `Combos Flow`, `Bayesian Replay`) so no private session IDs, usernames, or paths are shown.
+> **Environment & branding note:** Screenshots are uniform light-mode captures combining sanitized live-panel views from daily dogfooding with Google Antigravity (`agy-yfleet` header, adapting automatically to `pi-yfleet`, `<host>-yfleet`, or `YieldFleet`; real historical model records kept on data charts) and the static-JSON demo view for `Live Runs` so no private session IDs, usernames, paths, or prompts are shown.
 
 ## How It Compares
 
@@ -187,8 +208,8 @@ They compose naturally: use any workbench or terminal you like as your daily win
   1. **Dynamic capability (`p_rank`):** Starts from calibrated priors and updates online via Bayesian posteriors from real outcomes (`clean` / `rework` / `takeover` / `fail`), latency, and timeout rates — stronger arms earn more work; degrading ones step back automatically.
   2. **Dynamic economics (rolling window `λ`):** Each pool's effective cost continuously adjusts with live headroom — tightening as 5h burst drops (`50% → 20%`) and relaxing as expiring weekly/biweekly/monthly surplus nears reset (`h_equiv`), rather than chasing static per-token API list prices.
   3. **Dynamic latency & timeout calibration:** Estimated duration and wait-time cost update from observed completion times, while workload-level calibration (`g_role ∈ [1.0, 2.5]`) raises expected latency automatically when real tasks consistently run longer than prior estimates; at runtime, `--dynamic-timeout` extends while steps progress and cuts silent stalls early.
-  4. **Dynamic workflow combos:** Cross-family review and `orchestrator → executor → reviewer` combinations adapt online from your actual ledger instead of hard-coding one model pair forever.
-- **Why "YieldFleet" (yield management, not DeFi):** Unused subscription quota expires at reset with zero carryover. *Yield* means airline/hotel-style perishable-capacity management — turning paid subscription time windows into finished engineering work before reset — and *Fleet* is the mix of local coding-agent CLIs coordinated together.
+  4. **Adaptive model &amp; harness combinations:** YieldFleet uses outcomes from your run ledger to re-rank `orchestrator → executor → reviewer` pairings (including cross-family review) as new results arrive, rather than relying on a fixed table. Check the combo scatter and Pareto planes to see the observed capability limits of each model and model–harness pair before sending it a task.
+- **Core design: fixed guardrails, adaptive scheduling.** There are no hard-coded model chains. Routing adapts as quotas, execution speeds, observed outcomes, and available models change, while quality floors and explicit-pin guarantees stay fixed. Each task is placed by subscription, model tier, and thinking depth (`low` / `medium` / `high` / `xhigh` / `max`).
 
 ### Routing Economics &amp; Safety
 
@@ -307,6 +328,10 @@ git clone https://github.com/kid0114/agy-fleet-paper.git
 cd agy-fleet-paper
 ./reproduce.sh --verify-only
 ```
+
+## Roadmap
+
+- **Subscription overlap and redundancy (planned):** Use historical runs to distinguish overlapping coverage, underused subscriptions, and potentially redundant plans by task type and complexity tier (`L0–L4`).
 
 ## Community, Scope & License
 

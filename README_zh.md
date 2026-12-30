@@ -112,8 +112,9 @@ yf budget --brief
 
 - **装好不用天天折腾，派活自己会进化** —— 不维护静态模型表，不用手写 YAML 工作流，也不用频繁手动切模型；额度、速度、真实结果和新模型一变，路由会自动跟着调整。
 - **在额度清零前看见并消化它** —— 围绕 5 小时 / 7 天 / 14 天 / 30 天（`5h/7d/14d/30d`）滚动余量连续调节经济曲线（`λ`、`h_equiv`），当 5h 余量从 50% 降到 20% 时触发独立的 `5h guard`（`5h 节流`），与周 `EXPIRING` 临期红利互不掩盖。
-- **难活绝不交给弱模型，指定模型绝不偷换** —— 健康锚点质量门与绝对 `p_rank` 烧额底线（`L1 0.58`、`L2 0.68`、`L3 0.75`、`L4 0.80`）兜底质量；显式指定要么跑你点名的模型，要么直接返回准入错误，受限指定仅给一行事实提示。
+- **按难度匹配思考深度，而不是凡事都砸给顶配模型** —— YieldFleet 在你的所有订阅、模型档位与思考深度（`low` 到 `xhigh` / `max`）之间错落分配任务：查检与小改走轻量快档，复杂不变量与审查用更深推理。健康锚点质量门为临期折扣设定绝对 `p_rank` 烧额底线（`L1 0.58`、`L2 0.68`、`L3 0.75`、`L4 0.80`；纯查检 `L0` 单独区分）。显式指定要么跑你点名的 Agent，要么返回准入错误，绝不偷换；受限指定仅给一行事实提示。
 - **从你的真实运行里学习，而不是看榜单跑分吹水** —— 贝叶斯 `p_rank` 按真实评级、耗时与超时在线更新，并用 `Established · Provisional · Est.`（`充分实测 · 初步实测 · 估算`）标明证据量；动态延迟校准（`g_role ∈ [1.0, 2.5]`）与 `--dynamic-timeout` 随真实任务时长自适应。
+- **评估组合，而不只看单模型** —— 轻装 Harness 跑快活，全套工具啃硬仗，再用图表看清各自止步于何处。同一个模型在不同的 Harness 和角色下表现也不同。YieldFleet 在「主编排 → 执行器 → 审查器」流程中同时评估模型与 Harness 组合，不必因为出了新工具就迁移整套工作流：**Pi** 运行开销低，适合短平快切片；**Claude Code** 与 **Codex** 工具完备、交付扎实，但运行成本更高。4×5 阶梯网格、帕累托前沿、组合散点与 EC 拆解会直接展示每个模型与「模型–Harness」组合的强项与短板。
 - **实时榜单为新模型定位锚点（路由权重 `0`）** —— 自动拉取 `Terminal-Bench`、`AA Coding`、`LiveBench 2.0` 免 Key 快照（`24h` TTL / `ETag` 条件刷新、仅匹配未实测模型），配合按需本地 `L0–L4` 微基准与可选前沿 `Lx` 探针交叉参考。
 - **热缓存复用、安全写入与 2 轮跨家族审查** —— 24h 粘性会话在 `min(500k, 80%)` 上下文硬顶下复用热 KV-Cache，遇分支切换、报错或锁竞争自动轮换；首轮干净配额错误自动转移一次，涉及文件改动或第 2 轮起退出 `75`（`HANDOFF_REQUIRED`），审查交给不同模型家族（最多 2 轮）。
 - **由你掌控的护栏** —— 按池 / 按模型定时时间窗、默认关闭且零 Token 消耗的可选 `/fleet gate` 英文简报门控，以及干净的订阅池生命周期治理（`No enabled agents` / `无可用 Agent` 自动降级、`已停用 / 未续费` 归类清理、`awaiting_clock` 倒计时激活）。
@@ -127,6 +128,10 @@ yf budget --brief
 
 <a href="docs/images/ladder-desktop-zh.png"><img src="docs/images/ladder-desktop-zh.png" alt="4×5 L1–L4 阶梯网格" width="100%" /></a>
 
+### 分档模型能力卡片（`Fast · L2 · L3 · Review · L4`）
+
+<a href="docs/images/overall-score-zh.png"><img src="docs/images/overall-score-zh.png" alt="分档模型能力卡片" width="100%" /></a>
+
 ### 期望成本（EC）拆解
 
 <a href="docs/images/ec-breakdown-zh.png"><img src="docs/images/ec-breakdown-zh.png" alt="五分量期望成本拆解" width="100%" /></a>
@@ -135,6 +140,10 @@ yf budget --brief
 
 <a href="docs/images/pareto-zh.png"><img src="docs/images/pareto-zh.png" alt="角色 × 专长帕累托前沿" width="100%" /></a>
 
+### 贝叶斯先验 → 后验偏移与 3 轴偏差
+
+<a href="docs/images/insights-bayesian-zh.png"><img src="docs/images/insights-bayesian-zh.png" alt="贝叶斯先验到后验回放与三轴期望偏差" width="100%" /></a>
+
 ### 实时运行与动态超时
 
 <a href="docs/images/runs-zh.png"><img src="docs/images/runs-zh.png" alt="实时运行与动态超时" width="100%" /></a>
@@ -142,6 +151,18 @@ yf budget --brief
 ### 多智能体组合流向图
 
 <a href="docs/images/combos-zh.png"><img src="docs/images/combos-zh.png" alt="多智能体组合流向图" width="100%" /></a>
+
+### 多智能体组合二维帕累托散点
+
+<a href="docs/images/combos-scatter-zh.png"><img src="docs/images/combos-scatter-zh.png" alt="多智能体组合二维帕累托散点" width="100%" /></a>
+
+### 执行可靠性与速度 / 推理深度
+
+<a href="docs/images/insights-reliability-zh.png"><img src="docs/images/insights-reliability-zh.png" alt="执行可靠性与速度及推理深度" width="100%" /></a>
+
+### 16 周多 CLI 用量热力图
+
+<a href="docs/images/heatmap-zh.png"><img src="docs/images/heatmap-zh.png" alt="16 周多 CLI 用量热力图" width="100%" /></a>
 
 ### 定时时间窗与英文门控
 
@@ -161,7 +182,7 @@ yf budget --brief
   <a href="docs/images/ladder-mobile-zh.png"><img src="docs/images/ladder-mobile-zh.png" alt="手机端阶梯网格" width="44%" /></a>
 </p>
 
-> **运行环境与品牌说明：** 截图由脱敏后的日常实机面板（以 Google Antigravity 为主编排器，左上角显示 `agy-yfleet`，随宿主自动切换为 `pi-yfleet` / `<host>-yfleet` / `YieldFleet`）与静态演示数据视图（实时运行、帕累托前沿、组合流向图、贝叶斯回放）组成，确保不泄露任何真实会话 ID、用户名或本机路径。
+> **运行环境与品牌说明：** 截图统一采用浅色模式，由脱敏后的日常实机面板（以 Google Antigravity 为主编排器，左上角显示 `agy-yfleet`，随宿主自动切换为 `pi-yfleet` / `<host>-yfleet` / `YieldFleet`；数据图保留真实历史记录）与「实时运行」静态演示视图组成，确保不泄露任何真实会话 ID、用户名、本机路径或任务提示词。
 
 ## 与相关工具对比
 
@@ -187,8 +208,8 @@ YieldFleet、多 CLI 工作台与 API 网关解决的是技术栈里互补的三
   1. **能力与质量动态更新（`p_rank`）：** 从合理先验出发，随每次真实运行评级（`clean` / `rework` / `takeover` / `fail`）、耗时与超时率做在线贝叶斯后验修正——表现超预期就自动提权，退化就自动降权。
   2. **经济性与配额成本动态波动（滚动窗口 `λ`）：** 每个订阅池的有效成本不是固定的 API 单价，而是随实时余量连续变化——5h 短时余量从 `50%` 降到 `20%` 时自动收紧护栏，周 / 双周 / 月度盈余临近重置时（`h_equiv` 曲线）自动降价优先消化。
   3. **延迟与超时时间动态校准：** 模型预估耗时与等待成本随真实完成时间持续更新；当某类任务普遍跑得比先验预期更慢时，自动触发只升不降的负载校准（`g_role ∈ [1.0, 2.5]`）修正延迟估计；运行期 `--dynamic-timeout` 随输出和工具进展动态续期、遇静默提前终止。
-  4. **多 Agent 组合动态演进：** 跨模型家族审查与「主编排 → 执行器 → 审查器」组合同样随本地账本持续更新，不再写死单一固定搭档。
-- **为什么叫 YieldFleet（收益管理，非金融理财）：** **Yield** 取自航空/酒店业的易逝容量收益管理——未用完的包月额度重置归零、无法结转，目标是在重置前把已付费容量转化为实打实的工程产出；**Fleet** 指本机协同调度的多套编程 CLI。
+  4. **模型与 Harness 组合自适应重排：** YieldFleet 不依赖固定搭档表，而是根据本地账本中的真实结果动态重排「主编排 → 执行器 → 审查器」组合（含跨家族审查）。派活前可直接查看组合散点与帕累托前沿，了解各模型与「模型–Harness」组合的实测能力边界。
+- **核心设计：固定护栏，自适应调度。** 没有写死的模型链。质量底线与显式指定保障保持不变；调度会随额度、执行速度、实测结果与可用模型变化而调整，为每个任务选择对应的订阅池、模型档位与思考深度（`low` / `medium` / `high` / `xhigh` / `max`）。
 
 ### 路由经济性与安全边界
 
@@ -307,6 +328,10 @@ git clone https://github.com/kid0114/agy-fleet-paper.git
 cd agy-fleet-paper
 ./reproduce.sh --verify-only
 ```
+
+## 后续方向
+
+- **订阅重叠与冗余分析（规划中）：** 基于历史运行记录，按任务类型与复杂度层级（`L0–L4`）区分重叠覆盖、低频使用与潜在冗余的订阅方案。
 
 ## 社区、使用范围与许可证
 
