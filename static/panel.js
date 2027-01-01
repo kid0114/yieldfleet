@@ -2323,8 +2323,6 @@
       const cachedLabel = baseReset === "—" ? cachedNote : `${baseReset} · ${cachedNote}`;
       return `<div class="meter-wrap tabular" title="${esc(noAllowanceTip)}"><div class="meter sm dim" role="meter" aria-label="${esc(tr("Quota remaining", "剩余配额"))}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${value}"><div class="meter-fill ${quotaTone(pct, row, isWeekly)}" style="width:${value}%"></div></div><span class="muted">${Math.round(pct)}%</span></div><div class="subline muted tabular" title="${esc(noAllowanceTip)}">${esc(cachedLabel)}${no5hClearBtn}</div>`;
     }
-    // extraNote is built internally from escaped copy/numbers and may wrap a nowrap token.
-    const subHtml = extraNote && !expired ? `${esc(baseReset)} · ${extraNote}` : esc(baseReset);
     const hasAuthoritative5h = finite(row?.window_5h_eff_rem_pct) || finite(row?.window_5h_rem_pct) || finite(row?.window_5h_hours_left) || (Boolean(row?.five_hour_guard) && row.five_hour_guard !== "NONE");
     if (!isWeekly && !finite(pct) && !hasAuthoritative5h && (row?.pool === "grok" || row?.no_5h_window)) {
       const weeklyOnlyText = esc(tr("Weekly limit only", "仅限周额度"));
@@ -2341,8 +2339,9 @@
     const markNo5hBtn = canMarkNo5h
       ? ` <button type="button" class="btn ghost sm" data-no5h-set="${esc(row.pool)}" style="min-height:32px;padding:0 8px;font-size:11.5px;vertical-align:middle" title="${esc(tr("Mark as weekly-only (no 5h window)", "标记为仅限周额度（无 5h 窗口）"))}">${esc(tr("Mark no 5h", "标记无 5h 窗口"))}</button>`
       : "";
-    const subWithAction = `${subHtml}${markNo5hBtn}${no5hClearBtn}`;
-    return `<div class="meter-wrap tabular"><div class="meter sm${expired ? " dim" : ""}" role="meter" aria-label="${esc(tr("Quota remaining", "剩余配额"))}" aria-valuemin="0" aria-valuemax="100"${finite(pct) ? ` aria-valuenow="${value}"` : ` aria-valuetext="${esc(tr("Unknown", "未知"))}"`}><div class="meter-fill ${quotaTone(pct, row, isWeekly)}" style="width:${value}%"></div></div><span>${finite(pct) ? `${Math.round(pct)}%` : "—"}</span></div><div class="subline muted tabular">${subWithAction}</div>`;
+    const resetRow = `<div class="quota-reset-row">${esc(baseReset)}${markNo5hBtn}${no5hClearBtn}</div>`;
+    const subHtml = extraNote && !expired ? `${resetRow}<div class="quota-meta">${extraNote}</div>` : resetRow;
+    return `<div class="meter-wrap tabular"><div class="meter sm${expired ? " dim" : ""}" role="meter" aria-label="${esc(tr("Quota remaining", "剩余配额"))}" aria-valuemin="0" aria-valuemax="100"${finite(pct) ? ` aria-valuenow="${value}"` : ` aria-valuetext="${esc(tr("Unknown", "未知"))}"`}><div class="meter-fill ${quotaTone(pct, row, isWeekly)}" style="width:${value}%"></div></div><span>${finite(pct) ? `${Math.round(pct)}%` : "—"}</span></div><div class="subline muted tabular quota-sub">${subHtml}</div>`;
   }
 
   function updateFreshness() {
@@ -2540,7 +2539,7 @@
     if (elapsed + 1e-9 < gateH) {
       const tip = tr(`Elapsed ${elapsed.toFixed(1)}h of ${Math.round(winH)}h; pace estimate starts after ${gateH.toFixed(1)}h`,
         `当前已过 ${elapsed.toFixed(1)}h / ${Math.round(winH)}h，满 ${gateH.toFixed(1)}h 后开始估算`);
-      return `<span class="wk-proj" title="${esc(tip)}">${esc(tr("Too early to estimate", "周期初暂不预测"))}</span>`;
+      return `<span class="wk-proj q-note" title="${esc(tip)}">${esc(tr("Too early to estimate", "周期初暂不预测"))}</span>`;
     }
     const remC = Math.min(100, r.weekly_rem_pct);
     const usedC = 100 - remC;
@@ -2552,7 +2551,7 @@
       ? esc(tr("On pace to use all", "按当前节奏预计用尽"))
       : tr(`<span class="nowrap">~${Math.round(proj)}%</span> left at current pace`,
         `当前节奏预计余 <span class="nowrap">~${Math.round(proj)}%</span>`);
-    return `<span class="wk-proj" title="${esc(tip)}">${labelHtml}</span>`;
+    return `<span class="wk-proj ${proj < 0.5 ? "q-note" : "q-note-wrap"}" title="${esc(tip)}">${labelHtml}</span>`;
   }
 
   function renderBudget(ov) {
@@ -2677,20 +2676,21 @@
         ? `<div class="subline muted tabular er-badge" title="${esc(tr("Announced extra quota reset (not a saved reset credit)", "已登记的临时额度重置（不同于已存重置额度）"))}"><span class="er-badge-txt">${esc(tr(`Extra reset in ${fmtDuration(r.extra_reset_hours_left * 3600)}`, `临时重置 · ${fmtDuration(r.extra_reset_hours_left * 3600)}后`))}${r.extra_reset_note ? ` · ${esc(r.extra_reset_note)}` : ""}</span><button type="button" class="er-clear" data-extra-reset-clear="${esc(r.pool)}" aria-label="${esc(tr(`Clear extra reset for ${r.label || r.pool}`, `清除 ${r.label || r.pool} 的临时重置`))}" title="${esc(tr("Clear", "清除"))}">×</button></div>`
         : "";
       const wkNote = isBurnFirst && r.announced_reset && finite(r.extra_reset_hours_left)
-        ? esc(tr(`announced reset in ${fmtDuration(r.extra_reset_hours_left * 3600)}`, `临时重置 · ${fmtDuration(r.extra_reset_hours_left * 3600)}后`))
+        ? `<span class="q-note-wrap">${esc(tr(`announced reset in ${fmtDuration(r.extra_reset_hours_left * 3600)}`, `临时重置 · ${fmtDuration(r.extra_reset_hours_left * 3600)}后`))}</span>`
         : isBurnFirst && r.expiring_credit && finite(r.credit_hours_left)
-        ? esc(tr(`+${r.reset_credits_count}↺ expires ${fmtDuration(r.credit_hours_left * 3600)}`, `+${r.reset_credits_count}次重置 · ${fmtDuration(r.credit_hours_left * 3600)}后过期`))
+        ? `<span class="q-note-wrap">${esc(tr(`+${r.reset_credits_count}↺ expires ${fmtDuration(r.credit_hours_left * 3600)}`, `+${r.reset_credits_count}次重置 · ${fmtDuration(r.credit_hours_left * 3600)}后过期`))}</span>`
         : isBurnFirst && finite(b.pools?.[r.pool]?.net_surplus_pct) && b.pools[r.pool].net_surplus_pct > 0
-        ? esc(tr(`${Math.round(b.pools[r.pool].net_surplus_pct)}% surplus`, `富余 ${Math.round(b.pools[r.pool].net_surplus_pct)}%`))
+        ? `<span class="q-note">${esc(tr(`${Math.round(b.pools[r.pool].net_surplus_pct)}% surplus`, `富余 ${Math.round(b.pools[r.pool].net_surplus_pct)}%`))}</span>`
         : weeklyProjectionView(r);
       const h5Conserve = r.five_hour_guard === "CONSERVE" || r.conserve_scope === "5h" || r.conserve_scope === "both";
-      const h5Note = h5Guarded
+      const h5Tag = h5Guarded
         ? esc(tr("5h guard · <50%", "5h 节流 · <50%"))
         : h5Conserve ? esc(t("5h throttle")) : r.five_hour_guard === "UNVERIFIED" ? esc(tr("5h unverified", "5h 未确认")) : "";
+      const h5Note = h5Tag ? `<span class="q-note">${h5Tag}</span>` : "";
       const credits = r.reset_credits_count > 0
         ? `<div class="subline muted tabular">${esc(tr(`+${r.reset_credits_count} reset${r.reset_credits_count === 1 ? "" : "s"}`, `+${r.reset_credits_count} 次重置机会`))}${finite(r.reset_credits_soonest) ? ` ${fmtDuration(r.reset_credits_soonest - (b.now || Date.now() / 1000))}` : ""}</div>` : "";
       const rangeVol = pb && finite(pb.runs_in_range) && pb.runs_in_range > 0
-        ? `<div class="subline muted tabular">${esc(tr(`${pb.runs_in_range} runs`, `${pb.runs_in_range} 次`))} · ${esc(fmtMinutes(finite(pb.worker_minutes_in_range) ? pb.worker_minutes_in_range : 0))}${finite(pb.api_eq_in_range) && pb.api_eq_in_range > 0 ? ` · ${esc(tr(`${fmtUsd(pb.api_eq_in_range)} est.`, `约 ${fmtUsd(pb.api_eq_in_range)}`))}` : ""} (${esc(usageDays)}${esc(tr("d", "天"))})</div>`
+        ? `<div class="subline muted tabular budget-vol"><span class="bv-item">${esc(tr(`${pb.runs_in_range} runs`, `${pb.runs_in_range} 次`))}</span><span class="bv-item">${esc(fmtMinutes(finite(pb.worker_minutes_in_range) ? pb.worker_minutes_in_range : 0))}</span><span class="bv-item">${finite(pb.api_eq_in_range) && pb.api_eq_in_range > 0 ? `${esc(tr(`${fmtUsd(pb.api_eq_in_range)} est.`, `约 ${fmtUsd(pb.api_eq_in_range)}`))} ` : ""}(${esc(usageDays)}${esc(tr("d", "天"))})</span></div>`
         : "";
       const expiredBadge = pb?.expired_unused && !r.awaiting_first_use && !r.allowance_unavailable && !r.cache_stale ? ` <span class="badge-expired">${esc(tr("✕ Expired unused", "✕ 过期未用完"))}</span>` : "";
       const poolAgents = Array.isArray(r.agents) ? r.agents : [];
@@ -2725,12 +2725,12 @@
       const quotaUnknownHtml = `<div class="subline muted tabular">${esc(t("No live quota API · {days}d usage & cooldown", { days: usageDays || 14 }))}</div>`;
       // Outstanding reservations are already spent for the next dispatch, so the meters show what is left after them.
       const heldTip = tr("Remaining quota after reservations held by running workers", "扣除运行中进程预留后的剩余配额");
-      const heldNote = pctHeld => pctHeld > 0 ? `<span class="nowrap" title="${esc(heldTip)}">${esc(tr(`${pctHeld.toFixed(pctHeld < 10 ? 1 : 0)}% reserved`, `已预留 ${pctHeld.toFixed(pctHeld < 10 ? 1 : 0)}%`))}</span>` : "";
-      const joinNotes = (...notes) => notes.filter(Boolean).join(" · ");
+      const heldNote = pctHeld => pctHeld > 0 ? `<span class="q-note q-held" title="${esc(heldTip)}">${esc(tr(`${pctHeld.toFixed(pctHeld < 10 ? 1 : 0)}% reserved`, `已预留 ${pctHeld.toFixed(pctHeld < 10 ? 1 : 0)}%`))}</span>` : "";
+      const joinNotes = (...notes) => notes.filter(Boolean).join("");
       return [
         { className: "cell-pool", html: `<div class="budget-pool-head"><span class="budget-pool-name mono">${esc(r.label || r.pool)}</span>${expiredBadge}${twPill}</div>${rangeVol}` },
         { className: "cell-status", html: statusHtml },
-        { className: "cell-weekly", html: telemetryUnknown ? quotaUnknownHtml : quotaCell(wkHeld ? r.weekly_eff_rem_pct : r.weekly_rem_pct, r.weekly_hours_left, r, true, joinNotes(wkHeld && heldNote(r.reserved_wk_pct), wkNote, r.quota_period === "monthly" ? esc(tr("Monthly", "月度")) : "")) },
+        { className: "cell-weekly", html: telemetryUnknown ? quotaUnknownHtml : quotaCell(wkHeld ? r.weekly_eff_rem_pct : r.weekly_rem_pct, r.weekly_hours_left, r, true, joinNotes(wkHeld && heldNote(r.reserved_wk_pct), wkNote, r.quota_period === "monthly" ? `<span class="q-note">${esc(tr("Monthly", "月度"))}</span>` : "")) },
         { className: "cell-5h", html: telemetryUnknown ? `<span class="muted">—</span>` : quotaCell(h5Held ? r.window_5h_eff_rem_pct : r.window_5h_rem_pct, r.window_5h_hours_left, r, false, joinNotes(h5Held && heldNote(r.reserved_h5_pct), h5Note)) },
         { className: "cell-agents", html: `<span class="mono">${agentsHtml}</span>${credits}${extraResetHtml}` },
         { className: "cell-action", html: actionCell },
