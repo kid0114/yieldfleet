@@ -2562,6 +2562,38 @@ def _pool_window_hours(rec: Any) -> float:
     return WEEKLY_WINDOW_HOURS
 
 
+def weekly_reset_projection(rec: Dict[str, Any]) -> Dict[str, Any]:
+    """Canonical weekly leftover-at-reset projection, gated so early-cycle noise is not extrapolated."""
+    out = {'projected_leftover_pct': None, 'projection_status': 'unavailable',
+           'projection_min_elapsed_h': None, 'projection_elapsed_h': None, 'projected_use_pct': None}
+    win_h = _pool_window_hours(rec)
+    if not _finite_num(win_h) or win_h <= 0:
+        return out
+    gate_h = min(48.0, 0.15 * win_h)
+    out['projection_min_elapsed_h'] = round(gate_h, 1)
+    rem, left = rec.get('weekly_rem_pct'), rec.get('weekly_hours_left')
+    if (not _number(rem) or not _number(left) or rec.get('weekly_expired')
+            or rec.get('awaiting_first_use') or rec.get('awaiting_clock')
+            or rec.get('allowance_unavailable') or rec.get('cache_stale') or float(left) < 0):
+        return out
+    elapsed = win_h - float(left)
+    if elapsed < 0:
+        return out
+    out['projection_elapsed_h'] = round(elapsed, 2)
+    if elapsed + 1e-9 < gate_h:  # tolerate float subtraction dust at the exact gate (e.g. 168 - 142.8)
+        out['projection_status'] = 'too_early'
+        return out
+    rem_c = _clamp(float(rem), 0.0, 100.0)
+    left_c = max(0.0, float(left))
+    used_c = 100.0 - rem_c
+    proj_use = (used_c / elapsed) * win_h
+    projected = max(0.0, rem_c - (used_c / elapsed) * left_c)
+    out['projected_leftover_pct'] = round(projected, 1)
+    out['projection_status'] = 'exhausted' if projected < 0.5 else 'ok'
+    out['projected_use_pct'] = round(proj_use, 1)
+    return out
+
+
 def weekly_pacing(eff_wk_rem: Any, wk_h: Any, *, fresh: bool = True, deficit_relief: bool = False,
                   window_hours: float = WEEKLY_WINDOW_HOURS) -> Dict[str, Any]:
     """Coupled bidirectional weekly curve: (effective remaining %, hours to reset) -> economic lambda.
@@ -7125,11 +7157,15 @@ def aggregate_usage(snap, *, days=14, metric='worker_minutes', pool='', role='',
         rs = [r for r in runs if r['pool'] in aliases]
         rem, left = rec.get('weekly_rem_pct'), rec.get('weekly_hours_left')
         used = 100 - rem if _number(rem) else None
-        elapsed = _pool_window_hours(rec) - left if _number(left) else None
-        projected = max(0, rem - used / elapsed * left) if _number(rem) and elapsed is not None and elapsed > 0 and not rec['weekly_expired'] else None
+        proj = weekly_reset_projection(rec)
         pool_burn.append({'pool': name, 'label': rec.get('label') or name, 'state': rec['state'],
                           'weekly_used_pct': used, 'weekly_rem_pct': rem, 'weekly_hours_left': left,
-                          'projected_leftover_pct': projected, 'expired_unused': rem if rec['weekly_expired'] and not rec.get('awaiting_first_use') and not rec.get('allowance_unavailable') and not rec.get('cache_stale') and _number(rem) else None,
+                          'projected_leftover_pct': proj['projected_leftover_pct'],
+                          'projection_status': proj['projection_status'],
+                          'projection_min_elapsed_h': proj['projection_min_elapsed_h'],
+                          'projection_elapsed_h': proj['projection_elapsed_h'],
+                          'projected_use_pct': proj['projected_use_pct'],
+                          'expired_unused': rem if rec['weekly_expired'] and not rec.get('awaiting_first_use') and not rec.get('allowance_unavailable') and not rec.get('cache_stale') and _number(rem) else None,
                           'folded_pools': sorted(aliases - {name}),
                           'window_5h_rem_pct': rec.get('window_5h_rem_pct'), 'runs_in_range': len(rs),
                           'worker_minutes_in_range': minutes(rs), 'api_eq_in_range': _known_sum(rs, 'cost_api_eq')})
@@ -16106,6 +16142,64 @@ def _run_self_tests(real_codex_wham=None) -> int:
                   temp_snapshot_written and live_untouched_by_wake))
     tests.append(("wake_agy_pool rejects non-agy pools without invoking agy",
                   bad_wake["ok"] is False and not no_wake_run.called))
+
+    # Canonical weekly reset projection gating (early-cycle honesty).
+    _base_proj = {'weekly_window_hours': 168.0, 'weekly_rem_pct': 97.0, 'weekly_hours_left': 167.59}
+    _pj = weekly_reset_projection(_base_proj)
+    tests.append(('weekly reset projection defers early-cycle gpt-pi reading (0.41h elapsed)',
+                  _pj['projected_leftover_pct'] is None and _pj['projection_status'] == 'too_early'
+                  and _pj['projection_min_elapsed_h'] == 25.2 and _pj['projected_use_pct'] is None))
+    _pj_zero = weekly_reset_projection(dict(_base_proj, weekly_rem_pct=100.0, weekly_hours_left=167.96))
+    tests.append(('weekly reset projection defers zero-use early-cycle reading',
+                  _pj_zero['projected_leftover_pct'] is None and _pj_zero['projection_status'] == 'too_early'))
+    _pj_below = weekly_reset_projection(dict(_base_proj, weekly_rem_pct=90.0, weekly_hours_left=168.0 - 25.1))
+    _pj_at = weekly_reset_projection(dict(_base_proj, weekly_rem_pct=80.0, weekly_hours_left=168.0 - 25.2))
+    _pj_at_ok = weekly_reset_projection(dict(_base_proj, weekly_rem_pct=90.0, weekly_hours_left=168.0 - 25.2))
+    tests.append(('weekly reset projection gate boundary at 25.2h',
+                  _pj_below['projection_status'] == 'too_early' and _pj_below['projected_leftover_pct'] is None
+                  and isinstance(_pj_at['projected_leftover_pct'], float)
+                  and _pj_at['projection_elapsed_h'] == 25.2
+                  and _pj_at_ok['projection_status'] == 'ok' and _pj_at_ok['projected_leftover_pct'] > 0))
+    _pj_3p = weekly_reset_projection({'weekly_window_hours': 168.0, 'weekly_rem_pct': 55.9, 'weekly_hours_left': 94.73})
+    tests.append(('weekly reset projection flags mid-cycle agy-3p burn as exhausted',
+                  _pj_3p['projected_leftover_pct'] == 0.0 and _pj_3p['projection_status'] == 'exhausted'
+                  and _pj_3p['projected_use_pct'] > 100.0))
+    tests.append(('weekly reset projection gate caps biweekly/monthly at 48h and scales 48h cycle to 7.2h',
+                  weekly_reset_projection(dict(_base_proj, weekly_window_hours=336.0, weekly_hours_left=336.0 - 47.9))['projection_status'] == 'too_early'
+                  and weekly_reset_projection(dict(_base_proj, weekly_window_hours=336.0, weekly_hours_left=336.0 - 47.9))['projection_min_elapsed_h'] == 48.0
+                  and weekly_reset_projection(dict(_base_proj, weekly_window_hours=336.0, weekly_hours_left=336.0 - 48.0))['projection_status'] != 'too_early'
+                  and weekly_reset_projection(dict(_base_proj, weekly_window_hours=720.0, weekly_hours_left=720.0 - 47.9))['projection_min_elapsed_h'] == 48.0
+                  and weekly_reset_projection(dict(_base_proj, weekly_window_hours=720.0, weekly_hours_left=720.0 - 47.9))['projection_status'] == 'too_early'
+                  and weekly_reset_projection(dict(_base_proj, weekly_window_hours=720.0, weekly_hours_left=720.0 - 48.0))['projection_status'] != 'too_early'
+                  and weekly_reset_projection(dict(_base_proj, weekly_window_hours=48.0, weekly_hours_left=48.0 - 7.1))['projection_min_elapsed_h'] == 7.2
+                  and weekly_reset_projection(dict(_base_proj, weekly_window_hours=48.0, weekly_hours_left=48.0 - 7.1))['projection_status'] == 'too_early'
+                  and weekly_reset_projection(dict(_base_proj, weekly_window_hours=48.0, weekly_hours_left=48.0 - 7.2))['projection_status'] != 'too_early'))
+    _unavail_cases = [
+        dict(_base_proj, weekly_expired=True),
+        dict(_base_proj, awaiting_first_use=True),
+        dict(_base_proj, awaiting_clock=True),
+        dict(_base_proj, allowance_unavailable=True),
+        dict(_base_proj, cache_stale=True),
+        dict(_base_proj, weekly_hours_left=None),
+        dict(_base_proj, weekly_hours_left=168.0 + 5.0),
+        dict(_base_proj, weekly_hours_left=-3.0),
+    ]
+    tests.append(('weekly reset projection marks lifecycle/missing/invalid-clock cases unavailable',
+                  all(weekly_reset_projection(c)['projection_status'] == 'unavailable'
+                      and weekly_reset_projection(c)['projected_leftover_pct'] is None for c in _unavail_cases)))
+    _pb_now = 1_800_000_000.0
+    with patch.dict(globals(), load_runs=lambda **kw: []):
+        _pb_usage = aggregate_usage({'pools': {
+            'gpt-pi': {'pool': 'gpt-pi', 'weekly_rem_pct': 97.0,
+                       'weekly_resets_at': _pb_now + 167.59 * 3600, 'weekly_window_hours': 168.0},
+        }}, now=_pb_now, reg_data={})['pool_burn']
+    _pb_row = next((row for row in _pb_usage if row['pool'] == 'gpt-pi'), {})
+    tests.append(('aggregate_usage pool_burn exposes canonical projection fields alongside existing keys',
+                  _pb_row.get('projection_status') == 'too_early'
+                  and _pb_row.get('projected_leftover_pct') is None
+                  and _pb_row.get('projection_min_elapsed_h') == 25.2
+                  and all(k in _pb_row for k in ('projection_elapsed_h', 'projected_use_pct',
+                                                'weekly_rem_pct', 'weekly_hours_left', 'runs_in_range', 'expired_unused'))))
 
     failed = [name for name, ok in tests if not ok]
     for name, ok in tests:

@@ -758,13 +758,13 @@
       body: {
         en: `<p>agy-fleet tracks two quota windows for every pool: a weekly window and a rolling 5-hour window. Pools move through four states:</p>
 <ul><li><strong>BURN</strong> / <strong>EXPIRING_SURPLUS</strong>: the pool has surplus credits resetting soon and is consumed first.</li><li><strong>NORMAL</strong>: healthy pacing, no urgency.</li><li><strong>CONSERVE</strong>: two distinct scopes — <strong>5h throttle</strong> and <strong>Weekly conserve</strong> (see below).</li><li><strong>COOLDOWN</strong>: quota exhausted or reactive cooldown.</li></ul>
-<p><strong>5h throttle</strong> (<code>h5_rem &lt; 20%</code>) is a short-term per-pool burst throttle that keeps review headroom available; it never blocks high-priority reviews like <code>astra</code>/<code>opus</code>—only <strong>COOLDOWN</strong> blocks. <strong>Weekly conserve</strong> (mid-week pacing) triggers ONLY when <code>R_wk &lt; 50% &amp;&amp; h_wk &gt; 48h &amp;&amp; surplus &lt; -15%</code> (<code>weekly_rem_pct &lt; 50% &amp;&amp; weekly_hours_left &gt; 48h &amp;&amp; net_surplus &lt; -15%</code>) AND the pool has no unexpired reset credit (<code>reset_credits_count == 0</code>) AND no healthy N-account same-family peer redundancy (<code>peer_spare_wk_pct &gt;= 60%</code> &amp; <code>family_avg_surplus &gt;= -15%</code>). Weekly reserve tiers name how low the weekly window is: <strong>Near empty</strong> when <code>2% &lt; R_wk &lt;= 5%</code> (<code>h_wk &gt; 1h</code>), <strong>Low remaining</strong> when <code>5% &lt; R_wk &lt;= 12%</code> (<code>h_wk &gt; 2h</code>), and <strong>Tight reserve</strong> when <code>12% &lt; R_wk &lt;= 25%</code> — a NORMAL hint, not CONSERVE or COOLDOWN. The final 48h before weekly reset skips weekly-pacing conservation so quota is not wasted. In that tail a calm <strong>Tail headroom</strong> hint (<code>weekly_reserve_tier = "tail_headroom"</code>) marks a NORMAL, non-burst-guarded pool with <code>h_wk &lt;= 48h</code>, <code>surplus &gt;= -5%</code> and <code>R_5h &gt;= 50%</code> (or unknown) — informational only, no routing penalty.</p>
+<p><strong>5h throttle</strong> (<code>h5_rem &lt;= 20%</code>) is a short-term per-pool burst throttle that keeps review headroom available; it never blocks high-priority reviews like <code>astra</code>/<code>opus</code>—only <strong>COOLDOWN</strong> blocks. <strong>Weekly conserve</strong> (mid-week pacing) follows the continuous weekly multiplier and triggers when <code>λ_wk &gt;= CONSERVE_LAMBDA (2.6)</code>: either a behind-pace deficit reaching at least 25 percentage points beyond burst grace (grace tapers from 28 points early in the cycle to 10 points at <code>h_equiv &lt;= 48</code>, and scales down toward 0 when <code>R_wk &lt; 50%</code>; the deficit penalty is capped at <code>1.0</code> under <code>deficit_relief</code> from saved reset credits or healthy family redundancy) or the low-balance conservation blend near <code>R_wk &lt;= 12%</code> when <code>net &lt;= 0</code> (or unknown reset with <code>R_wk &lt;= 12%</code>). Weekly reserve tiers name how low the weekly window is: <strong>Near empty</strong> when <code>2% &lt; R_wk &lt;= 5%</code> (under weekly conserve), <strong>Low remaining</strong> when <code>5% &lt; R_wk &lt;= 12%</code> (under weekly conserve), and <strong>Tight reserve</strong> when <code>12% &lt; R_wk &lt;= 25%</code> — a NORMAL hint, not CONSERVE or COOLDOWN. In the final 48h before weekly reset the time-based grace drops to its 10-point base (further scaled down below <code>R_wk = 50%</code>), while the low-balance blend near ≤12% still applies. In that tail a calm <strong>Tail headroom</strong> hint (<code>weekly_reserve_tier = "tail_headroom"</code>) marks a NORMAL, non-burst-guarded pool with <code>h_wk &lt;= 48h</code>, <code>surplus &gt;= -5%</code> and <code>R_5h &gt;= 50%</code> (or unknown) — informational only, no routing penalty.</p>
 <p><strong>EXPIRING_SURPLUS</strong> (burn first) follows one continuous curve rather than fixed hour steps. The burn window opens <strong>72–96h</strong> before the weekly reset (84h at the midpoint): the larger the surplus that would expire, the earlier it opens, and the discount deepens smoothly until the reset. The badge appears once the weekly multiplier reaches <code>λ_wk &lt;= 0.75</code> with <code>R_wk &gt;= 4%</code>, confidence high/med, and <code>R_5h &gt;= 50%</code> (or no 5h window). A reset credit expiring within 72h also qualifies. An <strong>announced extra reset</strong> (<code>extra_reset_at</code>, logged with <em>Extra reset</em> on the Budget card) within 72h drives EXPIRING_SURPLUS too (<code>announced_reset = true</code>) and shows as “announced reset in …” — separate from saved reset credits <code>↺</code>.</p>
 <p><strong>Cycle-scaled pacing (7d / 14d / 30d) &amp; pool lifecycle:</strong> Weekly (<code>168h</code>), biweekly (<code>336h</code>), and monthly (<code>720h</code>) windows normalize proportionally onto a canonical 168h clock (<code>h_equiv = h_rem / (window_hours / 168)</code>) with divide-and-conquer reset buckets (daily <code>0–6</code> inside 7d; coarse <code>6.6 / 6.7 / 6.8</code> weekly parent tiers beyond 7d). Pools with zero enabled agents show <strong>No enabled agents</strong> (telemetry preserved, demoted last, no burn badge); untouched Antigravity pools with no reset timestamp show <strong>Start clock</strong> (<code>awaiting_clock</code>); unsubscribed CLIs reporting no allowance trigger <code>allowance_unavailable</code> with 6h collector backoff.</p>
 <p>The 5h guard pauses burst spend when the 5h window drops below 50%. Burn-first pools use expiring credits before they reset. Pricing can be bundled across shared accounts (agy + agy-3p + pi-ultra, gpt-pi + gpt-omp) or split per pool in the Subscription pricing card.</p>`,
         zh: `<p>agy-fleet 为每个配额池跟踪两个窗口：周窗口与滚动 5 小时窗口。池子按四种状态运行：</p>
 <ul><li><strong>BURN / EXPIRING_SURPLUS</strong>：临期富余额度，优先消耗。</li><li><strong>NORMAL</strong>：节奏健康，无紧迫。</li><li><strong>CONSERVE</strong>：分为两个独立范围——<strong>5h 收敛</strong>与<strong>周省着用</strong>（见下）。</li><li><strong>COOLDOWN</strong>：配额耗尽或触发冷却。</li></ul>
-<p><strong>5h 收敛</strong>（<code>h5_rem &lt; 20%</code>）按池对短期突发消耗限流，保留审查余量；绝不会阻断 <code>astra</code>/<code>opus</code> 等高优先级审查（只有 <strong>COOLDOWN</strong> 才会阻断）。<strong>周省着用</strong>（周中节奏）仅在 <code>R_wk &lt; 50% &amp;&amp; h_wk &gt; 48h &amp;&amp; surplus &lt; -15%</code>（<code>weekly_rem_pct &lt; 50% &amp;&amp; weekly_hours_left &gt; 48h &amp;&amp; net_surplus &lt; -15%</code>），且该池无未过期重置额度（<code>reset_credits_count == 0</code>）、也无健康的同家族 N 账号冗余（<code>peer_spare_wk_pct &gt;= 60%</code> 且 <code>family_avg_surplus &gt;= -15%</code>）时触发。周余量分级：<strong>即将耗尽</strong>为 <code>2% &lt; R_wk &lt;= 5%</code>（<code>h_wk &gt; 1h</code>），<strong>余量告急</strong>为 <code>5% &lt; R_wk &lt;= 12%</code>（<code>h_wk &gt; 2h</code>），<strong>余量偏紧</strong>为 <code>12% &lt; R_wk &lt;= 25%</code>——属 NORMAL 提示，不是 CONSERVE 或 COOLDOWN。周重置前最后 48 小时跳过周节奏收敛，避免额度浪费；此时若池子为 NORMAL、未触发 5h 保护，且 <code>h_wk &lt;= 48h</code>、<code>surplus &gt;= -5%</code>、<code>R_5h &gt;= 50%</code>（或未知），会显示平和的<strong>临期余量</strong>提示（<code>weekly_reserve_tier = "tail_headroom"</code>）——仅提示，不影响路由。</p>
+<p><strong>5h 收敛</strong>（<code>h5_rem &lt;= 20%</code>）按池对短期突发消耗限流，保留审查余量；绝不会阻断 <code>astra</code>/<code>opus</code> 等高优先级审查（只有 <strong>COOLDOWN</strong> 才会阻断）。<strong>周省着用</strong>（周中节奏）遵循连续周乘数曲线，当 <code>λ_wk &gt;= CONSERVE_LAMBDA (2.6)</code> 时触发：要么落后节奏的缺口在突发宽限之外再多出至少 25 个百分点（宽限随时间从周期初 28 个百分点收窄到 <code>h_equiv &lt;= 48</code> 时的 10 个百分点，且在 <code>R_wk &lt; 50%</code> 时继续按比例缩向 0；重置额度或健康同家族冗余带来 <code>deficit_relief</code> 时缺口惩罚封顶为 <code>1.0</code>），要么触发 <code>R_wk &lt;= 12%</code> 且 <code>net &lt;= 0</code>（或重置时间未知且 <code>R_wk &lt;= 12%</code>）附近的低余量保护混合。周余量分级：<strong>即将耗尽</strong>为周省着用下 <code>2% &lt; R_wk &lt;= 5%</code>，<strong>余量告急</strong>为周省着用下 <code>5% &lt; R_wk &lt;= 12%</code>，<strong>余量偏紧</strong>为 <code>12% &lt; R_wk &lt;= 25%</code>——属 NORMAL 提示，不是 CONSERVE 或 COOLDOWN。周重置前最后 48 小时时间项宽限降至 10 个百分点基准（<code>R_wk &lt; 50%</code> 时继续缩减），≤12% 低余量保护混合仍生效；此时若池子为 NORMAL、未触发 5h 保护，且 <code>h_wk &lt;= 48h</code>、<code>surplus &gt;= -5%</code>、<code>R_5h &gt;= 50%</code>（或未知），会显示平和的<strong>临期余量</strong>提示（<code>weekly_reserve_tier = "tail_headroom"</code>）——仅提示，不影响路由。</p>
 <p><strong>EXPIRING_SURPLUS</strong>（优先消耗）采用一条连续曲线，不再按固定小时分档。优先消耗窗口在周重置前 <strong>72–96h</strong> 开启（中点 84h）：将要过期的富余越多，开启越早，折扣随重置临近平滑加深。当周乘数 <code>λ_wk &lt;= 0.75</code>，且 <code>R_wk &gt;= 4%</code>、置信度 high/med、<code>R_5h &gt;= 50%</code>（或无 5h 窗口）时显示该标签。72h 内到期的重置额度同样触发。72h 内已登记的<strong>临时重置</strong>（<code>extra_reset_at</code>，通过配额卡片的“登记临时重置”记录）也会触发 EXPIRING_SURPLUS（<code>announced_reset = true</code>），并显示为“临时重置 · …后”——与已存重置额度 <code>↺</code> 区分。</p>
 <p><strong>多周期等比例缩放（7d / 14d / 30d）与池生命周期：</strong>周（<code>168h</code>）、双周（<code>336h</code>）与月（<code>720h</code>）窗口按比例归一化到标准 168h 时钟（<code>h_equiv = h_rem / (window_hours / 168)</code>），并采用分治重置分桶（7 天内按日分桶 <code>0–6</code>，超过 7 天收敛为 <code>6.6 / 6.7 / 6.8</code> 周级父桶）。可用 Agent 为零的池显示<strong>无可用 Agent</strong>（保留原始遥测、排到末尾且不给优先消耗标签）；未激活倒计时的 Antigravity 池显示<strong>激活倒计时</strong>（<code>awaiting_clock</code>）；上报无额度的未订阅 CLI 标记 <code>allowance_unavailable</code> 并退避 6 小时。</p>
 <p>5h guard 在 5h 窗口低于 50% 时暂停突发消耗；优先消耗池会在额度重置前用完临期余额。共享账号（agy + agy-3p + pi-ultra、gpt-pi + gpt-omp）可在订阅定价卡片中合并计费，或按池拆分。</p>`
@@ -782,8 +782,8 @@
         },
         {
           label: { en: "CONSERVE (5h throttle vs Weekly conserve) and COOLDOWN", zh: "CONSERVE（5h 收敛 vs 周省着用）与 COOLDOWN" },
-          expr: "5h throttle: h5_rem < 20  (conserve_scope = '5h', or 'both' if weekly also triggers; short-term burst throttle, never blocks reviews)\nNear empty: 2% < R_wk <= 5% && h_wk > 1h  (weekly_reserve_tier = 'near_empty'; CONSERVE scope 'weekly'/'both')\nLow remaining: 5% < R_wk <= 12% && h_wk > 2h  (weekly_reserve_tier = 'low'; CONSERVE scope 'weekly'/'both')\nTight reserve: 12% < R_wk <= 25%  (weekly_reserve_tier = 'tight'; NORMAL hint when not burst_guarded, not COOLDOWN)\nWeekly conserve (mid-week pacing): R_wk < 50% && h_wk > 48h && surplus < -15%  (weekly_rem_pct < 50 && weekly_hours_left > 48 && net_surplus < -15)\n  requires reset_credits_count == 0 (no unexpired reset credit) and no healthy N-account same-family redundancy (peer_spare_wk_pct >= 60 && family_avg_surplus >= -15)\n  conserve_scope = 'weekly' (or 'both' when h5_rem < 20); final 48h before weekly reset skips weekly-pacing conservation\nCOOLDOWN: exhausted || cooldown_until > now || h5_rem <= 2 || weekly_rem_pct <= 2",
-          note: { en: "COOLDOWN is checked first and is the only state that blocks high-priority reviews (e.g. astra/opus); 5h throttle preserves review headroom. An expiring reset credit (<=72h) overrides weekly-pacing CONSERVE; any unexpired reset credit (rc > 0) cushions tight weekly pacing. Family redundancy relaxes tight weekly CONSERVE across >=2 healthy same-family accounts (never when wk_rem < 15%).", zh: "先判定 COOLDOWN（唯一会阻断 astra/opus 等高优先级审查的状态）；5h 收敛仅限制突发消耗以保留审查余量。临期重置额度（≤72h）覆盖周节奏收敛；任何未过期重置额度（rc > 0）均可缓冲周节奏触发。同家族 ≥2 个健康账号冗余可放宽周节奏收敛（wk_rem < 15% 极低水位除外）。" }
+          expr: "5h throttle: h5_rem <= 20  (conserve_scope = '5h', or 'both' if weekly also triggers; short-term burst throttle, never blocks reviews)\nWeekly conserve: lambda_wk >= CONSERVE_LAMBDA (2.6)  (conserve_scope = 'weekly', or 'both' when h5_rem <= 20)\n  behind-pace branch (R_wk < pace): lambda_wk = 1 + 1.6 * clamp((pace - R_wk - grace) / 25, 0, 1)  (reaches 2.6 once pace - R_wk - grace >= 25)\n    grace = (10 + 18 * clamp((h_equiv - 48) / 96, 0, 1)) * clamp((R_wk - 12) / 38, 0, 1)  (28pp early -> 10pp at h_equiv <= 48, scaled toward 0 below R_wk = 50%)\n  deficit_relief (unexpired reset credit rc > 0, or healthy family redundancy): caps behind-pace lambda_wk at 1.0\n  low-balance blend: w = clamp((15 - R_wk) / 3, 0, 1) * clamp(1 - net / 3, 0, 1); lambda_wk += w * (2.6 - lambda_wk)\n  unknown reset: lambda_wk = 1 + 1.6 * clamp((30 - R_wk) / 30, 0, 1), and lambda_wk >= 2.6 when R_wk <= 12\nNear empty: weekly conserve && 2% < R_wk <= 5%  (weekly_reserve_tier = 'near_empty')\nLow remaining: weekly conserve && 5% < R_wk <= 12%  (weekly_reserve_tier = 'low')\nTight reserve: 12% < R_wk <= 25%  (weekly_reserve_tier = 'tight'; NORMAL hint when not burst_guarded, not COOLDOWN)\nCOOLDOWN: exhausted || cooldown_until > now || h5_rem <= 2 || weekly_rem_pct <= 2",
+          note: { en: "COOLDOWN is checked first and is the only state that blocks high-priority reviews (e.g. astra/opus); 5h throttle preserves review headroom. An expiring reset credit (<=72h) takes burn-first precedence over weekly-pacing CONSERVE. Any unexpired reset credit (rc > 0) provides deficit_relief, capping only the behind-pace penalty at lambda_wk <= 1.0 (it never waives the low-balance blend). Healthy family redundancy (>=2 healthy same-family accounts, peer_spare_wk_pct >= 60% and family_avg_surplus >= -15%, wk_rem >= 15%) applies the same deficit_relief.", zh: "先判定 COOLDOWN（唯一会阻断 astra/opus 等高优先级审查的状态）；5h 收敛仅限制突发消耗以保留审查余量。临期重置额度（≤72h）按优先消耗处理，优先于周节奏收敛。任何未过期重置额度（rc > 0）都提供 deficit_relief，仅将落后节奏的惩罚封顶在 lambda_wk <= 1.0（不会豁免低余量保护混合）。健康的同家族冗余（≥2 个健康同家族账号、peer_spare_wk_pct >= 60% 且 family_avg_surplus >= -15%，且 wk_rem >= 15%）同样提供 deficit_relief。" }
         }
       ]
     },
@@ -1258,7 +1258,7 @@
   // Each formula item keeps its plain ASCII `expr` (used by guide search); `math` holds TeX-style lines
   // compiled at render time into stacked <math display="block"> elements, `vars` is the symbol legend.
   const TEX_GREEK = { alpha: "α", beta: "β", gamma: "γ", delta: "δ", Delta: "Δ", lambda: "λ", mu: "μ", omega: "ω", tau: "τ" };
-  const TEX_OPS = { cdot: "⋅", times: "×", sum: "∑", ge: "≥", le: "≤", neq: "≠", land: "∧", lor: "∨", in: "∈", dots: "…", Rightarrow: "⇒" };
+  const TEX_OPS = { cdot: "⋅", times: "×", sum: "∑", ge: "≥", le: "≤", neq: "≠", land: "∧", lor: "∨", in: "∈", dots: "…", Rightarrow: "⇒", leftarrow: "←" };
   const TEX_SPACES = { ",": "0.17em", ";": "0.28em", " ": "0.28em", quad: "1em", qquad: "2em", "!": "" };
   function texToMathMl(src) {
     const X = s => String(s).replace(/[&<>]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[ch]);
@@ -1388,19 +1388,20 @@
       },
       {
         math: [
-          String.raw`\text{5h throttle:}\quad R_{5\text{h}} < 20 \;\Rightarrow\; \text{scope} \in \{\text{5h}, \text{both}\}`,
-          String.raw`\text{Near empty:}\quad 2\% < R_{\text{wk}} \le 5\% \;\land\; h_{\text{wk}} > 1\text{h}`,
-          String.raw`\text{Low remaining:}\quad 5\% < R_{\text{wk}} \le 12\% \;\land\; h_{\text{wk}} > 2\text{h}`,
-          String.raw`\text{Tight reserve:}\quad 12\% < R_{\text{wk}} \le 25\% \;\Rightarrow\; \text{NORMAL hint}`,
-          String.raw`\text{Tail headroom:}\quad h_{\text{wk}} \le 48 \;\land\; \text{surplus} \ge -5 \;\land\; \left(R_{5\text{h}} \ge 50 \lor R_{5\text{h}} = \text{None}\right) \;\Rightarrow\; \text{NORMAL hint}`,
-          String.raw`\text{Weekly conserve (mid-week pacing):}\quad R_{\text{wk}} < 50 \land h_{\text{wk}} > 48 \land \text{surplus} < -15`,
-          String.raw`\text{requires } n_{\text{credit}} = 0 \;\land\; \text{no healthy N-account redundancy } \left(\text{peer\_spare}_{\text{wk}} \ge 60 \land \text{family\_avg\_surplus} \ge -15\right)`,
+          String.raw`\text{5h throttle:}\quad R_{5\text{h}} \le 20 \;\Rightarrow\; \text{scope} \in \{\text{5h}, \text{both}\}`,
+          String.raw`\text{Weekly conserve:}\quad \lambda_{\text{wk}} \ge 2.6 \;\Rightarrow\; \text{scope} \in \{\text{weekly}, \text{both}\}`,
+          String.raw`\text{Behind pace } (R_{\text{wk}} < \text{pace}):\quad \lambda_{\text{wk}} = \min\!\left(1 + 1.6\,C\!\left(\frac{\text{pace} - R_{\text{wk}} - g}{25}\right),\; \lambda_{\text{cap}}\right)`,
+          String.raw`g = \left(10 + 18\,C\!\left(\frac{h_{\text{equiv}} - 48}{96}\right)\right) C\!\left(\frac{R_{\text{wk}} - 12}{38}\right)`,
+          String.raw`\text{Low-balance blend:}\quad w = C\!\left(\frac{15 - R_{\text{wk}}}{3}\right) C\!\left(1 - \frac{\text{net}}{3}\right),\quad \lambda_{\text{wk}} \leftarrow \lambda_{\text{wk}} + w\,(2.6 - \lambda_{\text{wk}})`,
+          String.raw`\text{Near empty / Low:}\quad \lambda_{\text{wk}} \ge 2.6 \;\land\; 2\% < R_{\text{wk}} \le 5\% \;\text{/}\; 5\% < R_{\text{wk}} \le 12\%`,
+          String.raw`\text{Tight / Tail hint (NORMAL):}\quad 12\% < R_{\text{wk}} \le 25\% \quad\text{or}\quad \left(h_{\text{wk}} \le 48 \land \text{surplus} \ge -5 \land (R_{5\text{h}} \ge 50 \lor R_{5\text{h}} = \text{None})\right)`,
           String.raw`\text{COOLDOWN:}\quad \text{exhausted} \;\lor\; R_{5\text{h}} \le 2 \;\lor\; R_{\text{wk}} \le 2 \;\lor\; t_{\text{cd}} > t_{\text{now}}`,
         ],
         vars: [
           V("R_wk / R_5h", "weekly / 5h remaining %", "周 / 5h 剩余 %"),
-          V("h_wk", "weekly hours left (final 48h skips weekly pacing)", "周剩余小时（最后 48h 跳过周节奏）"),
-          V("n_credit", "unexpired reset credits (0 required for weekly conserve)", "未过期重置额度数（周省着用要求为 0）"),
+          V("h_equiv / h_wk", "168h-normalized / actual weekly hours left", "归一化 168h / 实际周剩余小时"),
+          V("g", "burst grace (28pp early to 10pp base, scaled toward 0 below 50%)", "突发宽限（周期初 28pp 收窄至 10pp 基准，低于 50% 按比例缩向 0）"),
+          V("λ_cap", "1.0 under deficit_relief (reset credit or healthy family redundancy), else ∞", "有 deficit_relief（重置额度或健康同家族冗余）时为 1.0，否则 ∞"),
           V("t_cd / t_now", "cooldown-until / current time", "冷却截止 / 当前时间"),
         ],
       },
@@ -2529,6 +2530,31 @@
   const twEnabledLiveRules = () => (Array.isArray(state.routing.liveTwRules) ? state.routing.liveTwRules : []).filter(r => r && r.enabled !== false);
   const twRuleSummary = rule => `${twTargetText(rule)} · ${rule.mode === "allow" ? tr("Allow only", "仅允许") : tr("Block", "屏蔽")} · ${twDaysText(rule.days)} ${twRangeText(rule)} ${twTzText(rule.tz)}`;
 
+  function weeklyProjectionView(r) {
+    if (r.weekly_expired || r.awaiting_first_use || r.awaiting_clock || r.allowance_unavailable || r.cache_stale) return "";
+    if (!finite(r.weekly_rem_pct) || r.weekly_rem_pct < 0 || !finite(r.weekly_hours_left) || r.weekly_hours_left < 0) return "";
+    const winH = finite(r.weekly_window_hours) && r.weekly_window_hours > 0 ? r.weekly_window_hours : 168;
+    const elapsed = winH - r.weekly_hours_left;
+    const gateH = Math.min(48, 0.15 * winH);
+    if (elapsed < 0) return "";
+    if (elapsed + 1e-9 < gateH) {
+      const tip = tr(`Elapsed ${elapsed.toFixed(1)}h of ${Math.round(winH)}h; pace estimate starts after ${gateH.toFixed(1)}h`,
+        `当前已过 ${elapsed.toFixed(1)}h / ${Math.round(winH)}h，满 ${gateH.toFixed(1)}h 后开始估算`);
+      return `<span class="wk-proj" title="${esc(tip)}">${esc(tr("Too early to estimate", "周期初暂不预测"))}</span>`;
+    }
+    const remC = Math.min(100, r.weekly_rem_pct);
+    const usedC = 100 - remC;
+    const projUse = (usedC / elapsed) * winH;
+    const proj = Math.max(0, remC - (usedC / elapsed) * r.weekly_hours_left);
+    const tip = tr(`Used ${usedC.toFixed(1)}% in ${elapsed.toFixed(1)}h (~${Math.round(projUse)}% over ${Math.round(winH)}h)`,
+      `${elapsed.toFixed(1)}h 已用 ${usedC.toFixed(1)}%，按当前节奏整周期约用 ${Math.round(projUse)}%`);
+    const labelHtml = proj < 0.5
+      ? esc(tr("On pace to use all", "按当前节奏预计用尽"))
+      : tr(`<span class="nowrap">~${Math.round(proj)}%</span> left at current pace`,
+        `当前节奏预计余 <span class="nowrap">~${Math.round(proj)}%</span>`);
+    return `<span class="wk-proj" title="${esc(tip)}">${labelHtml}</span>`;
+  }
+
   function renderBudget(ov) {
     const b = ov.budget || {}, rows = b.rows || [];
     const burnRows = rows.filter(r => r.glyph === "▲" && canBurn(r));
@@ -2656,9 +2682,7 @@
         ? esc(tr(`+${r.reset_credits_count}↺ expires ${fmtDuration(r.credit_hours_left * 3600)}`, `+${r.reset_credits_count}次重置 · ${fmtDuration(r.credit_hours_left * 3600)}后过期`))
         : isBurnFirst && finite(b.pools?.[r.pool]?.net_surplus_pct) && b.pools[r.pool].net_surplus_pct > 0
         ? esc(tr(`${Math.round(b.pools[r.pool].net_surplus_pct)}% surplus`, `富余 ${Math.round(b.pools[r.pool].net_surplus_pct)}%`))
-        : (!r.weekly_expired && finite(pb?.projected_leftover_pct)
-          ? tr(`<span class="nowrap">~${esc(Math.round(pb.projected_leftover_pct))}%</span> left at reset`, `重置预计余 <span class="nowrap">~${esc(Math.round(pb.projected_leftover_pct))}%</span>`)
-          : "");
+        : weeklyProjectionView(r);
       const h5Conserve = r.five_hour_guard === "CONSERVE" || r.conserve_scope === "5h" || r.conserve_scope === "both";
       const h5Note = h5Guarded
         ? esc(tr("5h guard · <50%", "5h 节流 · <50%"))
